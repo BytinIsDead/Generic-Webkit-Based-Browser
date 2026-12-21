@@ -1,0 +1,5 @@
+{
+  "appName": { "message": "Link Collector", "description": "Extension name" },
+  "appDescription": { "message": "Shift+click a link to save it to a reading queue in the toolbar.", "description": "Extension description" },
+  "actionTitle": { "message": "Collected Links", "description": "Toolbar button tooltip" }
+}

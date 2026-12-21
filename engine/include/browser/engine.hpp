@@ -1,0 +1,135 @@
+// BrowserEngine: the common abstraction over every WebKit port used by the browser.
+//
+//   Linux   -> engine/linux/engine_webkitgtk.cpp    (WebKitGTK, WebKitWebView embedded in the window)
+//   Windows -> engine/windows/engine_wincairo.cpp   (WebKit Windows port, WKView in an HWND)
+//   macOS   -> engine/apple/engine_wkwebview.mm     (WKWebView from the system WebKit)
+//   iOS     -> ios/Sources/...                      (WKWebView + WKWebExtension, Swift)
+//   Android -> android/app/src/main/...             (WPE WebKit through org.wpewebkit.wpeview)
+//
+// The UI layer only talks to this interface, so tabs, history, bookmarks, downloads, settings,
+// extensions and the start page behave the same on every platform.
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace browser {
+
+enum class ScriptDialogType { Alert = 0, Confirm = 1, Prompt = 2, BeforeUnload = 3 };
+
+struct ScriptDialogRequest {
+    ScriptDialogType type = ScriptDialogType::Alert;
+    std::string message;
+    std::string defaultText;
+    std::string url;
+};
+
+struct EngineCallbacks {
+    std::function<void()> onLoadStarted;
+    std::function<void(double)> onProgress; // 0..1
+    std::function<void(const std::string&)> onUrlChanged;
+    std::function<void(const std::string&)> onTitleChanged;
+    std::function<void(bool)> onLoadingChanged;
+    std::function<void(bool canGoBack, bool canGoForward)> onNavigationStateChanged;
+    std::function<void(const std::string&)> onHoverLink;    // "" when the pointer leaves a link
+    std::function<void(const std::string&)> onFaviconChanged; // local file path of a PNG icon
+    std::function<void(bool ok, const std::string& error)> onLoadFinished;
+    // target="_blank", window.open() or a shift/cmd click. The host opens a tab.
+    std::function<void(const std::string& url, bool userGesture, bool foreground)> onNewTabRequested;
+    std::function<void(const std::string& url)> onPopupBlocked;
+    // Return true to allow a navigation, false to cancel it.
+    std::function<bool(const std::string& url, bool isMainFrame, bool userGesture)> onNavigationPolicy;
+    // Downloads. onDownloadRequested returns the destination file path, or "" to cancel.
+    std::function<std::string(const std::string& url, const std::string& suggestedFilename, const std::string& mime)> onDownloadRequested;
+    std::function<void(const std::string& url, const std::string& path, long long received, long long total, bool finished, bool ok, const std::string& error)> onDownloadProgress;
+    // WebKit script message handler "safariExt". jsonMessage is the JSON string posted by
+    // resources/js/shim.js. The returned string is a JSON response envelope delivered back to the
+    // page ("" = nothing to deliver). synchronous is true when the platform uses a blocking bridge.
+    std::function<std::string(const std::string& jsonMessage, bool synchronous)> onScriptMessage;
+    // JavaScript dialogs. Return true when handled; accepted and response go back to the page.
+    std::function<bool(const ScriptDialogRequest&, bool& accepted, std::string& response)> onScriptDialog;
+    // A key was pressed inside the web view. eventSpec is a portable event spec from
+    // browser::portableEventSpec(); text is the printable UTF-8 text the key produces (empty for
+    // non-printing keys or when Ctrl/Alt/Meta is held). Return true when the browser handled the
+    // key (the page does not see it).
+    std::function<bool(const std::string& eventSpec, const std::string& text)> onKeyEvent;
+    // The user interacted with the page content (for example a mouse click), so the host can move
+    // keyboard focus back to the web view.
+    std::function<void()> onPageFocused;
+    // Custom URL schemes. Return true and fill mime/body to serve the request.
+    std::function<bool(const std::string& url, std::string& mime, std::string& body)> onSchemeRequest;
+    std::function<void(const std::string& reason)> onProcessTerminated;
+};
+
+struct EngineOptions {
+    bool privateMode = false;
+    bool javaScript = true;
+    bool blockPopups = true;
+    bool doNotTrack = false;
+    bool blockCrossSiteTracking = false;
+    bool developerExtras = false;
+    std::string dataDirectory;      // profile directory (cookies, cache); ignored in private mode
+    std::string userAgent;
+    std::string contentBlockerJson; // WebKit content blocker JSON array ("" = none); native filtering where supported
+};
+
+// Native view handle of the container that the engine embeds into:
+//   Linux: X11 Window id (XID) of the Qt widget   Windows: HWND   macOS: NSView*
+struct NativeHandle {
+    void* value = nullptr;
+    NativeHandle() = default;
+    explicit NativeHandle(void* v)
+        : value(v)
+    {
+    }
+    bool isValid() const { return value != nullptr; }
+};
+
+class BrowserEngine {
+public:
+    virtual ~BrowserEngine() = default;
+
+    virtual void setCallbacks(EngineCallbacks callbacks) = 0;
+    // Embeds the web view into a parent native view. Not needed for hidden pages (extension backgrounds).
+    virtual void attachTo(NativeHandle parent) = 0;
+    virtual void setBounds(int x, int y, int width, int height) = 0;
+    virtual void setVisible(bool visible) = 0;
+    virtual void setFocus() = 0;
+
+    virtual void loadUrl(const std::string& url) = 0;
+    virtual void loadHtml(const std::string& html, const std::string& baseUrl) = 0;
+    virtual void reload() = 0;
+    virtual void reloadIgnoringCache() = 0;
+    virtual void stopLoading() = 0;
+    virtual void goBack() = 0;
+    virtual void goForward() = 0;
+    virtual bool canGoBack() const = 0;
+    virtual bool canGoForward() const = 0;
+    virtual std::string url() const = 0;
+    virtual std::string title() const = 0;
+    virtual bool isLoading() const = 0;
+    virtual double estimatedProgress() const = 0;
+    virtual std::string userAgent() const = 0;
+
+    virtual void setZoom(double factor) = 0;
+    virtual double zoom() const = 0;
+
+    // callback(value, error): value is the JSON/string form of the script result.
+    virtual void evaluateJavaScript(const std::string& script, std::function<void(const std::string& value, const std::string& error)> callback = nullptr) = 0;
+    // JS that runs before page scripts on every new top-level document (extension shim). "" clears it.
+    virtual void setDocumentStartScript(const std::string& js) = 0;
+    // Adds a native content blocker (WebKit content blocker JSON). Returns false when the port cannot compile rules.
+    virtual bool installContentBlocker(const std::string& rulesJson) { (void)rulesJson; return false; }
+
+    virtual std::string engineName() const = 0;
+};
+
+// Implemented by the platform engine translation unit (one per platform).
+std::unique_ptr<BrowserEngine> createBrowserEngine(const EngineOptions& options);
+
+// Linux/WebKitGTK: processes pending GTK and WebKit events. The Qt UI calls this from a timer
+// because Qt owns the main loop while WebKitGTK needs its GLib main context pumped.
+void linuxPumpGtkEvents();
+
+} // namespace browser

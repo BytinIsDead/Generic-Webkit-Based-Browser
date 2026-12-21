@@ -1,0 +1,4 @@
+html[data-reading-tint="on"] {
+  background: #f6ecd9 !important;
+  filter: sepia(0.22) contrast(0.96) brightness(1.02);
+}

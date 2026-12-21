@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "name": "__MSG_appName__",
+  "version": "1.1.0",
+  "description": "__MSG_appDescription__",
+  "default_locale": "en",
+  "permissions": ["storage", "tabs", "webRequest", "webRequestBlocking", "<all_urls>"],
+  "background": { "scripts": ["background.js"], "persistent": true },
+  "browser_action": {
+    "default_title": "__MSG_actionTitle__",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icon.svg", "48": "icon.svg" }
+  },
+  "icons": { "48": "icon.svg", "128": "icon.svg" },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["collect.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

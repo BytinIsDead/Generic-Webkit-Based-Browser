@@ -1,0 +1,197 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
+
+# ------------------------------------------------------------------------------------------------
+# WebKit Browser — a Safari-style browser built only on WebKit ports.
+#   Linux   : WebKitGTK (webkit2gtk-4.1) embedded via X11 in the Qt 6 window
+#   macOS   : WKWebView (system WebKit, AppKit)
+#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit)
+# There is no Chromium/Blink code and no Rust anywhere in this build.
+# ------------------------------------------------------------------------------------------------
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+option(WB_ENABLE_ASAN "Build with AddressSanitizer (GCC/Clang)" OFF)
+option(WB_BUILD_TESTS "Build the shared-core test program when core/tests/core_tests.cpp exists" ON)
+
+if(WB_ENABLE_ASAN AND NOT MSVC)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address)
+endif()
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+# ------------------------------------------------------------------------------------------------
+# Embedded JavaScript resources (resources/js/*.js -> core/src/generated/scripts.inc)
+# ------------------------------------------------------------------------------------------------
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+set(WB_SCRIPTS_INC "${CMAKE_CURRENT_SOURCE_DIR}/core/src/generated/scripts.inc")
+file(GLOB WB_JS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/js/*.js")
+
+add_custom_command(
+    OUTPUT "${WB_SCRIPTS_INC}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_scripts.py" "${WB_SCRIPTS_INC}"
+    DEPENDS ${WB_JS_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_scripts.py"
+    COMMENT "Embedding resources/js/*.js into core/src/generated/scripts.inc"
+    VERBATIM)
+add_custom_target(wb_scripts DEPENDS "${WB_SCRIPTS_INC}")
+
+# ------------------------------------------------------------------------------------------------
+# Shared, platform-independent browser core
+# ------------------------------------------------------------------------------------------------
+file(GLOB WB_CORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/src/*.cpp")
+
+add_library(browser_core STATIC ${WB_CORE_SOURCES})
+add_dependencies(browser_core wb_scripts)
+target_include_directories(browser_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core/include")
+target_compile_definitions(browser_core PUBLIC
+    WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+
+# ------------------------------------------------------------------------------------------------
+# Platform engine (one WebKit port per platform, behind browser::BrowserEngine)
+# ------------------------------------------------------------------------------------------------
+set(WB_ENGINE_SOURCES "")
+
+if(WIN32)
+    # --- Windows: WebKit Windows port (WinCairo) -------------------------------------------------
+    # WinCairo is built from source from https://github.com/WebKit/WebKit (Tools/Scripts/build-webkit
+    # --wincairo --release). Point WEBKIT_WINCAIRO_ROOT at the WebKit build output directory that
+    # contains include/WebKit/*.h and lib64/WebKit2.lib (default layout: <WebKit>/WebKitBuild/Release).
+    set(WEBKIT_WINCAIRO_ROOT "$ENV{WEBKIT_WINCAIRO_ROOT}" CACHE PATH
+        "WinCairo build output directory (contains include/WebKit and lib64/WebKit2.lib)")
+    set(WEBKIT_WINCAIRO_INCLUDE_DIR "" CACHE PATH "Directory that contains the WebKit/ header folder")
+    set(WEBKIT_WINCAIRO_LIBRARY_DIR "" CACHE PATH "Directory that contains WebKit2.lib")
+
+    find_path(WEBKIT_WINCAIRO_INCLUDE_DIR
+        NAMES WebKit/WKBase.h WebKit/WKView.h
+        HINTS "${WEBKIT_WINCAIRO_INCLUDE_DIR}" "${WEBKIT_WINCAIRO_ROOT}"
+              "${WEBKIT_WINCAIRO_ROOT}/include" "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/include")
+    find_library(WEBKIT_WINCAIRO_WEBKIT2_LIBRARY
+        NAMES WebKit2 WebKit2CFLite
+        HINTS "${WEBKIT_WINCAIRO_LIBRARY_DIR}" "${WEBKIT_WINCAIRO_ROOT}"
+              "${WEBKIT_WINCAIRO_ROOT}/lib64" "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/lib64")
+    if(NOT WEBKIT_WINCAIRO_INCLUDE_DIR OR NOT WEBKIT_WINCAIRO_WEBKIT2_LIBRARY)
+        message(FATAL_ERROR
+            "WebKit WinCairo was not found.\n"
+            "Build it from https://github.com/WebKit/WebKit first (Tools/Scripts/build-webkit --wincairo --release)\n"
+            "then configure with:\n"
+            "  -DWEBKIT_WINCAIRO_ROOT=<path to WebKitBuild/Release>\n"
+            "or set -DWEBKIT_WINCAIRO_INCLUDE_DIR=<dir with WebKit/ headers> and\n"
+            "       -DWEBKIT_WINCAIRO_LIBRARY_DIR=<dir with WebKit2.lib>.\n"
+            "See docs/build-windows.md.")
+    endif()
+
+    set(WB_ENGINE_SOURCES engine/windows/engine_wincairo.cpp)
+    add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
+    target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_include_directories(browser_engine PRIVATE "${WEBKIT_WINCAIRO_INCLUDE_DIR}")
+    target_compile_definitions(browser_engine PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(browser_engine PUBLIC
+        browser_core
+        "${WEBKIT_WINCAIRO_WEBKIT2_LIBRARY}"
+        comctl32 urlmon comdlg32)
+
+elseif(APPLE)
+    # --- macOS: WKWebView from the system WebKit (AppKit) ----------------------------------------
+    set(WB_ENGINE_SOURCES engine/apple/engine_wkwebview.mm)
+    add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
+    set_source_files_properties(${WB_ENGINE_SOURCES} PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
+    target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(browser_engine PUBLIC
+        browser_core
+        "-framework Cocoa"
+        "-framework Foundation"
+        "-framework WebKit")
+
+else()
+    # --- Linux (and other Unix): WebKitGTK embedded through X11 ---------------------------------
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
+    find_package(X11 REQUIRED)
+
+    set(WB_ENGINE_SOURCES engine/linux/engine_webkitgtk.cpp)
+    add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
+    target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(browser_engine PUBLIC
+        browser_core
+        PkgConfig::WEBKIT2GTK
+        X11::X11)
+endif()
+
+# ------------------------------------------------------------------------------------------------
+# Desktop application (Qt 6 Widgets; maps every platform's native WebKit view into its window)
+# ------------------------------------------------------------------------------------------------
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+
+file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
+
+add_executable(webkit-browser ${WB_DESKTOP_SOURCES})
+target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src")
+target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets)
+target_compile_definitions(webkit-browser PRIVATE
+    WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+
+if(WIN32)
+    set_target_properties(webkit-browser PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
+if(APPLE)
+    target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
+    set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_target_properties(webkit-browser PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_BUNDLE_NAME "WebKit Browser"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_INFO_STRING "WebKit Browser — a Safari-style browser built on WebKit."
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+endif()
+
+# ------------------------------------------------------------------------------------------------
+# Install and packaging rules
+# ------------------------------------------------------------------------------------------------
+include(GNUInstallDirs)
+
+if(UNIX AND NOT APPLE)
+    install(TARGETS webkit-browser RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/webkit-browser.desktop"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/webkit-browser.svg"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/webkit-browser/resources"
+        PATTERN "*.md" EXCLUDE)
+elseif(APPLE)
+    install(TARGETS webkit-browser BUNDLE DESTINATION ".")
+elseif(WIN32)
+    install(TARGETS webkit-browser RUNTIME DESTINATION ".")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/" DESTINATION "resources")
+endif()
+
+# ------------------------------------------------------------------------------------------------
+# Shared-core tests (self-contained program in core/tests/core_tests.cpp)
+# ------------------------------------------------------------------------------------------------
+if(WB_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/core/tests/core_tests.cpp")
+    enable_testing()
+    add_executable(core_tests "${CMAKE_CURRENT_SOURCE_DIR}/core/tests/core_tests.cpp")
+    target_link_libraries(core_tests PRIVATE browser_core)
+    target_include_directories(core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core/include")
+    target_compile_definitions(core_tests PRIVATE
+        WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+    add_test(NAME core_tests COMMAND core_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()

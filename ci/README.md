@@ -1,0 +1,139 @@
+# CI: self-hosted SSH runners + GNU `screen`
+
+Long WebKit builds do not fit into standard CI time limits. The CI setup therefore only
+**orchestrates** from the CI job and runs every real build on a self-hosted SSH build host
+inside a detached `screen` session. `screen` is mandatory for every step over 30 minutes
+(WebKit WinCairo from source, WPE builds, Android Gradle builds, iOS archives, ...).
+
+See [`runner-setup.md`](runner-setup.md) for host preparation, SSH keys, `screen`
+installation and the required GitHub secrets/variables.
+
+## Flow
+
+```
+ trigger (GitHub Actions / ci/scripts/trigger.sh / manual)
+    │
+    ▼
+ ci/scripts/remote-build.sh <host> <platform> [--ref <ref>] [--timeout <sec>]
+    │  ssh <host>
+    │    1. check screen/bash, create <workdir>/{src,logs,artifacts/<platform>}
+    │    2. sync source (git archive of the ref) → <workdir>/src
+    │    3. screen -dmS webkit-build-<platform>-<run-id> \
+    │           bash -c 'bash ci/scripts/screen-run.sh <run-id> <workdir> bash ci/platforms/<platform>.sh'
+    │  prints: platform=, run_id=, screen_session=, remote_log=, workdir=, ref=
+    ▼
+ ci/scripts/poll-build.sh <host> <workdir> <run-id> [--interval 15] [--timeout 21600]
+    │  ssh <host> every interval:
+    │    • stream new bytes of <workdir>/logs/<run-id>.log
+    │    • check <workdir>/logs/<run-id>.done  → "EXIT=<code>" + "FINISHED=<iso>"
+    │    • if the marker is missing and no screen session is alive → exit 13
+    │  exits with the remote build's exit code (or 124 on timeout)
+    ▼
+ ci/scripts/fetch-artifacts.sh <host> <workdir> <platform> [--out artifacts/<platform>]
+       rsync (or tar over ssh) of <workdir>/artifacts/<platform>/ → ./artifacts/<platform>/
+```
+
+On the build host, `ci/scripts/screen-run.sh` (executed inside `screen`) redirects the
+build output to `<workdir>/logs/<run-id>.log` and, via an `EXIT` trap, always writes the
+completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
+`<run-id>.exit` — also when the build fails.
+
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `ci/scripts/lib.sh` | shared helpers (`remote_ssh`, run id, screen name, common args) |
+| `ci/scripts/remote-build.sh` | sync source + start the detached `screen` build |
+| `ci/scripts/poll-build.sh` | wait for the `.done` marker, stream the log, return the exit code |
+| `ci/scripts/fetch-artifacts.sh` | copy artifacts back to the local machine |
+| `ci/scripts/screen-run.sh` | runs inside `screen`; tees log and writes `.done`/`.exit` markers |
+| `ci/scripts/trigger.sh` | convenience one-shot: remote-build + poll + fetch |
+| `ci/scripts/list-screens.sh` | list `webkit-build*` screen sessions on a host |
+| `ci/scripts/attach.sh` | attach to a screen session or `tail -f` its remote log |
+| `ci/platforms/linux.sh` | CMake build + tests + Linux tar.gz package |
+| `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
+| `ci/platforms/windows.sh` | build WebKit WinCairo from source + browser + Windows zip |
+| `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
+| `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
+| `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
+| `.github/workflows/build.yml` | matrix (linux, macos, windows, android, ios) calling the scripts |
+| `.github/workflows/build-webkit-runners.yml` | dedicated WebKit-from-source builds (hours) |
+
+## Environment variables
+
+| Variable | Default | Used by |
+| --- | --- | --- |
+| `REMOTE_USER` | `builder` | all ssh scripts |
+| `REMOTE_WORKDIR` | `/srv/webkit-browser` | remote-build, poll, fetch |
+| `REMOTE_SSH_PORT` | `22` | all ssh scripts |
+| `REMOTE_SSH_KEY` | (ssh default) | all ssh scripts |
+| `SSH_CONNECT_TIMEOUT` | `20` | lib.sh |
+| `GIT_REF` | current branch | remote-build (`--ref` overrides) |
+| `BUILD_TIMEOUT` | `21600` (6 h) | remote-build/poll |
+| `POLL_INTERVAL` | `15` | poll-build |
+| `BUILD_CMD` | (unset) | remote-build: run this command instead of the platform script |
+| `BUILD_TYPE` | `Release` (`Debug` on Android) | `ci/platforms/*` |
+| `BUILD_ARGS` | (unset) | `ci/platforms/*` (extra cmake/gradle/xcodebuild args) |
+| `JOBS` | CPU count | `ci/platforms/*` |
+| `SKIP_WEBKIT_BUILD` | `0` | `windows.sh`: reuse existing WinCairo build |
+| `WEBKIT_SRC`, `WEBKIT_BUILD_DIR`, `WEBKIT_LIBRARIES` | under `<workdir>` | Windows WinCairo build |
+| `QT_PREFIX` | auto-detected (`brew --prefix qt`) | `macos.sh` |
+| `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
+| `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |
+
+GitHub repository secrets: `SSH_PRIVATE_KEY`, `SSH_KNOWN_HOSTS`.
+GitHub repository variables: `RUNNER_HOST_LINUX`, `RUNNER_HOST_MACOS`,
+`RUNNER_HOST_WINDOWS`, `RUNNER_HOST_ANDROID`, `RUNNER_HOST_IOS`, optional `RUNNER_USER`.
+
+## Examples
+
+```bash
+# One-shot: sync, start in screen, poll, fetch artifacts
+ci/scripts/trigger.sh wb-linux linux --ref main --timeout 14400
+
+# Step by step
+info="$(ci/scripts/remote-build.sh wb-linux linux --ref main)"
+echo "$info"                      # platform=linux run_id=... screen_session=... workdir=...
+ci/scripts/poll-build.sh wb-linux /srv/webkit-browser linux-20260101T120000Z-1234
+ci/scripts/fetch-artifacts.sh wb-linux /srv/webkit-browser linux
+
+# Windows: first WebKit WinCairo build (hours, inside screen), then the browser
+ci/scripts/trigger.sh wb-windows windows --timeout 28800
+
+# Android and iOS
+ci/scripts/trigger.sh wb-android android
+ci/scripts/trigger.sh wb-macos ios
+
+# From GitHub: Actions → "Build (SSH runners + screen)" → Run workflow (inputs: ref, platform, timeout_seconds)
+```
+
+The scripts print their output as `key=value` lines, so a CI step can read `run_id` and
+`workdir` from `remote-build.sh` and pass them to `poll-build.sh`/`fetch-artifacts.sh`
+(see `.github/workflows/build.yml`).
+
+## Monitoring and recovery
+
+```bash
+# Which builds are running on a host?
+ci/scripts/list-screens.sh wb-linux
+# Attach interactively (detach with Ctrl-A then D) or tail the log instead
+ci/scripts/attach.sh wb-linux webkit-build-linux-linux-20260101T120000Z-1234
+ci/scripts/attach.sh wb-linux --log /srv/webkit-browser/logs/linux-20260101T120000Z-1234.log
+
+# Kill a stuck session (the EXIT trap writes the markers with a non-zero exit code)
+ssh builder@wb-linux 'screen -S webkit-build-linux-<run-id> -X quit'
+```
+
+Notes:
+
+* `poll-build.sh` returns `13` when the screen session disappeared without leaving a
+  `.done` marker (for example the host rebooted) and `124` on timeout. On timeout the
+  session keeps running on the host; attach or kill it manually.
+* Markers from failed or old runs stay under `<workdir>/logs/` for diagnosis. Remove
+  `*.done`/`*.exit` older than a few days if you want a clean log directory;
+  `screen-run.sh` also deletes stale markers for its own run id before starting.
+* `remote-build.sh` replaces `<workdir>/src` with a fresh export of the requested ref
+  (`git archive`), so generated files and previous edits never leak between runs.
+  Build trees under `<workdir>/build` are incremental.
+* GitHub Actions matrix jobs run on labels `self-hosted, <os>, webkit-ssh` and only call
+  the scripts; if a host variable is missing the job warns and skips that platform.

@@ -1,0 +1,124 @@
+name: Build WebKit from source (self-hosted SSH + screen)
+
+# Dedicated workflow for the two long WebKit-from-source builds:
+#   * windows: WebKit WinCairo port (Tools/Scripts/build-webkit --wincairo --release)
+#   * android: WPE WebKit Android dependencies, if rebuilt from source on the runner
+# Both can take hours. They ALWAYS run inside a detached GNU screen session on the
+# build host (screen is mandatory for any step over 30 minutes). The runner only
+# starts the session, polls the marker and downloads the artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target to build (windows-wincairo, android-wpe)'
+        required: true
+        default: windows-wincairo
+      ref:
+        description: 'WebKit ref to build (branch, tag or SHA)'
+        required: false
+        default: main
+      project_ref:
+        description: 'WebKit Browser ref to package afterwards'
+        required: false
+        default: main
+      timeout_seconds:
+        description: 'Maximum seconds to wait'
+        required: false
+        default: '28800'
+
+concurrency:
+  group: build-webkit-${{ github.event.inputs.target }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  webkit:
+    name: WebKit source build (${{ github.event.inputs.target }})
+    runs-on: [self-hosted, linux, webkit-ssh]
+    timeout-minutes: 540
+    env:
+      TARGET: ${{ github.event.inputs.target }}
+      WEBKIT_REF: ${{ github.event.inputs.ref }}
+    steps:
+      - name: Checkout orchestration scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.project_ref || 'main' }}
+          sparse-checkout: ci
+          sparse-checkout-cone-mode: false
+
+      - name: Configure SSH key
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ -n "${SSH_PRIVATE_KEY}" ]] || { echo "::error::Secret SSH_PRIVATE_KEY is not set"; exit 1; }
+          install -d -m 700 "${HOME}/.ssh"
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
+          chmod 600 "${HOME}/.ssh/id_ci"
+          [[ -n "${SSH_KNOWN_HOSTS}" ]] && printf '%s\n' "${SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+          echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
+
+      - name: Resolve host and build command
+        id: cfg
+        shell: bash
+        env:
+          SSH_USER: ${{ vars.RUNNER_USER || 'builder' }}
+          HOST_WIN: ${{ vars.RUNNER_HOST_WINDOWS }}
+          HOST_ANDROID: ${{ vars.RUNNER_HOST_ANDROID }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET}" == "windows-wincairo" ]]; then
+            host="${HOST_WIN:-}"
+            platform="windows"
+            # Runs inside the screen session on the Windows build host (bash / Git Bash / MSYS2).
+            cmd="cd \"\${WORKDIR}/src\" && mkdir -p \"\${WORKDIR}/webkit\" && if [ ! -d \"\${WORKDIR}/webkit/.git\" ]; then git clone --depth 1 https://github.com/WebKit/WebKit.git \"\${WORKDIR}/webkit\"; else git -C \"\${WORKDIR}/webkit\" fetch --depth 1 origin ${WEBKIT_REF} && git -C \"\${WORKDIR}/webkit\" reset --hard FETCH_HEAD; fi && cd \"\${WORKDIR}/webkit\" && WEBKIT_LIBRARIES=\"\${WORKDIR}/webkit/WebKitLibraries/win\" bash Tools/Scripts/update-webkit-wincairo-libs && WEBKIT_LIBRARIES=\"\${WORKDIR}/webkit/WebKitLibraries/win\" bash Tools/Scripts/build-webkit --wincairo --release && mkdir -p \"\${ARTIFACTS}\" && tar -C \"\${WORKDIR}/webkit/WebKitBuild/Release\" -czf \"\${ARTIFACTS}/webkit-wincairo-\${RUN_ID}.tar.gz\" bin64 . 2>/dev/null || tar -C \"\${WORKDIR}/webkit/WebKitBuild/Release\" -czf \"\${ARTIFACTS}/webkit-wincairo-\${RUN_ID}.tar.gz\" ."
+          elif [[ "${TARGET}" == "android-wpe" ]]; then
+            host="${HOST_ANDROID:-}"
+            platform="android"
+            cmd="cd \"\${WORKDIR}\" && mkdir -p wpe && cd wpe && (test -d .git || git clone --depth 1 --branch ${WEBKIT_REF} https://github.com/WebKit/WebKit.git .) && mkdir -p \"\${ARTIFACTS}\" && tar -czf \"\${ARTIFACTS}/wpe-webkit-src-\${RUN_ID}.tar.gz\" --exclude=.git ."
+          else
+            echo "::error::Unknown target ${TARGET}"; exit 1
+          fi
+          if [[ -z "${host}" ]]; then echo "::error::Runner host variable for ${platform} is not set"; exit 1; fi
+          echo "host=${host}" >> "${GITHUB_OUTPUT}"
+          echo "platform=${platform}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "build_cmd<<__WB_CMD_EOF__"
+            printf '%s\n' "${cmd}"
+            echo "__WB_CMD_EOF__"
+          } >> "${GITHUB_OUTPUT}"
+          echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
+
+      - name: Start screen build / poll
+        shell: bash
+        env:
+          RUNNER_HOST: ${{ steps.cfg.outputs.host }}
+          PLATFORM: ${{ steps.cfg.outputs.platform }}
+          BUILD_CMD: ${{ steps.cfg.outputs.build_cmd }}
+          TIMEOUT: ${{ github.event.inputs.timeout_seconds || '28800' }}
+        run: |
+          set -euo pipefail
+          chmod +x ci/scripts/*.sh
+          info="$(ci/scripts/remote-build.sh "${RUNNER_HOST}" "${PLATFORM}" --timeout "${TIMEOUT}")"
+          printf '%s\n' "${info}"
+          rid="$(printf '%s\n' "${info}" | sed -n 's/^run_id=//p')"
+          wd="$(printf '%s\n' "${info}" | sed -n 's/^workdir=//p')"
+          mkdir -p "artifacts/${PLATFORM}"
+          ci/scripts/poll-build.sh "${RUNNER_HOST}" "${wd}" "${rid}" --timeout "${TIMEOUT}" \
+            --local-log "artifacts/${PLATFORM}/${rid}.log"
+          ci/scripts/fetch-artifacts.sh "${RUNNER_HOST}" "${wd}" "${PLATFORM}" --run-id "${rid}" || true
+
+      - name: Upload WebKit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-${{ github.event.inputs.target }}-${{ github.run_id }}
+          path: artifacts/**
+          if-no-files-found: warning
+          retention-days: 30

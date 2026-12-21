@@ -1,0 +1,174 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="?android:attr/colorBackground">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="General"
+            android:textColor="@color/wb_accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Homepage"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/homepageEdit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="about:start"
+            android:imeOptions="actionDone"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Search Engine"
+            android:textSize="14sp" />
+
+        <RadioGroup
+            android:id="@+id/searchEngineGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/engineDuckDuckGo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="DuckDuckGo" />
+
+            <RadioButton
+                android:id="@+id/engineGoogle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:text="Google" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Download location: Download/WebKitBrowser (system Downloads folder)"
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Privacy &amp; Behaviour"
+            android:textColor="@color/wb_accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchRestoreSession"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Restore tabs on relaunch" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchBlockPopups"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Block pop-up windows (with override)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchContentBlocker"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Content blocker" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchExtensions"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Extensions (Manifest V2)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchAutofill"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="AutoFill forms" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchDoNotTrack"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Send Do Not Track request" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="AutoFill Profile"
+            android:textColor="@color/wb_accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <EditText android:id="@+id/afLabel" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Label (Home, Work…)" android:inputType="text" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afFullName" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Full name" android:inputType="textPersonName" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afEmail" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Email" android:inputType="textEmailAddress" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afPhone" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Phone" android:inputType="phone" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afOrganization" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Organization" android:inputType="text" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afAddressLine" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Street address" android:inputType="textPostalAddress" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afCity" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="City" android:inputType="text" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afPostalCode" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Postal code" android:inputType="text" android:singleLine="true" android:textSize="15sp" />
+        <EditText android:id="@+id/afCountry" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Country" android:inputType="text" android:singleLine="true" android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Extensions (Manifest V2)"
+            android:textColor="@color/wb_accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:id="@+id/extensionsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <Button
+            android:id="@+id/installSamplesButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Install Sample Extensions" />
+
+        <Button
+            android:id="@+id/shortcutsButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Keyboard Shortcuts…" />
+
+        <Button
+            android:id="@+id/saveButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Save Settings" />
+    </LinearLayout>
+</ScrollView>

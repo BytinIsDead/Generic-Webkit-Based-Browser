@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WebKitBrowser" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/wb_accent</item>
+        <item name="colorOnPrimary">#FFFFFFFF</item>
+        <item name="colorSecondary">@color/wb_accent</item>
+        <item name="colorSurface">@color/wb_surface</item>
+        <item name="colorOnSurface">@color/wb_text</item>
+        <item name="android:colorBackground">@color/wb_background</item>
+        <item name="android:windowBackground">@color/wb_background</item>
+        <item name="android:textColorPrimary">@color/wb_text</item>
+        <item name="android:textColorSecondary">@color/wb_text_muted</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

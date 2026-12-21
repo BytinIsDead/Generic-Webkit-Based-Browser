@@ -1,0 +1,45 @@
+// Small string, file and time helpers shared by the browser core.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace browser {
+namespace util {
+
+std::string trim(const std::string& value);
+std::string toLower(std::string value);
+std::string toUpper(std::string value);
+bool startsWith(const std::string& value, const std::string& prefix);
+bool endsWith(const std::string& value, const std::string& suffix);
+bool containsIgnoreCase(const std::string& haystack, const std::string& needle);
+std::string replaceAll(std::string value, const std::string& from, const std::string& to);
+std::vector<std::string> split(const std::string& value, char separator);
+std::string join(const std::vector<std::string>& parts, const std::string& separator);
+
+std::string urlEncode(const std::string& value);
+std::string htmlEscape(const std::string& value);
+std::string jsString(const std::string& value);
+std::string base64Encode(const std::string& value);
+std::string dataUrl(const std::string& mime, const std::string& bytes);
+
+long long nowMillis();
+long long nowSeconds();
+
+bool readFile(const std::string& path, std::string& out);
+bool writeFileAtomic(const std::string& path, const std::string& content);
+bool fileExists(const std::string& path);
+bool ensureDir(const std::string& path);
+std::string pathJoin(const std::string& a, const std::string& b);
+std::string dirName(const std::string& path);
+std::string baseName(const std::string& path);
+std::string extensionOf(const std::string& path);
+std::string getEnv(const std::string& name);
+std::string sanitizeFilename(const std::string& name);
+std::string fnv1aHex(const std::string& value);
+std::string formatBytes(long long bytes);
+std::string mimeTypeForExtension(const std::string& extension);
+std::string normalizeWhitespace(const std::string& value);
+
+} // namespace util
+} // namespace browser

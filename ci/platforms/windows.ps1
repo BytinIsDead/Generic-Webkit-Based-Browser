@@ -1,0 +1,146 @@
+# WebKit WinCairo build script for native Windows build hosts (PowerShell 5+ / pwsh).
+# Usually invoked by ci/platforms/windows.sh inside a `screen` session, but it can also
+# be run directly on a Windows machine that cannot run GNU screen.
+#
+#   pwsh ci/platforms/windows.ps1 -Src C:\srv\webkit-browser\src `
+#        -WorkDir C:\srv\webkit-browser -WebKitBuildDir C:\WebKit\WebKitBuild\Release
+#
+# Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE, WEBKIT_SRC, WEBKIT_BUILD_DIR,
+#              WEBKIT_LIBRARIES, SKIP_WEBKIT_BUILD, WEBKIT_ARGS.
+
+param(
+    [string]$Src = $env:SRC,
+    [string]$WorkDir = $env:WORKDIR,
+    [string]$Artifacts = $env:ARTIFACTS,
+    [string]$RunId = $env:RUN_ID,
+    [string]$BuildType = $(if ($env:BUILD_TYPE) { $env:BUILD_TYPE } else { 'Release' }),
+    [string]$WebKitSrc = $env:WEBKIT_SRC,
+    [string]$WebKitBuildDir = $env:WEBKIT_BUILD_DIR,
+    [string]$WebKitLibraries = $env:WEBKIT_LIBRARIES,
+    [string]$WebKitArgs = $(if ($env:WEBKIT_ARGS) { $env:WEBKIT_ARGS } else { '--wincairo --release' }),
+    [switch]$SkipWebKitBuild,
+    [int]$Jobs = 0
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $Src) { throw 'SRC (or -Src) is required' }
+if (-not $WorkDir) { $WorkDir = Split-Path -Parent $Src }
+if (-not $Artifacts) { $Artifacts = Join-Path $WorkDir 'artifacts\windows' }
+if (-not $RunId) { $RunId = 'local' }
+if (-not $WebKitSrc) { $WebKitSrc = Join-Path $WorkDir 'webkit' }
+if (-not $WebKitBuildDir) { $WebKitBuildDir = Join-Path $WebKitSrc "WebKitBuild\$BuildType" }
+if (-not $WebKitLibraries) { $WebKitLibraries = Join-Path $WebKitSrc 'WebKitLibraries\win' }
+if ($Jobs -le 0) { $Jobs = [Environment]::ProcessorCount }
+if ($env:SKIP_WEBKIT_BUILD -eq '1') { $SkipWebKitBuild = $true }
+
+$BrowserBuildDir = Join-Path $WorkDir "build\windows-$BuildType"
+Write-Host "[windows] src=$Src build=$BrowserBuildDir jobs=$Jobs"
+Set-Location $Src
+
+function Find-WinCairoDll {
+    foreach ($sub in @('bin64', 'bin32')) {
+        $candidate = Join-Path $WebKitBuildDir "$sub\WebKit2.dll"
+        if (Test-Path $candidate) { return (Split-Path -Parent $candidate) }
+    }
+    return $null
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: WebKit WinCairo from the WebKit source repository (no Chromium fallback).
+# ---------------------------------------------------------------------------
+$winCairoBinDir = if ($SkipWebKitBuild) { Find-WinCairoDll } else { $null }
+if (-not $SkipWebKitBuild -and -not (Find-WinCairoDll)) {
+    if (-not (Test-Path (Join-Path $WebKitSrc '.git'))) {
+        Write-Host "[windows] cloning WebKit into $WebKitSrc"
+        git clone --depth 1 https://github.com/WebKit/WebKit.git $WebKitSrc
+        if ($LASTEXITCODE -ne 0) { throw 'git clone WebKit failed' }
+    } else {
+        Write-Host "[windows] updating WebKit checkout in $WebKitSrc"
+        git -C $WebKitSrc fetch --depth 1 origin
+        git -C $WebKitSrc reset --hard FETCH_HEAD
+    }
+
+    $env:WEBKIT_LIBRARIES = $WebKitLibraries
+    $updateLibs = Join-Path $WebKitSrc 'Tools\Scripts\update-webkit-wincairo-libs'
+    if (Test-Path $updateLibs) {
+        Write-Host '[windows] updating WinCairo libraries and dependencies'
+        Push-Location $WebKitSrc
+        try { & $updateLibs } finally { Pop-Location }
+    } else {
+        Write-Warning 'update-webkit-wincairo-libs not found; assuming WebKitLibraries is prepared'
+    }
+
+    Write-Host "[windows] building WebKit WinCairo ($WebKitArgs) -- this takes hours"
+    Push-Location $WebKitSrc
+    try {
+        $buildScript = Join-Path $WebKitSrc 'Tools\Scripts\build-webkit'
+        $argsList = $WebKitArgs -split '\s+' | Where-Object { $_ }
+        & $buildScript @argsList
+        if ($LASTEXITCODE -ne 0) { throw "build-webkit failed with exit code $LASTEXITCODE" }
+    } finally { Pop-Location }
+    $winCairoBinDir = Find-WinCairoDll
+} else {
+    $winCairoBinDir = Find-WinCairoDll
+    Write-Host "[windows] using existing WinCairo build in $winCairoBinDir"
+}
+
+if (-not $winCairoBinDir) {
+    throw "WinCairo build output not found under $WebKitBuildDir (expected bin64\WebKit2.dll or bin32\WebKit2.dll)"
+}
+
+# ---------------------------------------------------------------------------
+# Step 2: build the browser against WinCairo.
+# ---------------------------------------------------------------------------
+$env:WEBKIT_LIBRARIES = $WebKitLibraries
+$env:WEBKIT_WINCAIRO_ROOT = $WebKitBuildDir
+
+$projectScript = Join-Path $Src 'scripts\build-windows.ps1'
+if (Test-Path $projectScript) {
+    Write-Host "[windows] using scripts\build-windows.ps1"
+    & $projectScript -BuildDir $BrowserBuildDir -BuildType $BuildType -WebKitBuildDir $WebKitBuildDir -Jobs $Jobs
+    if ($LASTEXITCODE -ne 0) { throw "scripts\build-windows.ps1 failed with exit code $LASTEXITCODE" }
+} else {
+    Write-Host '[windows] configuring with CMake'
+    cmake -S $Src -B $BrowserBuildDir -DCMAKE_BUILD_TYPE=$BuildType `
+        "-DWEBKIT_WINCAIRO_ROOT=$WebKitBuildDir" "-DWEBKIT_LIBRARIES=$WebKitLibraries"
+    if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
+    cmake --build $BrowserBuildDir --config $BuildType --parallel $Jobs
+    if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
+}
+
+$bin = Get-ChildItem -Path $BrowserBuildDir -Recurse -Filter 'webkit-browser.exe' -File -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if (-not $bin) { throw "webkit-browser.exe not found in $BrowserBuildDir" }
+Write-Host "[windows] binary: $($bin.FullName)"
+
+# ---------------------------------------------------------------------------
+# Step 3: package binary + WinCairo runtime DLLs + resources.
+# ---------------------------------------------------------------------------
+New-Item -ItemType Directory -Force -Path $Artifacts | Out-Null
+$stage = Join-Path ([System.IO.Path]::GetTempPath()) ("wb-stage-" + [guid]::NewGuid().ToString('N'))
+$pkg = Join-Path $stage "webkit-browser-windows-$RunId"
+New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'bin') | Out-Null
+Copy-Item $bin.FullName (Join-Path $pkg 'bin\webkit-browser.exe') -Force
+
+$dllNames = @('WebKit2.dll', 'WebKit.dll', 'WebCore.dll', 'JavaScriptCore.dll', 'Cairo.dll', 'libcairo-2.dll', 'icudt*.dll', 'ICU*.dll')
+foreach ($dir in @((Split-Path $bin.FullName), $winCairoBinDir)) {
+    foreach ($pattern in $dllNames) {
+        Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'bin') -Force }
+    }
+}
+$resources = Join-Path $Src 'resources'
+if (Test-Path $resources) { Copy-Item $resources (Join-Path $pkg 'resources') -Recurse -Force }
+Set-Content -Path (Join-Path $pkg 'RUN_ID') -Value $RunId
+
+$zip = Join-Path $Artifacts "webkit-browser-windows-$RunId.zip"
+if (Test-Path $zip) { Remove-Item $zip -Force }
+Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip
+Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+
+$hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+Set-Content -Path "$zip.sha256" -Value "$hash  $(Split-Path -Leaf $zip)"
+Write-Host "[windows] artifacts:"
+Get-ChildItem $Artifacts | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+Write-Host '[windows] done'

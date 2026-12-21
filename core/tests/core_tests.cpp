@@ -1,0 +1,1000 @@
+// Self-contained tests for the shared browser core. No test framework is required.
+// Build: g++ -std=c++17 -Icore/include core/src/*.cpp core/tests/core_tests.cpp -o core_tests
+#include "browser/autofill.hpp"
+#include "browser/bookmarks.hpp"
+#include "browser/content_blocker.hpp"
+#include "browser/downloads.hpp"
+#include "browser/extension_pages.hpp"
+#include "browser/extension_runtime.hpp"
+#include "browser/extensions.hpp"
+#include "browser/history.hpp"
+#include "browser/json.hpp"
+#include "browser/page_scripts.hpp"
+#include "browser/session.hpp"
+#include "browser/settings.hpp"
+#include "browser/shortcuts.hpp"
+#include "browser/url.hpp"
+#include "browser/util.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+
+#ifndef WB_RESOURCES_DIR
+#define WB_RESOURCES_DIR "resources"
+#endif
+
+using namespace browser;
+
+static int gChecks = 0;
+static int gFailures = 0;
+
+#define CHECK(cond)                                                                                  \
+    do {                                                                                             \
+        ++gChecks;                                                                                   \
+        if (!(cond)) {                                                                               \
+            ++gFailures;                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                     \
+        }                                                                                            \
+    } while (0)
+
+#define CHECK_EQ(actual, expected)                                                                   \
+    do {                                                                                             \
+        ++gChecks;                                                                                   \
+        auto a_ = (actual);                                                                          \
+        auto e_ = (expected);                                                                        \
+        if (!(a_ == e_)) {                                                                           \
+            ++gFailures;                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #actual);                   \
+        }                                                                                            \
+    } while (0)
+
+static std::string gTempRoot;
+static int gTempCounter = 0;
+
+static std::string tempPath(const std::string& name)
+{
+    std::string dir = util::pathJoin(gTempRoot, "t" + std::to_string(++gTempCounter));
+    util::ensureDir(dir);
+    return util::pathJoin(dir, name);
+}
+
+static void testJson()
+{
+    Json value = Json::parse("{\"a\":1,\"b\":[true,null,\"x\\u00e9\\ud83d\\ude00\"],\"c\":{\"d\":-2.5e2}}");
+    CHECK(value.isObject());
+    CHECK_EQ(value.getInt("a"), 1);
+    CHECK_EQ(value.at("b").size(), std::size_t(3));
+    CHECK(value.at("b").at(std::size_t(0)).asBool());
+    CHECK(value.at("b").at(std::size_t(1)).isNull());
+    CHECK_EQ(value.at("b").at(std::size_t(2)).asString(), std::string("x\xc3\xa9\xf0\x9f\x98\x80"));
+    CHECK_EQ(value.at("c").getDouble("d"), -250.0);
+
+    Json copy = Json::parse(value.dump());
+    CHECK(copy == value);
+    CHECK_EQ(Json::parse(value.dump(2)).getString("a", "missing"), std::string("missing")); // "a" is a number
+    CHECK_EQ(Json(42).dump(), std::string("42"));
+    CHECK_EQ(Json("a\"b\n").dump(), std::string("\"a\\\"b\\n\""));
+    CHECK_EQ(Json(3.5).dump(), std::string("3.5"));
+
+    std::string error;
+    Json bad = Json::parse("{\"a\": }", &error);
+    CHECK(!error.empty());
+    CHECK(bad.isNull());
+    error.clear();
+    Json::parse("[1,2", &error);
+    CHECK(!error.empty());
+
+    Json obj = Json::object();
+    obj["k"] = "v";
+    obj.set("k", 5);
+    CHECK_EQ(obj.size(), std::size_t(1));
+    CHECK_EQ(obj.getInt("k"), 5);
+    CHECK(obj.contains("k"));
+    CHECK(obj.erase("k"));
+    CHECK(!obj.contains("k"));
+    CHECK_EQ(Json::parse("{\"x\":1,\"x\":2}").getInt("x"), 2); // last value wins
+    CHECK(Json::parse("[]").isArray());
+    CHECK(Json::parse("  \"hi\" ").asString() == "hi");
+    error.clear();
+    Json::parse("\"unterminated", &error);
+    CHECK(!error.empty());
+}
+
+static void testUrl()
+{
+    // URL vs search detection
+    AddressInput a = classifyInput("https://example.com/path?q=1", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("https://example.com/path?q=1"));
+    CHECK_EQ(a.display, std::string("https://example.com/path?q=1"));
+
+    a = classifyInput("example.com", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("https://example.com"));
+
+    a = classifyInput("localhost:8080/api", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("http://localhost:8080/api"));
+
+    a = classifyInput("127.0.0.1:3000", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("http://127.0.0.1:3000"));
+
+    a = classifyInput("what is webkit", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Search);
+    CHECK_EQ(a.query, std::string("what is webkit"));
+    CHECK_EQ(a.url, std::string("https://www.google.com/search?q=what%20is%20webkit"));
+
+    a = classifyInput("what is webkit", SearchEngine::DuckDuckGo);
+    CHECK(a.kind == InputKind::Search);
+    CHECK_EQ(a.url, std::string("https://duckduckgo.com/?q=what%20is%20webkit&ia=web"));
+    CHECK_EQ(util::toLower(a.url).find("google"), std::string::npos);
+
+    a = classifyInput("webkit.org", SearchEngine::DuckDuckGo);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("https://webkit.org"));
+
+    a = classifyInput("javascript:alert(1)", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Search);
+    CHECK(util::startsWith(a.url, "https://www.google.com/search?q=javascript"));
+
+    a = classifyInput("file:///tmp/page.html", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("file:///tmp/page.html"));
+
+    a = classifyInput("about:start", SearchEngine::Google);
+    CHECK(a.kind == InputKind::StartPage);
+    CHECK(isStartPageUrl(a.url));
+
+    a = classifyInput("   ", SearchEngine::Google);
+    CHECK(a.kind == InputKind::StartPage);
+    CHECK_EQ(a.url, std::string("about:start"));
+
+    a = classifyInput("hello", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Search);
+
+    a = classifyInput("myapp://open/settings", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Url);
+    CHECK_EQ(a.url, std::string("myapp://open/settings"));
+
+    a = classifyInput("ratio:test", SearchEngine::Google);
+    CHECK(a.kind == InputKind::Search);
+
+    // Parsing and helpers
+    ParsedUrl parsed = parseUrl("https://user@Example.com:8443/a/b?x=1#frag");
+    CHECK(parsed.valid);
+    CHECK_EQ(parsed.scheme, std::string("https"));
+    CHECK_EQ(parsed.host, std::string("example.com"));
+    CHECK_EQ(parsed.port, 8443);
+    CHECK_EQ(parsed.path, std::string("/a/b"));
+    CHECK_EQ(parsed.query, std::string("x=1"));
+    CHECK_EQ(parsed.fragment, std::string("frag"));
+    CHECK_EQ(originFromUrl("https://www.example.com/a"), std::string("https://www.example.com"));
+    CHECK_EQ(originFromUrl("http://example.com:8080/a"), std::string("http://example.com:8080"));
+    CHECK_EQ(faviconUrlForPage("https://example.com/a/b"), std::string("https://example.com/favicon.ico"));
+    CHECK_EQ(displayAddress("https://www.example.com/", false), std::string("example.com"));
+    CHECK_EQ(displayAddress("https://www.example.com/a?b=1", false), std::string("example.com/a?b=1"));
+    CHECK_EQ(displayAddress("https://www.example.com/a", true), std::string("https://www.example.com/a"));
+    CHECK_EQ(displayAddress("about:start", true), std::string(""));
+    CHECK(isHttpsUrl("https://x.test"));
+    CHECK(isHttpUrl("http://x.test"));
+    CHECK(!isHttpUrl("https://x.test"));
+    CHECK(isWebUrl("https://x.test"));
+    CHECK(!isWebUrl("safari-ext://abc/popup.html"));
+    CHECK(isInternalUrl("safari-ext://abc/popup.html"));
+    CHECK_EQ(filePathFromUrl(fileUrlFromPath("/tmp/a b.html")), std::string("/tmp/a b.html"));
+
+    CHECK_EQ(searchEngineId(SearchEngine::Brave), std::string("brave"));
+    bool known = true;
+    CHECK(parseSearchEngine("nope", &known) == SearchEngine::Google);
+    CHECK(!known);
+    CHECK(parseSearchEngine("DuckDuckGo", &known) == SearchEngine::DuckDuckGo);
+    CHECK(known);
+    CHECK_EQ(searchUrl(SearchEngine::Bing, "a b"), std::string("https://www.bing.com/search?q=a%20b"));
+}
+
+static void testShortcuts()
+{
+    CHECK_EQ(normalizeShortcut("shift+primary+t"), std::string("Primary+Shift+T"));
+    CHECK_EQ(normalizeShortcut("cmd+t"), std::string("Primary+T"));
+    CHECK_EQ(normalizeShortcut("Control+Tab"), std::string("Control+Tab"));
+    CHECK_EQ(normalizeShortcut("Primary+="), std::string("Primary+="));
+    CHECK_EQ(normalizeShortcut("ctrl+minus"), std::string("Control+Minus"));
+    CHECK_EQ(normalizeShortcut("Primary+[ , alt+Left"), std::string("Primary+[,Alt+Left"));
+    CHECK(isValidShortcut("Primary+Shift+N"));
+    CHECK(!isValidShortcut(""));
+    CHECK(!isValidShortcut("T"));          // bare typing key is rejected
+    CHECK(!isValidShortcut("Primary+"));   // missing key
+    CHECK(!isValidShortcut("Bogus+T"));    // unknown token
+    CHECK(isValidShortcut("Escape"));
+    CHECK(isValidShortcut("F5"));
+    CHECK(!isValidShortcut("Primary+Shift"));
+
+    std::string mac = displayShortcut("Primary+Shift+T", "macos");
+    CHECK_EQ(mac, std::string("\xE2\x87\xA7\xE2\x8C\x98T"));
+    CHECK_EQ(displayShortcut("Primary+T", "linux"), std::string("Ctrl+T"));
+    CHECK_EQ(displayShortcut("Primary+T", "windows"), std::string("Ctrl+T"));
+    CHECK_EQ(displayShortcut("Primary+T", "android"), std::string("Ctrl+T"));
+    CHECK_EQ(displayShortcut("Primary+[,Alt+Left", "linux"), std::string("Ctrl+["));
+    CHECK_EQ(toQtKeySequence("Primary+Shift+T"), std::string("Ctrl+Shift+T"));
+    CHECK_EQ(toWebKeySpec("Primary+Shift+T"), std::string("ctrl+shift+t"));
+
+    // Event matching
+    std::string eventLinux = portableEventSpec("t", true, false, true, false, false);
+    CHECK_EQ(eventLinux, std::string("Primary+Control+Shift+T"));
+    CHECK(shortcutMatches("Primary+Shift+T", eventLinux));
+    CHECK(shortcutMatches("control+shift+tab", portableEventSpec("Tab", true, false, true, false, false))); // Ctrl is Primary and Control off Apple
+    CHECK(shortcutMatches("Primary+Shift+Tab", portableEventSpec("Tab", true, false, true, false, false)));
+    CHECK(shortcutMatches("Control+Shift+Tab", portableEventSpec("Tab", true, false, true, false, false)));
+    CHECK(!shortcutMatches("Alt+Shift+Tab", portableEventSpec("Tab", true, false, true, false, false)));
+    CHECK(shortcutMatches("Primary+Shift+T", portableEventSpec("t", true, false, true, false, false)));
+    CHECK(!shortcutMatches("Primary+T", portableEventSpec("t", true, false, true, false, false)));
+    std::string eventMac = portableEventSpec("t", true, false, false, false, true);
+    CHECK_EQ(eventMac, std::string("Primary+T"));
+    CHECK(shortcutMatches("Primary+T", eventMac));
+    std::string eventMacControl = portableEventSpec("t", false, false, false, true, true);
+    CHECK_EQ(eventMacControl, std::string("Control+T"));
+    CHECK(shortcutMatches("Control+T", eventMacControl));
+    CHECK(!shortcutMatches("Primary+T", eventMacControl));
+
+    Settings settings;
+    CHECK_EQ(settings.shortcutFor("newTab"), std::string("Primary+T"));
+    CHECK(settings.setShortcut("newTab", "primary+alt+n"));
+    CHECK_EQ(settings.shortcutFor("newTab"), std::string("Primary+Alt+N"));
+    CHECK(!settings.setShortcut("newTab", "garbage+"));
+    CHECK_EQ(settings.shortcutFor("newTab"), std::string("Primary+Alt+N"));
+    CHECK(settings.setShortcut("newTab", ""));
+    CHECK_EQ(settings.shortcutFor("newTab"), std::string("Primary+T"));
+    CHECK(settings.setShortcut("find", "Primary+F"));
+    settings.resetAllShortcuts();
+    CHECK(settings.shortcuts.empty());
+    CHECK(!shortcutActions().empty());
+    CHECK_EQ(shortcutLabel("readerMode"), std::string("Show Reader"));
+}
+
+static void testHistory()
+{
+    std::string file = tempPath("history.json");
+    HistoryStore history(file);
+    history.addVisit("https://webkit.org/", "WebKit", 1000);
+    history.addVisit("https://webkit.org/", "WebKit", 1100); // merged
+    history.addVisit("https://example.com/a", "Example A", 2000);
+    history.addVisit("https://news.example.com/", "Daily News", 3000);
+    history.addVisit("about:start", "Start", 3100);
+    history.addVisit("javascript:alert(1)", "x", 3200);
+    CHECK_EQ(history.size(), std::size_t(3));
+    CHECK_EQ(history.entries().front().url, std::string("https://news.example.com/"));
+    CHECK_EQ(history.entries().back().visitCount, 2);
+
+    history.updateTitle("https://webkit.org/", "WebKit — Open Source Web Browser Engine", 1200);
+    std::vector<HistoryEntry> found = history.search("webkit");
+    CHECK_EQ(found.size(), std::size_t(1));
+    CHECK_EQ(found.front().title, std::string("WebKit — Open Source Web Browser Engine"));
+
+    found = history.search("news daily");
+    CHECK_EQ(found.size(), std::size_t(1));
+    CHECK_EQ(found.front().url, std::string("https://news.example.com/"));
+    CHECK(history.search("example").size() >= 1);
+    CHECK_EQ(history.search("no-such-term").size(), std::size_t(0));
+    CHECK_EQ(history.search("").size(), std::size_t(3));
+
+    std::vector<SiteScore> tops = history.topSites(5);
+    CHECK(tops.size() >= 2);
+    CHECK_EQ(tops.front().url, std::string("https://webkit.org/"));
+
+    history.save();
+    HistoryStore reloaded(file);
+    CHECK_EQ(reloaded.size(), std::size_t(3));
+    CHECK_EQ(reloaded.entries().front().url, std::string("https://news.example.com/"));
+
+    std::string id = reloaded.entries().front().id;
+    CHECK(reloaded.remove(id));
+    CHECK_EQ(reloaded.size(), std::size_t(2));
+    reloaded.clear();
+    CHECK_EQ(reloaded.size(), std::size_t(0));
+
+    // Private browsing history is never persisted.
+    HistoryStore privateHistory(file, true);
+    privateHistory.addVisit("https://secret.example/", "Secret", 5000);
+    CHECK_EQ(privateHistory.size(), std::size_t(1));
+    HistoryStore after(file);
+    CHECK_EQ(after.size(), std::size_t(0));
+}
+
+static void testBookmarks()
+{
+    std::string file = tempPath("bookmarks.json");
+    BookmarkStore store(file);
+    CHECK(store.folder(BookmarkStore::kBookmarksBarId) != nullptr);
+
+    std::string folderId = store.addFolder("Work", "");
+    std::string nestedId = store.addFolder("Docs", folderId);
+    CHECK_EQ(store.childFolders("").size(), std::size_t(2));
+    CHECK_EQ(store.pathForFolder(nestedId), std::string("Work / Docs"));
+    CHECK(store.renameFolder(folderId, "Job"));
+    CHECK_EQ(store.pathForFolder(nestedId), std::string("Job / Docs"));
+    CHECK(!store.renameFolder(BookmarkStore::kBookmarksBarId, "X"));
+
+    std::string b1 = store.addBookmark("https://a.example/", "Alpha", folderId);
+    std::string b2 = store.addBookmark("https://b.example/", "Beta", folderId);
+    std::string b3 = store.addBookmark("https://c.example/", "Gamma", "bar");
+    std::string b4 = store.addBookmark("https://d.example/", "Delta", "missing-folder"); // falls back to bar
+    CHECK_EQ(store.bookmarksIn(folderId).size(), std::size_t(2));
+    CHECK_EQ(store.bookmarksIn(folderId).front().id, b1);
+    CHECK_EQ(store.bookmarksIn("bar").size(), std::size_t(2));
+    CHECK_EQ(store.findByUrl("https://c.example/")->id, b3);
+    CHECK(store.isBookmarked("https://c.example/#frag"));
+    CHECK(store.moveBookmark(b4, nestedId));
+    CHECK_EQ(store.bookmarksIn(nestedId).size(), std::size_t(1));
+    CHECK_EQ(store.search("alp").front().id, b1);
+    CHECK_EQ(store.search("").size(), std::size_t(4));
+    CHECK(store.updateBookmark(b2, "Beta 2", ""));
+    CHECK_EQ(store.bookmark(b2)->title, std::string("Beta 2"));
+
+    store.save();
+    BookmarkStore reloaded(file);
+    CHECK_EQ(reloaded.bookmarks().size(), std::size_t(4));
+    CHECK_EQ(reloaded.folders().size(), std::size_t(3));
+    CHECK(reloaded.removeFolder(folderId));
+    CHECK_EQ(reloaded.bookmarks().size(), std::size_t(1)); // the folder, its nested folder and their three bookmarks are gone
+    CHECK_EQ(reloaded.bookmarks().front().id, b3);
+    CHECK(reloaded.removeBookmark(b3));
+    CHECK_EQ(reloaded.bookmarks().size(), std::size_t(0));
+
+    // Reading list
+    std::string r1 = store.addToReadingList("https://long.example/story", "Long Story", "Once upon a time");
+    std::string r2 = store.addToReadingList("https://long.example/story", "Long Story", "Once upon a time");
+    CHECK_EQ(r1, r2);
+    CHECK_EQ(store.readingList().size(), std::size_t(1));
+    CHECK_EQ(store.unreadCount(), std::size_t(1));
+    CHECK(store.setReadingItemRead(r1, true));
+    CHECK_EQ(store.unreadCount(), std::size_t(0));
+    store.addToReadingList("https://other.example/", "Other", "");
+    CHECK_EQ(store.readingList().size(), std::size_t(2));
+    CHECK(store.removeFromReadingList(r2));
+    CHECK_EQ(store.readingList().size(), std::size_t(1));
+    BookmarkStore reloaded2(file);
+    CHECK_EQ(reloaded2.readingList().size(), std::size_t(1));
+}
+
+static void testDownloadsAndSession()
+{
+    std::string file = tempPath("downloads.json");
+    DownloadStore downloads(file);
+    DownloadItem d1 = downloads.begin("https://example.com/file.zip", "file.zip", "/tmp/file.zip", 1000);
+    CHECK_EQ(d1.state, std::string("in_progress"));
+    CHECK(d1.isActive());
+    downloads.updateProgress(d1.id, 400, 1000);
+    CHECK_EQ(downloads.find(d1.id)->progress(), 0.4);
+    DownloadItem d2 = downloads.begin("https://example.com/unknown.bin", "unknown.bin", "/tmp/unknown.bin", -1);
+    CHECK(d2.progress() < 0);
+    downloads.finish(d2.id, false, "Network error");
+    CHECK_EQ(downloads.find(d2.id)->state, std::string("failed"));
+    CHECK_EQ(downloads.activeCount(), std::size_t(1));
+    CHECK(!downloads.remove(d1.id)); // active downloads cannot be removed
+    downloads.save();
+
+    DownloadStore reloaded(file);
+    CHECK_EQ(reloaded.find(d1.id)->state, std::string("failed")); // interrupted on exit
+    CHECK_EQ(reloaded.find(d2.id)->error, std::string("Network error"));
+    DownloadItem d3 = reloaded.begin("https://example.com/a.txt", "a.txt", "/tmp/a.txt", 10);
+    reloaded.updateProgress(d3.id, 10, 10);
+    reloaded.finish(d3.id, true);
+    CHECK_EQ(reloaded.find(d3.id)->progress(), 1.0);
+    CHECK_EQ(reloaded.findByUrl("https://example.com/a.txt")->id, d3.id);
+    std::size_t before = reloaded.items().size();
+    reloaded.clearFinished();
+    CHECK_EQ(reloaded.items().size(), std::size_t(0));
+    CHECK_EQ(before, std::size_t(3));
+
+    std::string sessionFile = tempPath("session.json");
+    SessionStore session(sessionFile);
+    CHECK(!session.hasSavedSession());
+    std::vector<SessionTab> tabs = { { "https://a.example/", "A", false }, { "https://private.example/", "P", true }, { "https://b.example/", "B", false } };
+    session.save(tabs, 2);
+    SessionStore restored(sessionFile);
+    CHECK(restored.hasSavedSession());
+    CHECK_EQ(restored.tabs().size(), std::size_t(2));
+    CHECK_EQ(restored.activeIndex(), 1); // "b" was active, private tab skipped
+    CHECK_EQ(restored.tabs().at(1).url, std::string("https://b.example/"));
+    session.save(tabs, 1); // active tab is private -> first persisted tab
+    SessionStore restored2(sessionFile);
+    CHECK_EQ(restored2.activeIndex(), 0);
+    restored.clear();
+    CHECK(!restored.hasSavedSession());
+}
+
+static void testSettingsAndAutofill()
+{
+    std::string file = tempPath("settings.json");
+    Settings settings;
+    settings.homepage = "https://example.org";
+    settings.searchEngine = SearchEngine::DuckDuckGo;
+    settings.downloadDirectory = "/tmp/downloads";
+    settings.blockPopups = false;
+    settings.readerTheme = "sepia";
+    settings.readerFontSize = 130;
+    settings.defaultZoom = 1.25;
+    CHECK(settings.setShortcut("newTab", "Primary+Alt+T"));
+    settings.save(file);
+
+    Settings loaded;
+    loaded.load(file);
+    CHECK_EQ(loaded.homepage, std::string("https://example.org"));
+    CHECK(loaded.searchEngine == SearchEngine::DuckDuckGo);
+    CHECK_EQ(loaded.downloadDirectory, std::string("/tmp/downloads"));
+    CHECK(!loaded.blockPopups);
+    CHECK_EQ(loaded.readerTheme, std::string("sepia"));
+    CHECK_EQ(loaded.readerFontSize, 130);
+    CHECK_EQ(loaded.defaultZoom, 1.25);
+    CHECK_EQ(loaded.shortcutFor("newTab"), std::string("Primary+Alt+T"));
+    CHECK_EQ(loaded.shortcutFor("closeTab"), std::string("Primary+W"));
+    CHECK(loaded.readerThemeCss().find("f4ecd8") != std::string::npos);
+
+    Json hostile = Json::object();
+    hostile["searchEngine"] = "nonsense";
+    hostile["readerTheme"] = "neon";
+    hostile["readerFontSize"] = 9999;
+    hostile["defaultZoom"] = 99;
+    hostile["shortcuts"] = Json::parse("{\"newTab\":\"bad+\",\"unknownAction\":\"Primary+Q\"}");
+    Settings sanitized;
+    sanitized.fromJson(hostile);
+    CHECK(sanitized.searchEngine == SearchEngine::Google);
+    CHECK_EQ(sanitized.readerTheme, std::string("light"));
+    CHECK_EQ(sanitized.readerFontSize, 100);
+    CHECK_EQ(sanitized.defaultZoom, 1.0);
+    CHECK(sanitized.shortcuts.empty());
+
+    std::string autofillFile = tempPath("autofill.json");
+    AutofillStore autofill(autofillFile);
+    AutofillProfile profile;
+    profile.label = "Home";
+    profile.fullName = "Ada Lovelace";
+    profile.email = "ada@example.com";
+    profile.phone = "+44 20 7946 0000";
+    profile.addressLine = "12 St James's Square";
+    profile.city = "London";
+    profile.postalCode = "SW1Y 4LB";
+    profile.country = "United Kingdom";
+    std::string id = autofill.addProfile(profile);
+    CHECK_EQ(autofill.defaultProfileId(), id);
+    profile.id = id;
+    profile.city = "London";
+    profile.email = "ada@analytical.example";
+    CHECK(autofill.updateProfile(profile));
+    AutofillStore reloaded(autofillFile);
+    CHECK_EQ(reloaded.profiles().size(), std::size_t(1));
+    CHECK_EQ(reloaded.defaultProfile()->email, std::string("ada@analytical.example"));
+    CHECK(reloaded.removeProfile(id));
+    CHECK(reloaded.defaultProfile() == nullptr);
+}
+
+static void testContentBlocker()
+{
+    std::string rulesPath = util::pathJoin(WB_RESOURCES_DIR, "content-blocker.json");
+    ContentBlocker blocker;
+    std::string error;
+    CHECK(blocker.loadFromFile(rulesPath, &error));
+    if (!error.empty())
+        std::fprintf(stderr, "content blocker load error: %s\n", error.c_str());
+    CHECK_EQ(blocker.ruleCount(), std::size_t(6));
+
+    CHECK(blocker.shouldBlock("https://ad.doubleclick.net/ad.js", "https://site.example/", "script"));
+    CHECK(blocker.shouldBlock("https://ad.doubleclick.net/ad.js", "https://site.example/", "document"));
+    CHECK(!blocker.shouldBlock("https://doubleclick.net.evil.example/x", "https://site.example/", "image"));
+    CHECK(blocker.shouldBlock("https://ads.example.com/banner.png", "https://site.example/", "image"));
+    CHECK(!blocker.shouldBlock("https://ads.example.com/banner.png", "https://ads.example.com/", "image")); // first-party not blocked
+    CHECK(blocker.shouldBlock("https://cdn.ads.example.net/x.jpg", "https://news.example.com/story", "image"));
+    CHECK(!blocker.shouldBlock("https://cdn.ads.example.net/x.jpg", "https://other.example.com/story", "image"));
+
+    ContentBlockerDecision decision = blocker.evaluate("https://cdn.ads.example.net/x.jpg", "https://news.example.com/story", "image");
+    CHECK(decision.blocked);
+    CHECK_EQ(decision.hiddenSelectors.size(), std::size_t(1));
+    if (!decision.hiddenSelectors.empty())
+        CHECK(decision.hiddenSelectors.front().find(".ad-banner") != std::string::npos);
+    CHECK_EQ(blocker.cssForPage("https://news.example.com/story").find(".newsletter-popup") != std::string::npos, true);
+    CHECK_EQ(blocker.cssForPage("https://other.example/").find("ad-banner") != std::string::npos, false);
+
+    // ignore-previous-rules
+    ContentBlocker overrideBlocker;
+    CHECK(overrideBlocker.loadRules(Json::parse("[{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"block\"}},{\"trigger\":{\"url-filter\":\"example\\\\.com/ok\",\"if-domain\":[\"example.com\"]},\"action\":{\"type\":\"ignore-previous-rules\"}}]")));
+    CHECK(overrideBlocker.shouldBlock("https://example.com/no", "https://example.com/", "document"));
+    CHECK(!overrideBlocker.shouldBlock("https://example.com/ok", "https://example.com/", "document"));
+
+    // Invalid rules
+    ContentBlocker bad;
+    CHECK(!bad.loadRules(Json::parse("{}"), &error));
+    CHECK(!bad.loadRules(Json::parse("[{\"trigger\":{},\"action\":{\"type\":\"explode\"}}]"), &error));
+    CHECK(!bad.loadRules(Json::parse("[{\"trigger\":{},\"action\":{\"type\":\"css-display-none\"}}]"), &error));
+    CHECK(!bad.loadRules(Json::parse("[{\"trigger\":{\"url-filter\":\"[\"},\"action\":{\"type\":\"block\"}}]"), &error));
+
+    // Round trip through normalized JSON
+    ContentBlocker roundTrip;
+    CHECK(roundTrip.loadRules(Json::parse(blocker.rulesJson()), &error));
+    CHECK_EQ(roundTrip.ruleCount(), blocker.ruleCount());
+    CHECK(roundTrip.shouldBlock("https://ads.example.com/x", "https://site.example/", "fetch"));
+}
+
+static void testExtensions()
+{
+    // Match patterns
+    CHECK(matchPattern("<all_urls>", "https://example.com/x"));
+    CHECK(matchPattern("<all_urls>", "file:///tmp/a.html"));
+    CHECK(!matchPattern("<all_urls>", "safari-ext://abc/popup.html"));
+    CHECK(matchPattern("*://*.example.com/*", "https://a.example.com/x"));
+    CHECK(matchPattern("*://*.example.com/*", "http://example.com/"));
+    CHECK(!matchPattern("*://*.example.com/*", "https://notexample.com/"));
+    CHECK(!matchPattern("https://example.com/*", "http://example.com/"));
+    CHECK(matchPattern("https://example.com/docs/*", "https://example.com/docs/a/b"));
+    CHECK(!matchPattern("https://example.com/docs/*", "https://example.com/other"));
+    CHECK(matchPattern("http://*/*", "http://x.test/"));
+    CHECK(isValidMatchPattern("<all_urls>"));
+    CHECK(isValidMatchPattern("*://*.example.com/*"));
+    CHECK(!isValidMatchPattern("example.com/*"));
+    CHECK(!isValidMatchPattern("https://example.com"));
+    CHECK(!isValidMatchPattern("ftp:/x"));
+    CHECK(!isValidMatchPattern("*://foo.*.com/*"));
+
+    // Sample extensions that ship with the browser
+    std::string extRoot = util::pathJoin(WB_RESOURCES_DIR, "extensions");
+    std::string error;
+    ExtensionManifest tint = loadExtensionFromDirectory(util::pathJoin(extRoot, "reading-tint"), &error);
+    CHECK(tint.valid);
+    if (!tint.valid)
+        std::fprintf(stderr, "reading-tint error: %s\n", error.c_str());
+    CHECK_EQ(tint.manifestVersion, 2);
+    CHECK_EQ(tint.name, std::string("Reading Tint"));
+    CHECK_EQ(tint.popup, std::string("popup.html"));
+    CHECK_EQ(tint.contentScripts.size(), std::size_t(1));
+    CHECK_EQ(tint.contentScripts.front().runAt, std::string("document_end"));
+    CHECK(tint.hasPermission("storage"));
+    CHECK(tint.iconPath().size() > 0);
+
+    ExtensionManifest collector = loadExtensionFromDirectory(util::pathJoin(extRoot, "link-collector"), &error);
+    CHECK(collector.valid);
+    if (!collector.valid)
+        std::fprintf(stderr, "link-collector error: %s\n", error.c_str());
+    CHECK_EQ(collector.name, std::string("Link Collector")); // resolved from _locales
+    CHECK_EQ(collector.description, std::string("Shift+click a link to save it to a reading queue in the toolbar."));
+    CHECK_EQ(collector.defaultTitle, std::string("Collected Links"));
+    CHECK_EQ(collector.backgroundScripts.size(), std::size_t(1));
+    CHECK_EQ(collector.backgroundScripts.front(), std::string("background.js"));
+    CHECK(collector.hasPermission("webRequestBlocking"));
+    CHECK_EQ(collector.id, extensionIdForDirectory(util::pathJoin(extRoot, "link-collector")));
+
+    // Invalid manifests
+    auto parseText = [&](const std::string& text) {
+        std::string dir = tempPath("ext");
+        return parseExtensionManifest(text, dir, "testid", &error);
+    };
+    CHECK(!parseText("not json").valid);
+    CHECK(!parseText("{\"manifest_version\":3,\"name\":\"X\",\"version\":\"1\",\"background\":{\"service_worker\":\"bg.js\"}}").valid);
+    CHECK(error.find("Manifest V3") != std::string::npos || error.find("Manifest V3") != std::string::npos);
+    CHECK(!parseText("{\"manifest_version\":2,\"version\":\"1\"}").valid);
+    CHECK(!parseText("{\"manifest_version\":2,\"name\":\"X\",\"version\":\"1\",\"content_scripts\":[{\"matches\":[\"bad\"],\"js\":[\"a.js\"]}]}").valid);
+    CHECK(!parseText("{\"manifest_version\":2,\"name\":\"X\",\"version\":\"1\",\"content_scripts\":[{\"matches\":[\"<all_urls>\"],\"js\":[\"../../etc/passwd\"]}]}").valid);
+    CHECK(!parseText("{\"manifest_version\":2,\"name\":\"X\",\"version\":\"1\",\"content_scripts\":[{\"matches\":[\"<all_urls>\"],\"js\":[\"missing.js\"]}]}").valid);
+    CHECK(!parseText("{\"manifest_version\":2,\"name\":\"X\",\"version\":\"1\",\"background\":{\"scripts\":[\"missing.js\"]}}").valid);
+
+    // Store install / enable / disable / uninstall
+    std::string extDir = tempPath("exts");
+    std::string stateFile = util::pathJoin(extDir, "state.json");
+    util::ensureDir(extDir);
+    ExtensionStore store(extDir, stateFile);
+    store.loadAll();
+    CHECK_EQ(store.list().size(), std::size_t(0));
+    CHECK(store.installFromDirectory(util::pathJoin(extRoot, "reading-tint"), &error));
+    CHECK(store.installFromDirectory(util::pathJoin(extRoot, "link-collector"), &error));
+    CHECK_EQ(store.list().size(), std::size_t(2));
+    CHECK_EQ(store.enabledCount(), std::size_t(2));
+    CHECK(store.directoryFor(tint.id).find("reading-tint") != std::string::npos);
+    CHECK(store.setEnabled(tint.id, false));
+    CHECK(!store.isEnabled(tint.id));
+    CHECK(store.enabledManifest(tint.id) == nullptr);
+    // Installing twice replaces, not duplicates
+    CHECK(store.installFromDirectory(util::pathJoin(extRoot, "reading-tint"), &error, true));
+    CHECK_EQ(store.list().size(), std::size_t(2));
+    CHECK(store.isEnabled(tint.id));
+    ExtensionStore reloaded(extDir, stateFile);
+    reloaded.loadAll();
+    CHECK_EQ(reloaded.list().size(), std::size_t(2));
+    CHECK(reloaded.isEnabled(collector.id));
+    CHECK(reloaded.uninstall(collector.id));
+    CHECK_EQ(reloaded.list().size(), std::size_t(1));
+    CHECK(!reloaded.uninstall("nope"));
+
+    // Injection plan
+    std::string extDir2 = tempPath("exts2");
+    util::ensureDir(extDir2);
+    ExtensionStore store2(extDir2, util::pathJoin(extDir2, "state.json"));
+    store2.loadAll();
+    CHECK(store2.installFromDirectory(util::pathJoin(extRoot, "reading-tint"), &error));
+    CHECK(store2.installFromDirectory(util::pathJoin(extRoot, "link-collector"), &error));
+    auto idle = extpages::contentScriptInjections(store2, "https://example.com/page", 7, "document_idle", "webkit");
+    CHECK_EQ(idle.size(), std::size_t(1)); // link-collector runs at document_idle
+    CHECK_EQ(idle.front().extensionId, collector.id);
+    CHECK(idle.front().js.find("__safariExtBoot") != std::string::npos);
+    CHECK(idle.front().js.find("link-collector:add") != std::string::npos);
+    auto end = extpages::contentScriptInjections(store2, "https://example.com/page", 7, "document_end", "webkit");
+    CHECK_EQ(end.size(), std::size_t(1)); // reading-tint at document_end
+    CHECK(end.front().js.find("data-reading-tint") != std::string::npos);
+    CHECK_EQ(extpages::contentScriptInjections(store2, "https://www.google.com/search?q=x", 7, "document_end", "webkit").size(), std::size_t(0)); // excluded
+    CHECK_EQ(extpages::contentScriptInjections(store2, "about:blank", 7, "document_end", "webkit").size(), std::size_t(0));
+    CHECK_EQ(extpages::contentScriptInjections(store2, "https://example.com/", 7, "document_start", "webkit").size(), std::size_t(0));
+    CHECK_EQ(end.front().contextId, extpages::contextIdForContent(7, tint.id, "document_end"));
+
+    // Extension pages: popup served as file (desktop) and inlined (Android)
+    std::string popupUrl = "safari-ext://" + tint.id + "/popup.html";
+    extpages::SchemeReply raw = extpages::serveSchemeRequest(store2, popupUrl, false, "webkit", 3);
+    CHECK(raw.found);
+    CHECK_EQ(raw.mime, std::string("text/html"));
+    CHECK(raw.body.find("<script src=\"popup.js\">") != std::string::npos);
+    CHECK(raw.body.find("__safariExtBoot") == std::string::npos);
+    extpages::SchemeReply inlined = extpages::serveSchemeRequest(store2, popupUrl, true, "prompt", 3);
+    CHECK(inlined.found);
+    CHECK(inlined.body.find("__safariExtBoot") != std::string::npos);
+    CHECK(inlined.body.find("\"transport\":\"prompt\"") != std::string::npos);
+    CHECK(inlined.body.find("<script src=") == std::string::npos);
+    CHECK(inlined.body.find("reading-tint:set") != std::string::npos); // popup.js inlined
+    CHECK(inlined.body.find("<style data-from=\"popup.css\">") != std::string::npos);
+    extpages::SchemeReply js = extpages::serveSchemeRequest(store2, "safari-ext://" + tint.id + "/popup.js", false, "webkit", 3);
+    CHECK(js.found);
+    CHECK(js.mime.find("javascript") != std::string::npos);
+    extpages::SchemeReply traversal = extpages::serveSchemeRequest(store2, "safari-ext://" + tint.id + "/../manifest.json", false, "webkit", 3);
+    CHECK(traversal.found && traversal.body == "Not found"); // directory traversal is refused
+    CHECK(!extpages::serveSchemeRequest(store2, "safari-ext://unknown/popup.html", false, "webkit", 3).found);
+    extpages::SchemeReply bg = extpages::serveSchemeRequest(store2, "safari-ext://" + collector.id + "/_generated_background_page.html", true, "prompt", -1);
+    CHECK(bg.found);
+    CHECK(bg.body.find("background.js") == std::string::npos || bg.body.find("<script src=") == std::string::npos);
+    CHECK(bg.body.find("webRequest.onBeforeRequest") != std::string::npos); // background.js inlined
+    extpages::SchemeReply bgRaw = extpages::serveSchemeRequest(store2, "safari-ext://" + collector.id + "/_generated_background_page.html", false, "webkit", -1);
+    CHECK(bgRaw.body.find("<script src=\"safari-ext://" + collector.id + "/background.js\"></script>") != std::string::npos);
+}
+
+static void testExtensionRuntime()
+{
+    std::string extRoot = util::pathJoin(WB_RESOURCES_DIR, "extensions");
+    std::string extDir = tempPath("exts");
+    util::ensureDir(extDir);
+    ExtensionStore store(extDir, util::pathJoin(extDir, "state.json"));
+    store.loadAll();
+    std::string error;
+    CHECK(store.installFromDirectory(util::pathJoin(extRoot, "link-collector"), &error));
+    const ExtensionRecord* record = store.list().front();
+    const std::string extId = record->manifest.id;
+
+    ExtensionRuntime runtime(store, util::pathJoin(extDir, "runtime-state.json"));
+    int nextTabId = 100;
+    Json fakeTabs = Json::array();
+    {
+        Json tab = Json::object();
+        tab["id"] = 1;
+        tab["index"] = 0;
+        tab["windowId"] = 1;
+        tab["active"] = true;
+        tab["url"] = "https://example.com/";
+        tab["title"] = "Example";
+        tab["status"] = "complete";
+        fakeTabs.push(tab);
+    }
+    runtime.setHostCall([&](const std::string& op, const Json& args, const std::string&) -> Json {
+        if (op == "tabs.query")
+            return fakeTabs;
+        if (op == "tabs.get") {
+            for (const Json& tab : fakeTabs.items()) {
+                if (tab.getInt("id") == args.getInt("tabId"))
+                    return tab;
+            }
+            return Json();
+        }
+        if (op == "tabs.create" || op == "windows.create") {
+            Json tab = Json::object();
+            tab["id"] = ++nextTabId;
+            tab["index"] = static_cast<int>(fakeTabs.size());
+            tab["windowId"] = 1;
+            tab["active"] = args.getBool("active", true);
+            tab["url"] = args.getString("url");
+            tab["title"] = "";
+            tab["status"] = "loading";
+            fakeTabs.push(tab);
+            return tab;
+        }
+        if (op == "tabs.update") {
+            for (Json& tab : fakeTabs.items()) {
+                if (tab.getInt("id") == args.getInt("tabId") && args.at("props").isObject()) {
+                    if (args.at("props").contains("url"))
+                        tab["url"] = args.at("props").getString("url");
+                }
+            }
+            return Json();
+        }
+        if (op == "tabs.remove") {
+            Json kept = Json::array();
+            for (const Json& tab : fakeTabs.items()) {
+                if (tab.getInt("id") != args.getInt("tabId"))
+                    kept.push(tab);
+            }
+            fakeTabs = kept;
+            return Json();
+        }
+        if (op == "tabs.executeScript")
+            return Json();
+        return Json();
+    });
+
+    auto send = [&](const std::string& contextId, const std::string& method, const Json& params, long long now = 0) -> std::string {
+        Json req = Json::object();
+        req["id"] = 1;
+        req["method"] = method;
+        req["params"] = params;
+        return runtime.handleRequest(extId, contextId, req.dump(-1), now);
+    };
+    auto parseResponse = [](const std::string& text) { return Json::parse(text); };
+
+    // Unregistered context is rejected
+    CHECK(parseResponse(send("bg", "storage.local.get", Json::parse("{\"keys\":null}"))).getBool("ok") == false);
+
+    // Register background and content contexts
+    runtime.registerContext(extId, "bg", -1, "background", "safari-ext://" + extId + "/_generated_background_page.html");
+    runtime.registerContext(extId, extpages::contextIdForContent(1, extId, "document_idle"), 1, "content", "https://example.com/");
+    std::vector<ExtensionOutbound> startup = runtime.takeOutbound();
+    bool sawInstalled = false, sawStartup = false;
+    for (const auto& out : startup) {
+        if (out.js.find("runtime.onInstalled") != std::string::npos && out.js.find("install") != std::string::npos)
+            sawInstalled = true;
+        if (out.js.find("runtime.onStartup") != std::string::npos)
+            sawStartup = true;
+    }
+    CHECK(sawInstalled);
+    CHECK(sawStartup);
+    // Second registration in the same version does not fire onInstalled again
+    runtime.unregisterContext(extId, "bg");
+    runtime.registerContext(extId, "bg", -1, "background", "safari-ext://" + extId + "/_generated_background_page.html");
+    startup = runtime.takeOutbound();
+    sawInstalled = false;
+    for (const auto& out : startup) {
+        if (out.js.find("runtime.onInstalled") != std::string::npos)
+            sawInstalled = true;
+    }
+    CHECK(!sawInstalled);
+
+    // storage set/get + onChanged broadcast
+    Json setParams = Json::parse("{\"items\":{\"links\":[{\"url\":\"https://a.example/\"}],\"tintEnabled\":true}}");
+    std::string contentCtx = extpages::contextIdForContent(1, extId, "document_idle");
+    CHECK(parseResponse(send(contentCtx, "storage.local.set", setParams)).getBool("ok"));
+    std::vector<ExtensionOutbound> events = runtime.takeOutbound();
+    bool sawStorageEvent = false;
+    for (const auto& out : events) {
+        if (out.js.find("storage.onChanged") != std::string::npos && out.js.find("tintEnabled") != std::string::npos)
+            sawStorageEvent = true;
+    }
+    CHECK(sawStorageEvent);
+    Json got = parseResponse(send(contentCtx, "storage.local.get", Json::parse("{\"keys\":{\"tintEnabled\":false,\"missing\":42}}")));
+    CHECK(got.getBool("ok"));
+    CHECK(got.at("result").getBool("tintEnabled"));
+    CHECK_EQ(got.at("result").getInt("missing"), 42);
+    CHECK(!got.at("result").contains("links")); // defaults only for missing keys
+    got = parseResponse(send(contentCtx, "storage.local.get", Json::parse("{\"keys\":null}")));
+    CHECK(got.at("result").contains("links"));
+    got = parseResponse(send(contentCtx, "storage.local.remove", Json::parse("{\"keys\":\"tintEnabled\"}")));
+    CHECK(got.getBool("ok"));
+    runtime.takeOutbound();
+    got = parseResponse(send(contentCtx, "storage.local.get", Json::parse("{\"keys\":\"tintEnabled\"}")));
+    CHECK(!got.at("result").contains("tintEnabled"));
+    got = parseResponse(send(contentCtx, "storage.local.clear", Json::object()));
+    CHECK(got.getBool("ok"));
+    runtime.takeOutbound();
+
+    // runtime.sendMessage from content -> background, async response back
+    Json msgParams = Json::object();
+    msgParams["message"] = Json::parse("{\"type\":\"link-collector:add\",\"url\":\"https://a.example/\",\"title\":\"A\"}");
+    std::string deferred = send(contentCtx, "runtime.sendMessage", msgParams, 1000);
+    CHECK_EQ(deferred, std::string()); // response arrives later
+    CHECK_EQ(runtime.pendingCount(), std::size_t(1));
+    std::vector<ExtensionOutbound> fanout = runtime.takeOutbound();
+    CHECK_EQ(fanout.size(), std::size_t(1));
+    CHECK_EQ(fanout.front().contextId, std::string("bg"));
+    CHECK(fanout.front().js.find("runtime.onMessage") != std::string::npos);
+    CHECK(fanout.front().js.find("link-collector:add") != std::string::npos);
+    // Extract the generated messageId
+    std::string js = fanout.front().js;
+    std::size_t idPos = js.find("m1");
+    CHECK(idPos != std::string::npos);
+    Json respondParams = Json::parse("{\"messageId\":\"m1\",\"response\":{\"ok\":true,\"count\":1}}");
+    CHECK_EQ(send("bg", "runtime._respond", respondParams), std::string());
+    std::vector<ExtensionOutbound> replies = runtime.takeOutbound();
+    CHECK_EQ(replies.size(), std::size_t(1));
+    CHECK_EQ(replies.front().contextId, contentCtx);
+    CHECK(replies.front().js.find("\\\"ok\\\":true") != std::string::npos);
+    CHECK(replies.front().js.find("\\\"count\\\":1") != std::string::npos);
+    CHECK_EQ(runtime.pendingCount(), std::size_t(0));
+
+    // No receiver -> immediate null result
+    runtime.unregisterContext(extId, "bg");
+    got = parseResponse(send(contentCtx, "runtime.sendMessage", msgParams, 2000));
+    CHECK(got.getBool("ok"));
+    CHECK(got.at("result").isNull());
+    CHECK_EQ(runtime.pendingCount(), std::size_t(0));
+    runtime.registerContext(extId, "bg", -1, "background", "safari-ext://" + extId + "/_generated_background_page.html");
+    runtime.takeOutbound();
+
+    // Send to a tab -> content script
+    runtime.registerContext(extId, contentCtx, 1, "content", "https://example.com/");
+    Json tabMsg = Json::object();
+    tabMsg["tabId"] = 1;
+    tabMsg["message"] = Json::parse("{\"type\":\"hello\"}");
+    CHECK_EQ(send("bg", "tabs.sendMessage", tabMsg, 3000), std::string());
+    fanout = runtime.takeOutbound();
+    CHECK_EQ(fanout.size(), std::size_t(1));
+    CHECK_EQ(fanout.front().contextId, contentCtx);
+    CHECK(fanout.front().js.find("sender") != std::string::npos);
+    got = parseResponse(send("bg", "tabs.sendMessage", Json::parse("{\"tabId\":99,\"message\":null}")));
+    CHECK(!got.getBool("ok")); // receiving end does not exist
+
+    // Timeout for unanswered messages
+    runtime.expirePending(3000 + 6000, 5000);
+    replies = runtime.takeOutbound();
+    CHECK_EQ(replies.size(), std::size_t(1));
+    CHECK(replies.front().js.find("\\\"pendingId\\\":1") != std::string::npos);
+    CHECK_EQ(runtime.pendingCount(), std::size_t(0));
+
+    // browserAction state
+    CHECK(parseResponse(send("bg", "browserAction.setBadgeText", Json::parse("{\"details\":{\"text\":\"3\"}}"))).getBool("ok"));
+    CHECK(parseResponse(send("bg", "browserAction.setBadgeBackgroundColor", Json::parse("{\"details\":{\"color\":[0,113,227,255]}}"))).getBool("ok"));
+    CHECK(parseResponse(send("bg", "browserAction.setTitle", Json::parse("{\"details\":{\"title\":\"Collected (3)\"}}"))).getBool("ok"));
+    CHECK_EQ(runtime.actionState(extId).badgeText, std::string("3"));
+    CHECK_EQ(runtime.actionState(extId).badgeColor, std::string("rgba(0,113,227,1.00)"));
+    CHECK_EQ(runtime.actionState(extId).title, std::string("Collected (3)"));
+    got = parseResponse(send("bg", "browserAction.getBadgeText", Json::object()));
+    CHECK_EQ(got.getString("result"), std::string("3"));
+    got = parseResponse(send("bg", "browserAction.getPopup", Json::object()));
+    CHECK_EQ(got.getString("result"), std::string("popup.html")); // manifest default
+    CHECK(parseResponse(send("bg", "browserAction.setPopup", Json::parse("{\"details\":{\"popup\":\"popup.html\"}}"))).getBool("ok"));
+
+    // tabs API
+    got = parseResponse(send("bg", "tabs.query", Json::parse("{\"queryInfo\":{\"active\":true}}")));
+    CHECK(got.getBool("ok"));
+    CHECK_EQ(got.at("result").size(), std::size_t(1));
+    got = parseResponse(send("bg", "tabs.query", Json::parse("{\"queryInfo\":{\"url\":\"https://example.com/*\"}}")));
+    CHECK_EQ(got.at("result").size(), std::size_t(1));
+    got = parseResponse(send("bg", "tabs.query", Json::parse("{\"queryInfo\":{\"url\":\"https://other.example/*\"}}")));
+    CHECK_EQ(got.at("result").size(), std::size_t(0));
+    got = parseResponse(send("bg", "tabs.create", Json::parse("{\"props\":{\"url\":\"https://new.example/\",\"active\":true}}")));
+    CHECK(got.getBool("ok"));
+    CHECK_EQ(got.at("result").getInt("id"), 101);
+    CHECK_EQ(got.at("result").getString("url"), std::string("https://new.example/"));
+    got = parseResponse(send("bg", "tabs.get", Json::parse("{\"tabId\":101}")));
+    CHECK_EQ(got.at("result").getString("url"), std::string("https://new.example/"));
+    got = parseResponse(send("bg", "tabs.get", Json::parse("{\"tabId\":555}")));
+    CHECK(!got.getBool("ok"));
+    CHECK(parseResponse(send("bg", "tabs.update", Json::parse("{\"tabId\":101,\"props\":{\"url\":\"https://updated.example/\"}}"))).getBool("ok"));
+    CHECK(parseResponse(send("bg", "tabs.remove", Json::parse("{\"tabId\":101}"))).getBool("ok"));
+    CHECK(!parseResponse(send("bg", "tabs.get", Json::parse("{\"tabId\":101}"))).getBool("ok"));
+    got = parseResponse(send("bg", "tabs.executeScript", Json::parse("{\"tabId\":1,\"details\":{\"code\":\"document.title = 'x';\"}}")));
+    CHECK(got.getBool("ok"));
+    CHECK(got.at("result").isArray());
+
+    // webRequest blocking filter
+    Json filter = Json::parse("{\"filter\":{\"urls\":[\"*://*.doubleclick.net/*\"],\"types\":[\"main_frame\"]}}");
+    CHECK(parseResponse(send("bg", "webRequest.addBlockingListener", filter)).getBool("ok"));
+    std::string blocker;
+    CHECK(runtime.shouldBlockUrl("https://ad.doubleclick.net/x", "https://site.example/", "document", &blocker));
+    CHECK_EQ(blocker, extId);
+    CHECK(!runtime.shouldBlockUrl("https://ad.doubleclick.net/x", "https://site.example/", "script"));
+    CHECK(!runtime.shouldBlockUrl("https://example.com/", "https://site.example/", "document"));
+
+    // Events relayed to background
+    runtime.tabEvent("tabs.onUpdated", 1, Json::parse("{\"status\":\"complete\"}"), fakeTabs.at(std::size_t(0)));
+    events = runtime.takeOutbound();
+    bool sawTabUpdate = false;
+    for (const auto& out : events) {
+        if (out.contextId == "bg" && out.js.find("tabs.onUpdated") != std::string::npos)
+            sawTabUpdate = true;
+    }
+    CHECK(sawTabUpdate);
+    runtime.actionClicked(extId, fakeTabs.at(std::size_t(0)));
+    events = runtime.takeOutbound();
+    CHECK_EQ(events.size(), std::size_t(1));
+    CHECK(events.front().js.find("browserAction.onClicked") != std::string::npos);
+
+    // State persists across instances
+    runtime.save();
+    ExtensionRuntime reloaded(store, util::pathJoin(extDir, "runtime-state.json"));
+    CHECK_EQ(reloaded.actionState(extId).badgeText, std::string("3"));
+    CHECK_EQ(reloaded.actionState(extId).badgeColor, std::string("rgba(0,113,227,1.00)"));
+
+    // Disabled extensions stop working
+    CHECK(store.setEnabled(extId, false));
+    got = parseResponse(send("content", "storage.local.get", Json::parse("{\"keys\":null}")));
+    CHECK(!got.getBool("ok"));
+    CHECK(!reloaded.shouldBlockUrl("https://ad.doubleclick.net/x", "https://site.example/", "document"));
+    got = parseResponse(send("bg", "runtime.getManifest", Json::object()));
+    CHECK(!got.getBool("ok"));
+    CHECK(store.setEnabled(extId, true));
+    got = parseResponse(send("bg", "runtime._hello", Json::object()));
+    CHECK(got.getBool("ok"));
+    CHECK_EQ(extpages::serveSchemeRequest(store, "safari-ext://" + extId + "/manifest.json", false, "webkit", -1).body.find("Link Collector"), std::string::npos); // manifest.json is never served to pages
+    Json manifestForBoot = Json::parse(extpages::manifestJson(store.find(extId)->manifest));
+    CHECK_EQ(manifestForBoot.getString("name"), std::string("Link Collector"));
+    got = parseResponse(send("bg", "nonexistent.method", Json::object()));
+    CHECK(!got.getBool("ok"));
+}
+
+static void testStartPageAndScripts()
+{
+    page_scripts::StartPageData data;
+    SiteScore site;
+    site.url = "https://webkit.org/";
+    site.title = "WebKit & <Friends>";
+    data.topSites.push_back(site);
+    Bookmark bm;
+    bm.url = "https://example.com/a?b=1&c=2";
+    bm.title = "Example \"quoted\"";
+    data.bookmarksBar.push_back(bm);
+    data.privateMode = true;
+    data.shortcutDisplay["showHistory"] = "Ctrl+Y";
+    std::string html = page_scripts::startPageHtml(data);
+    CHECK(html.find("<!doctype html>") == 0);
+    CHECK(html.find("WebKit &amp; &lt;Friends&gt;") != std::string::npos);
+    CHECK(html.find("href=\"https://webkit.org/\"") != std::string::npos);
+    CHECK(html.find("Example &quot;quoted&quot;") != std::string::npos);
+    CHECK(html.find("safari-start://history") != std::string::npos);
+    CHECK(html.find("Ctrl+Y") != std::string::npos);
+    CHECK(html.find("Private Browsing") != std::string::npos);
+    CHECK(html.find("prefers-color-scheme: dark") != std::string::npos);
+
+    page_scripts::FindResult find = page_scripts::parseFindResult("\"{\\\"count\\\":3,\\\"index\\\":1}\"");
+    CHECK(find.valid);
+    CHECK_EQ(find.count, 3);
+    CHECK_EQ(find.index, 1);
+    CHECK(page_scripts::parseFindResult("{\"count\":0,\"index\":-1}").valid);
+    CHECK(!page_scripts::parseReaderAvailable("\"{\\\"available\\\":true}\"") == false);
+
+    std::string findJs = page_scripts::findSearchJs("a\"b</script>", true, false);
+    CHECK(findJs.find("window.__safariFind(\"a\\\"b\\u003c/script\\u003e\"") != std::string::npos);
+    CHECK(page_scripts::findInstallJs().find("__safariFind") != std::string::npos);
+    CHECK(page_scripts::readerOpenJs("sepia", 120).find("window.__safariReader.open(\"sepia\",120)") != std::string::npos);
+
+    AutofillProfile profile;
+    profile.fullName = "Ada";
+    profile.email = "ada@example.com";
+    std::string fill = page_scripts::autofillFillJs(profile);
+    CHECK(fill.find("__safariAutofill.fill") != std::string::npos);
+    CHECK(fill.find("ada@example.com") != std::string::npos);
+    CHECK(fill.find("\"id\"") == std::string::npos); // the profile id is not exposed to the page
+    AutofillProfile captured = page_scripts::parseAutofillCapture("\"{\\\"fullName\\\":\\\"Ada\\\",\\\"email\\\":\\\"ada@example.com\\\"}\"");
+    CHECK_EQ(captured.fullName, std::string("Ada"));
+    CHECK_EQ(captured.email, std::string("ada@example.com"));
+    std::vector<std::string> icons = page_scripts::parseFaviconCandidates("{\"icons\":[\"https://a.test/i.png\",\"\"]}");
+    CHECK_EQ(icons.size(), std::size_t(1));
+}
+
+int main()
+{
+    gTempRoot = (std::filesystem::temp_directory_path() / "wb-core-tests").generic_string();
+    std::error_code ec;
+    std::filesystem::remove_all(gTempRoot, ec);
+    util::ensureDir(gTempRoot);
+
+    testJson();
+    testUrl();
+    testShortcuts();
+    testHistory();
+    testBookmarks();
+    testDownloadsAndSession();
+    testSettingsAndAutofill();
+    testContentBlocker();
+    testExtensions();
+    testExtensionRuntime();
+    testStartPageAndScripts();
+
+    std::filesystem::remove_all(gTempRoot, ec);
+    if (gFailures == 0) {
+        std::printf("core_tests: all %d checks passed\n", gChecks);
+        return 0;
+    }
+    std::fprintf(stderr, "core_tests: %d of %d checks FAILED\n", gFailures, gChecks);
+    return 1;
+}

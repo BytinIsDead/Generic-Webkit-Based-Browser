@@ -1,2 +1,133 @@
-# Generic-Webkit-Based-Browser
-the name explains it all
+# WebKit Browser
+
+A cross-platform, Safari-style web browser that renders **only with WebKit** — no Chromium/Blink, no Rust.
+It runs on macOS, Windows, Linux, Android and iOS, and supports **Manifest V2** extensions on every platform.
+
+| Platform | Rendering engine | UI layer | Status |
+|---|---|---|---|
+| Linux | WebKitGTK 4.1 (`webkit2gtk-4.1`) | C++17 + Qt 6 Widgets, WebKit view embedded through X11 (`XReparentWindow`) | Built and run on Linux (see *Verification*) |
+| macOS | System WebKit (`WKWebView`) | Same Qt 6 desktop app, `WKWebView` inside an `NSView` | Source complete, not compiled here |
+| Windows | WebKit Windows port (**WinCairo**, built from the WebKit repository) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete, not compiled here |
+| Android | WPE WebKit Android port (`org.wpewebkit.wpeview`) | Kotlin + AndroidX views | Source complete, not compiled here |
+| iOS | System WebKit (`WKWebView`) | SwiftUI | Source complete, not compiled here |
+
+## Tech stack and why
+
+- **C++17 shared core** (`core/`) for everything that is platform-independent: URL/search parsing, JSON, settings, session, history, bookmarks, reading list, downloads, autofill, shortcuts, MV2 extension parsing and runtime, page scripts (find, Reader, autofill, favicon), content-blocker rules.
+- **C++17 engine abstraction** (`engine/include/browser/engine.hpp`) implemented once per WebKit port.
+- **Qt 6 Widgets desktop UI** (`desktop/`) for Linux, macOS and Windows. Qt is used only for widgets, layout and native window chrome — **not** Qt WebEngine. Native WebKit views are embedded as child windows through native handles, so the rendering engine is always WebKit.
+- **SwiftUI on iOS** and **Kotlin on Android** use each platform's native WebKit port directly.
+
+No Go/Java cross-language bridge is needed on desktop; the mobile apps use platform-native WebKit APIs directly.
+
+## Repository layout
+
+```
+core/            shared platform-independent core (C++17) + core/tests/core_tests.cpp
+engine/
+  include/browser/engine.hpp   BrowserEngine interface, EngineCallbacks, EngineOptions, NativeHandle
+  linux/engine_webkitgtk.cpp   WebKitGTK implementation (working, tested)
+  apple/engine_wkwebview.mm    WKWebView / WKWebExtension implementation (macOS)
+  windows/engine_wincairo.cpp  WinCairo WKView implementation
+desktop/         Qt 6 desktop app (main window, tabs, toolbar, sidebar, dialogs, extension host, themes)
+  mac/share.mm   native macOS share picker
+resources/       JS page scripts, sample MV2 extensions, content-blocker.json
+ios/             SwiftUI iOS app + Xcode project
+android/         Kotlin WPEView Android app + Gradle project
+ci/              SSH + screen CI runner setup, scripts and per-platform build commands
+.github/         GitHub Actions workflows that orchestrate remote builds over SSH
+scripts/         local build/package helpers (build-linux.sh, build-macos.sh, build-windows.ps1, ...)
+packaging/       .desktop file, icon, macOS Info.plist template
+docs/            build-linux.md, build-macos.md, build-windows.md
+CMakeLists.txt   desktop build (Linux, macOS, Windows)
+```
+
+## Engine abstraction design
+
+`engine/include/browser/engine.hpp` is the only header the UI knows about:
+
+- `browser::BrowserEngine` — one object per web view (tab, background page or popup): navigation (`loadUrl`, `back`, `forward`, `reload`, `stop`), JavaScript evaluation, zoom, document-start scripts, content-blocker installation, focus, visibility, bounds and `attachTo(NativeHandle)`.
+- `NativeHandle` carries the host's native view (`void*` pointer plus an integer id). Each platform engine embeds the real WebKit view into it: GTK window reparented into the Qt X11 window (Linux), `WKWebView` added as a subview of the host `NSView` (macOS), `WKView` parented into the host `HWND` (Windows).
+- `EngineCallbacks` reports everything back to the UI: load started/finished/progress, URL/title, navigation state, hovered link, favicon, new-tab and popup requests, navigation policy, downloads (request + progress), JavaScript dialogs, script messages, custom-scheme requests (`safari-start://`, `safari-ext://`), process termination, key events and page focus.
+- `EngineOptions` carries private-mode, data directory, popup-blocking, JavaScript and user-agent settings.
+- `browser::createBrowserEngine(options)` is implemented once per platform and selected at link time.
+- `browser::linuxPumpGtkEvents()` pumps the GLib main context from the Qt event loop on Linux.
+
+Navigation policy, JavaScript dialogs, popups, downloads, custom schemes and keyboard shortcuts are therefore handled identically by the shared desktop UI on all three desktop platforms.
+
+## Windows: WebKit porting path
+
+Windows has no system WebKit, so the browser uses the **WinCairo** port built from source:
+
+1. Clone `https://github.com/WebKit/WebKit.git` and open a WebKit developer command prompt (`Tools/Scripts/update-webkit-dependencies` / `update-webkit-wincairo-libs` to fetch dependencies).
+2. Build with `Tools/Scripts/build-webkit --wincairo --release` (or `Tools/PlatformWin.cmd`). This is a multi-hour build; in CI it runs inside `screen` (see `ci/`).
+3. Build this browser with `scripts/build-windows.ps1 -WebKitBuildDir <WebKitBuild/Release>`; CMake links `engine/windows/engine_wincairo.cpp` against the WinCairo headers and import libraries.
+
+`engine/windows/engine_wincairo.cpp` uses the public WebKit C API (`WKViewCreate`, `WKPage*Client` callbacks, `WKDownloadClient`, `WKUserContentController` message handler named `safariExt`, `WKPageLoadHTMLString`/`WKPageLoadFile` for the browser's custom schemes, and an HWND subclass for key forwarding). There is no Chromium fallback. Details and caveats are in `docs/build-windows.md` and the header comment of the file.
+
+## Manifest V2 extension strategy per platform
+
+MV2 is supported everywhere extensions work; MV3-only substitution is not used.
+
+| Platform | Mechanism |
+|---|---|
+| macOS 15.4+ | `WKWebExtension` + `WKWebExtensionContext` + `WKWebExtensionController` in `engine/apple/engine_wkwebview.mm` (loads unpacked MV2 extensions from `<dataDir>/extensions`), with the JS-shim path kept as fallback for hosts that do not use the native API. |
+| iOS 18.4+ | `WKWebExtension` via the Objective-C bridge (`ios/WebKitBrowser/WBNativeExtensions.m`). |
+| iOS < 18.4 | Own MV2 runtime in Swift (`ExtensionManager.swift`): manifest parser, background page in a hidden `WKWebView`, content scripts, `chrome.*` shim over the `safariExt` message handler and native storage/messaging/tabs/action handlers. |
+| Linux, Windows | Own MV2 engine in the shared core: `core/src/extensions.cpp` parses MV2 manifests (content scripts, background page/scripts, browser/page action, permissions), `core/src/extension_runtime.cpp` implements the `chrome.*` API (runtime messaging, storage, tabs, windows, action badge/title/popup, i18n, webRequest, extension aliases), `resources/js/shim.js` is the page-side `chrome.*` shim talking to the host over `window.webkit.messageHandlers.safariExt`. The desktop host runs background pages and action popups in hidden WebKit views and injects content scripts in `run_at` order. |
+| Android | Own MV2 runtime in Kotlin (`android/.../extensions/`): `ManifestParser` + `Mv2Runtime` + hidden WPEView background pages + the same `shim.js` protocol through a JavaScript bridge. |
+
+Details common to all platforms: unpacked extensions live in `<dataDir>/extensions/<name>`; extension id is `wb` + the first 14 hex characters of the 64-bit FNV-1a hash of the lower-cased folder name; state is stored in `extensions-state.json` / `extension-state.json`. Two sample MV2 extensions ship in `resources/extensions/` (`reading-tint` with a content script, storage, action popup and badge; `link-collector` with a background page, tabs API and action popup).
+
+**Content blocking:** Apple platforms compile `resources/content-blocker.json` to `WKContentRuleList`; WebKitGTK compiles the same rules to a `WebKitUserContentFilter`; WinCairo and Android use the CSS/JS fallback because their APIs expose no native content-filter hook (documented in the engine/app sources).
+
+## Safari-familiarity choices
+
+- Unified smart search/address bar: URL vs. search detection, configurable engine (Google, DuckDuckGo), lock icon for HTTPS, warning icon for HTTP, Reader button when the page is readable.
+- Safari toolbar layout: sidebar toggle, back/forward, smart search field, reload/stop, share, new tab; a "+" at the end of the tab strip.
+- Tab bar with favicons, titles and close buttons; home icon on the start page tab.
+- Optional left sidebar with Bookmarks (folders) and Reading List, plus a bookmarks bar.
+- Thin progress bar under the address bar, status-bar link preview, page title in the window title bar.
+- System dark mode (Qt follows the platform colour scheme; CSS tokens for light/dark; Android values-night; iOS system colours), tab and sidebar transitions.
+- Searchable history viewer, bookmarks manager with folders/reading list, download manager with progress.
+- Find-in-page with highlight and match count, zoom in/out/reset, Reader mode (injected CSS/JS that strips clutter), private browsing (non-persistent data store or isolated data directory), basic form autofill from a saved profile.
+- Native JavaScript dialogs, popup blocking with an explicit override, file upload and download support.
+- Remappable keyboard shortcuts: `Cmd` on macOS/iOS, `Ctrl` on Windows/Linux/Android; defaults follow Safari (smart search field, new/close tab, find, reload, Reader, bookmark, reading list, autofill, back/forward, zoom...), editable in Settings.
+- Start page / Top Sites grid with Favorites and frequently used sites, plus internal links (History, Bookmarks, Reading List, Downloads, Settings, New Private Tab).
+- Native share: `NSSharingServicePicker` on macOS, `UIActivityViewController` on iOS, `ACTION_SEND` chooser on Android, `QDesktopServices`/clipboard-based share dialog on Linux/Windows.
+- Session and tab state restored on relaunch (JSON under the profile directory).
+
+## Build and run
+
+Desktop (Linux, macOS, Windows) uses CMake ≥ 3.21:
+
+```bash
+# Linux
+./scripts/build-linux.sh            # then run ./build/webkit-browser
+# macOS
+./scripts/build-macos.sh            # then open build/webkit-browser.app
+# Windows (after building WinCairo, see docs/build-windows.md)
+pwsh scripts/build-windows.ps1 -WebKitBuildDir C:\WebKit\WebKitBuild\Release
+```
+
+Full instructions, dependencies and troubleshooting: `docs/build-linux.md`, `docs/build-macos.md`, `docs/build-windows.md`, `ios/README.md`, `android/README.md`.
+
+Desktop command line options: `--data-dir <dir>`, `--theme light|dark|system`, `--private`, `--install-extension <dir>`, `--screenshot <file>`, `--exit-after <ms>`, followed by optional URLs.
+
+Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks covering URL/search, JSON, settings, session, history, bookmarks, downloads, autofill, shortcuts, extensions, extension runtime and content blocker.
+
+## CI: SSH runners + `screen`
+
+Long builds (WebKit WinCairo from source, WPE/GTK from source, Android/iOS builds) exceed hosted-CI limits. The CI job only orchestrates over SSH:
+
+1. `ci/scripts/remote-build.sh <host> <platform>` syncs the source and starts `screen -dmS webkit-build-<platform>-<run-id> ci/scripts/screen-run.sh ...`.
+2. `ci/scripts/poll-build.sh` streams the remote log and waits for the `.done` marker (exit code) written by `screen-run.sh`.
+3. `ci/scripts/fetch-artifacts.sh` copies artifacts back.
+
+`screen` is mandatory for every build step over 30 minutes. See `ci/runner-setup.md` (SSH keys, `authorized_keys`, `screen` install, toolchains, runner directories), `ci/README.md` and `.github/workflows/build.yml`.
+
+## Verification status
+
+- **Linux desktop app:** built with CMake and run under Xvfb. Verified there: start page and internal links, HTTPS site load with lock icon/title/favicons, multiple tabs (Ctrl+T/Ctrl+W), typing in the smart search field and search via DuckDuckGo, HTTPS navigation, find-in-page with highlights and count, sidebar (bookmarks, reading list), bookmarks bar, Reader button visibility, two MV2 extensions loaded (toolbar buttons, content script injection, storage round-trip, background page), extension install via `--install-extension`, session save. Core tests: 433/433 pass.
+- **Not compiled or run in this environment:** macOS desktop, Windows WinCairo desktop, Android app, iOS app, and the Apple/Windows engines. They are written against the public platform APIs but need a first build on their target toolchains. `ios/README.md` and `android/README.md` list the known limits of the APIs used.
+- **Not exercised end-to-end:** some desktop UI paths (preferences dialog editing, download progress UI, session restore relaunch, dark theme, private window, remapped shortcuts) were implemented but not each driven through the UI in this environment.

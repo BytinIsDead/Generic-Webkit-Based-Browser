@@ -1,0 +1,50 @@
+[
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*doubleclick.net"],
+      "resource-type": ["document", "image", "script", "style-sheet", "raw"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*ads\\.example\\.com/",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*track\\.example\\.com/",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]*analytics\\.example\\.com/",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*news.example.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": ".ad-banner, .newsletter-popup, [id^=\"ad-slot-\"]"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://cdn\\.ads\\.example\\.net/",
+      "if-domain": ["*news.example.com"],
+      "resource-type": ["image"],
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  }
+]

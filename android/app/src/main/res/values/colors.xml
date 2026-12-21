@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="wb_accent">#FF0071E3</color>
+    <color name="wb_accent_dark">#FF0A84FF</color>
+    <color name="wb_background">#FFF5F5F7</color>
+    <color name="wb_background_dark">#FF1C1C1E</color>
+    <color name="wb_surface">#FFFFFFFF</color>
+    <color name="wb_surface_dark">#FF2C2C2E</color>
+    <color name="wb_text">#FF1D1D1F</color>
+    <color name="wb_text_dark">#FFF5F5F7</color>
+    <color name="wb_text_muted">#FF6E6E73</color>
+    <color name="wb_text_muted_dark">#FF98989D</color>
+    <color name="wb_divider">#FFD2D2D7</color>
+    <color name="wb_divider_dark">#FF3A3A3C</color>
+    <color name="wb_warning">#FFD93025</color>
+    <color name="wb_secure">#FF1B8A3A</color>
+    <color name="wb_field">#FFE8E8ED</color>
+    <color name="wb_field_dark">#FF3A3A3C</color>
+    <color name="ic_launcher_background">#FF0071E3</color>
+</resources>

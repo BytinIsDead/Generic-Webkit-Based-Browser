@@ -1,0 +1,219 @@
+name: Build (SSH runners + screen)
+
+# Long builds never run on the GitHub-hosted runner. Each job only orchestrates over SSH:
+#   this workflow -> ci/scripts/remote-build.sh -> ssh build host -> screen -dmS webkit-build-<platform> ...
+#                -> ci/scripts/poll-build.sh waits for the completion marker
+#                -> ci/scripts/fetch-artifacts.sh copies artifacts back -> upload-artifact.
+# Any build step longer than 30 minutes runs inside the detached GNU screen session on the
+# self-hosted runner, so it survives SSH disconnects and CI job restarts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref (branch, tag or SHA) to build
+        required: false
+        default: ''
+      platform:
+        description: Platform to build (all, linux, macos, windows, android, ios)
+        required: false
+        default: all
+      timeout_seconds:
+        description: Maximum time to wait for the remote build
+        required: false
+        default: '21600'
+
+concurrency:
+  group: build-${{ github.ref }}-${{ github.event.inputs.platform || 'all' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Shared SSH + runner settings. Host names come from repository variables, one per platform.
+  CI_SCRIPT_DIR: ci/scripts
+  DEFAULT_TIMEOUT: ${{ github.event.inputs.timeout_seconds || '21600' }}
+
+jobs:
+  select:
+    name: Select platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      ref: ${{ steps.matrix.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - id: matrix
+        name: Build platform matrix
+        shell: bash
+        env:
+          REQUESTED: ${{ github.event.inputs.platform || 'all' }}
+        run: |
+          set -euo pipefail
+          ref="${{ github.event.inputs.ref }}"
+          if [[ -z "${ref}" ]]; then ref="${GITHUB_SHA}"; fi
+          if [[ -n "${ref}" && "${ref}" != "${GITHUB_SHA}" ]]; then
+            git fetch --depth 1 origin "${ref}" || true
+          fi
+          all=(linux macos windows android ios)
+          declare -A labels=(
+            [linux]='["self-hosted","linux","webkit-ssh"]'
+            [macos]='["self-hosted","macos","webkit-ssh"]'
+            [windows]='["self-hosted","windows","webkit-ssh"]'
+            [android]='["self-hosted","linux","webkit-ssh"]'
+            [ios]='["self-hosted","macos","webkit-ssh"]'
+          )
+          declare -A hosts=(
+            [linux]='RUNNER_HOST_LINUX'
+            [macos]='RUNNER_HOST_MACOS'
+            [windows]='RUNNER_HOST_WINDOWS'
+            [android]='RUNNER_HOST_ANDROID'
+            [ios]='RUNNER_HOST_IOS'
+          )
+          items='[]'
+          if [[ "${REQUESTED}" == "all" ]]; then selected=("${all[@]}"); else IFS=',' read -r -a selected <<< "${REQUESTED}"; fi
+          for p in "${selected[@]}"; do
+            p="${p// /}"
+            [[ -n "${p}" ]] || continue
+            if [[ -z "${labels[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
+            sorted='false'
+            if [[ "${p}" != "ios" ]]; then sorted='true'; fi
+            items="$(jq -c --argjson items "${items}" --arg p "${p}" --argjson labels "${labels[$p]}" --arg hostvar "${hosts[$p]}" --argjson sorted "${sorted}" \
+              '$items + [{platform: $p, labels: $labels, host_var: $hostvar, needs_apple_tools: $sorted}]' <<< '{}')"
+          done
+          echo "matrix={\"include\":${items}}" >> "${GITHUB_OUTPUT}"
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+          printf 'Platforms: %s\n' "${selected[*]}"
+
+  build:
+    name: Build ${{ matrix.platform }} (remote, screen)
+    needs: select
+    runs-on: ${{ matrix.labels }}
+    # The remote build may take hours (WebKit WinCairo, Android WPE). The GitHub job only
+    # polls, so give it a generous timeout; the remote side enforces its own timeout too.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - name: Checkout orchestration scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.ref }}
+          sparse-checkout: |
+            ci
+            scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Configure SSH key
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SSH_PRIVATE_KEY}" ]]; then
+            echo "::error::Secret SSH_PRIVATE_KEY is not set. See ci/runner-setup.md"; exit 1
+          fi
+          install -d -m 700 "${HOME}/.ssh"
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
+          chmod 600 "${HOME}/.ssh/id_ci"
+          if [[ -n "${SSH_KNOWN_HOSTS}" ]]; then
+            printf '%s\n' "${SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+            chmod 644 "${HOME}/.ssh/known_hosts"
+          else
+            : > "${HOME}/.ssh/known_hosts"
+          fi
+          echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
+
+      - name: Resolve runner host
+        id: host
+        shell: bash
+        env:
+          HOST_VAR: ${{ matrix.host_var }}
+          SSH_USER: ${{ vars.RUNNER_USER || 'builder' }}
+        run: |
+          set -euo pipefail
+          host="${!HOST_VAR:-}"
+          if [[ -z "${host}" ]]; then
+            echo "::warning::Repository variable ${HOST_VAR} is not set; skipping ${MATRIX_PLATFORM:-${{ matrix.platform }}}"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+            echo "host=${host}" >> "${GITHUB_OUTPUT}"
+            echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Trigger remote build inside screen
+        id: trigger
+        if: steps.host.outputs.skip != 'true'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          REF: ${{ needs.select.outputs.ref }}
+        run: |
+          set -euo pipefail
+          chmod +x ci/scripts/*.sh ci/platforms/*.sh
+          info="$(ci/scripts/remote-build.sh "${RUNNER_HOST}" "${PLATFORM}" --ref "${REF}" --timeout "${DEFAULT_TIMEOUT}")"
+          printf '%s\n' "${info}"
+          rid="$(printf '%s\n' "${info}" | sed -n 's/^run_id=//p')"
+          wd="$(printf '%s\n' "${info}" | sed -n 's/^workdir=//p')"
+          echo "run_id=${rid}" >> "${GITHUB_OUTPUT}"
+          echo "workdir=${wd}" >> "${GITHUB_OUTPUT}"
+
+      - name: Poll for completion marker
+        if: steps.host.outputs.skip != 'true'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          RUN_ID: ${{ steps.trigger.outputs.run_id }}
+          WORKDIR: ${{ steps.trigger.outputs.workdir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "artifacts/${PLATFORM}"
+          ci/scripts/poll-build.sh "${RUNNER_HOST}" "${WORKDIR}" "${RUN_ID}" \
+            --timeout "${DEFAULT_TIMEOUT}" \
+            --local-log "artifacts/${PLATFORM}/${RUN_ID}.log"
+
+      - name: Fetch artifacts
+        if: always() && steps.host.outputs.skip != 'true' && steps.trigger.outputs.run_id != ''
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          RUN_ID: ${{ steps.trigger.outputs.run_id }}
+          WORKDIR: ${{ steps.trigger.outputs.workdir }}
+        run: |
+          set -o pipefail
+          ci/scripts/fetch-artifacts.sh "${RUNNER_HOST}" "${WORKDIR}" "${PLATFORM}" \
+            --out "artifacts/${PLATFORM}" --run-id "${RUN_ID}" || echo "::warning::No artifacts fetched for ${PLATFORM}"
+
+      - name: Upload build log
+        if: always() && steps.trigger.outputs.run_id != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.platform }}-${{ steps.trigger.outputs.run_id }}
+          path: artifacts/${{ matrix.platform }}/*.log
+          if-no-files-found: warning
+          retention-days: 30
+
+      - name: Upload artifacts
+        if: always() && steps.trigger.outputs.run_id != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-browser-${{ matrix.platform }}-${{ steps.trigger.outputs.run_id }}
+          path: |
+            artifacts/${{ matrix.platform }}/*
+            !artifacts/${{ matrix.platform }}/*.log
+          if-no-files-found: warning
+          retention-days: 30
