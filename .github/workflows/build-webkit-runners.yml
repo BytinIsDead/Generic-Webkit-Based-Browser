@@ -20,7 +20,7 @@ on:
 
 concurrency:
   group: build-webkit-${{ github.event.inputs.target }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
