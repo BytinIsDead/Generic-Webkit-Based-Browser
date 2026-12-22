@@ -132,7 +132,7 @@ jobs:
     name: macOS build + tests
     needs: select
     if: needs.select.outputs.run_macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-13
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -311,7 +311,7 @@ jobs:
     name: iOS build (simulator)
     needs: select
     if: needs.select.outputs.run_ios == 'true'
-    runs-on: macos-latest
+    runs-on: macos-13
     timeout-minutes: 90
     steps:
       - name: Checkout
