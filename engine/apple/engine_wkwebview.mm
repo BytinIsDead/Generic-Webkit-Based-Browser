@@ -701,8 +701,10 @@ void WKWebViewEngine::setDocumentStartScript(const std::string& js)
 {
     if (!userContentController_)
         return;
-    if (documentStartScript_) {
-        [userContentController_ removeUserScript:documentStartScript_];
+    if (documentStartScript_ || js.empty()) {
+        // WKUserContentController has no single-script removal API; this controller only holds
+        // the engine's own document-start script, so remove all and add the new one below.
+        [userContentController_ removeAllUserScripts];
         documentStartScript_ = nil;
     }
     if (js.empty())
