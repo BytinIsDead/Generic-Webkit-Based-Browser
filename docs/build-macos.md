@@ -107,8 +107,10 @@ The CMake build already produces an app bundle. For distribution:
 
 ## Runtime notes
 
-* **System appearance.** The Qt UI follows macOS dark/light mode and updates when the system
-  appearance changes. `--theme light|dark` overrides it for one run.
+* **Brushed metal appearance.** The desktop UI uses the classic brushed metal Safari look
+  with light and dark graphite metal textures. The Qt UI follows macOS dark/light mode and
+  updates when the system appearance changes. `--theme light|dark` overrides the brightness
+  for one run.
 * **Engine features.** `WKURLSchemeHandler` serves `safari-start://` (Top Sites start page) and
   `safari-ext://` (extension pages). `WKContentRuleList` compiles `resources/content-blocker.json`
   for native content blocking. `WKDownload` + `WKDownloadDelegate` handle downloads. JavaScript

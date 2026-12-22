@@ -32,7 +32,7 @@ int main(int argc, char** argv)
     parser.addHelpOption();
     parser.addVersionOption();
     QCommandLineOption dataOption(QStringLiteral("data-dir"), QStringLiteral("Use this folder for profile data instead of the default location."), QStringLiteral("dir"));
-    QCommandLineOption themeOption(QStringLiteral("theme"), QStringLiteral("Force the interface theme: light or dark (default: follow the system)."), QStringLiteral("theme"));
+    QCommandLineOption themeOption(QStringLiteral("theme"), QStringLiteral("Force the brushed metal brightness: light or dark (default: follow the system)."), QStringLiteral("theme"));
     QCommandLineOption installOption(QStringLiteral("install-extension"), QStringLiteral("Install an unpacked Manifest V2 extension folder, then exit."), QStringLiteral("dir"));
     QCommandLineOption privateOption(QStringLiteral("private"), QStringLiteral("Open the first tab in Private Browsing."));
     QCommandLineOption screenshotOption(QStringLiteral("screenshot"), QStringLiteral("Save a screenshot of the window to this PNG file, then exit."), QStringLiteral("file"));

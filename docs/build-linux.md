@@ -69,7 +69,7 @@ webkit-browser [--data-dir <dir>] [--theme light|dark] [--private]
 * `--data-dir` selects the profile folder (settings, history, bookmarks, reading list, downloads,
   session, extension state, favicon cache, WebKit website data). The default is the platform
   data location for the application.
-* `--theme light|dark` overrides the system appearance for one run. Without it the browser
+* `--theme light|dark` overrides the brushed metal brightness for one run. Without it the browser
   follows the desktop dark/light preference and switches live when it changes.
 * `--private` opens the first tab in Private Browsing (in-memory WebKit website data store; no
   history is written).

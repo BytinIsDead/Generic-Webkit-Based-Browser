@@ -1,4 +1,5 @@
-// Appearance: light/dark palette that follows the system plus a Safari-like style sheet.
+// Appearance: classic Safari brushed metal chrome (light and dark graphite variants) with an
+// Aqua-style style sheet; brightness follows the system unless overridden.
 #pragma once
 
 #include <QString>

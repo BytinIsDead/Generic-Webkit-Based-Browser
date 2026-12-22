@@ -90,7 +90,7 @@ Details common to all platforms: unpacked extensions live in `<dataDir>/extensio
 - Tab bar with favicons, titles and close buttons; home icon on the start page tab.
 - Optional left sidebar with Bookmarks (folders) and Reading List, plus a bookmarks bar.
 - Thin progress bar under the address bar, status-bar link preview, page title in the window title bar.
-- System dark mode (Qt follows the platform colour scheme; CSS tokens for light/dark; Android values-night; iOS system colours), tab and sidebar transitions.
+- Classic old-Safari brushed metal desktop UI: textured metal tab strip, toolbar, bookmarks bar, menu bar, status bar and sidebar; glossy Aqua pill buttons, address field, checkboxes, scrollbars and blue selection gradients; pinstriped dialogs. The brushed texture is generated in code and cached in the app cache folder. Light and dark graphite metal variants follow the system colour scheme (Android values-night; iOS system colours keep their native look).
 - Searchable history viewer, bookmarks manager with folders/reading list, download manager with progress.
 - Find-in-page with highlight and match count, zoom in/out/reset, Reader mode (injected CSS/JS that strips clutter), private browsing (non-persistent data store or isolated data directory), basic form autofill from a saved profile.
 - Native JavaScript dialogs, popup blocking with an explicit override, file upload and download support.

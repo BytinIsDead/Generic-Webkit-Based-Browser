@@ -361,6 +361,7 @@ void MainWindow::buildChrome()
     tabBar_->setFocusPolicy(Qt::NoFocus);
     tabBar_->setContextMenuPolicy(Qt::CustomContextMenu);
     tabNewButton_ = makeToolButton(IconKind::Plus, iconColor, QStringLiteral("New Tab (right-click for Private Tab)"), false, 16);
+    tabNewButton_->setObjectName(QStringLiteral("tabNewButton"));
     tabRowLayout->addWidget(tabBar_, 1);
     tabRowLayout->addWidget(tabNewButton_);
     chromeLayout->addWidget(tabRow);
