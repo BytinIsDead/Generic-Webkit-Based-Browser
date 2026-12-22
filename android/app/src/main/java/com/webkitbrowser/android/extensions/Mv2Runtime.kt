@@ -24,7 +24,7 @@ class Mv2Runtime(
     private val stateFile: File,
     private val hostCall: HostCall
 ) {
-    interface HostCall {
+    fun interface HostCall {
         /**
          * Performs a browser operation for an extension. Return a JSONArray / JSONObject / null.
          * Operations: tabs.query, tabs.get, tabs.create, tabs.update, tabs.remove, tabs.reload,

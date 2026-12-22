@@ -224,7 +224,14 @@ jobs:
           WEBKIT_BUILD_DIR: C:/webkit-src/WebKitBuild/Release
           WEBKIT_LIBRARIES: C:/webkit-src/WebKitLibraries/win
           CMAKE_PREFIX_PATH: C:/Qt/6.7.2/msvc2019_64
-        run: bash ci/platforms/windows.sh
+        run: |
+          set +e
+          bash ci/platforms/windows.sh 2>&1 | tee windows-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            grep -iE "error|exception|not found|failed|throw" windows-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            exit "${code}"
+          fi
 
       - name: Upload Windows package
         if: always()
@@ -278,8 +285,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd android
-          gradle --no-daemon assembleDebug --console=plain
+          set +e
+          ( cd android && gradle --no-daemon assembleDebug --console=plain ) 2>&1 | tee android-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            grep -iE "^e: |error:|FAILURE|What went wrong|> " android-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            exit "${code}"
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

@@ -394,7 +394,7 @@ final class ExtensionManager: NSObject, WKScriptMessageHandler {
                 applyContentBlocker(to: ucc)
             } else {
                 for list in contentRuleLists { ucc.remove(list) }
-                if let script = fallbackBlockerScript { ucc.remove(script) }
+                if fallbackBlockerScript != nil { ucc.removeAllUserScripts() }
             }
         }
         blockerAdded = enabled
@@ -441,8 +441,8 @@ final class ExtensionManager: NSObject, WKScriptMessageHandler {
             ucc.add(list)
         }
         if contentRuleLists.isEmpty, let script = fallbackBlockerScript {
-            ucc.remove(script)
-            ucc.add(script)
+            ucc.removeAllUserScripts()
+            ucc.addUserScript(script)
         }
         blockerAdded = true
     }
@@ -469,7 +469,7 @@ final class ExtensionManager: NSObject, WKScriptMessageHandler {
         // 1. Native WKWebExtension path (iOS 18.4+): hand every enabled extension to WebKit.
         if usesNativeWebExtension {
             let ids = enabled.map { $0.id }
-            WBNativeExtensions.shared.configure(withDirectory: paths.extensionsDir.path, enabledExtensionIDs: ids) { [weak self] loaded in
+            WBNativeExtensions.shared.configure(directory: paths.extensionsDir.path, enabledIDs: ids) { [weak self] loaded in
                 guard let self = self else { return }
                 self.nativeLoadedIDs = Set(loaded)
                 if let storeRef = self.store {
@@ -600,7 +600,8 @@ final class ExtensionManager: NSObject, WKScriptMessageHandler {
         while path.hasPrefix("/") { path.removeFirst() }
         path = path.removingPercentEncoding ?? path
         if path.isEmpty { path = manifest.actionPopup }
-        guard let safe = ExtensionManager.safeRelativePath(path), !safe.isEmpty else { return nil }
+        let safe = ExtensionManager.safeRelativePath(path)
+        guard !safe.isEmpty else { return nil }
         let fileURL = manifest.directoryURL.appendingPathComponent(safe)
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         let ext = fileURL.pathExtension.lowercased()
@@ -1080,7 +1081,7 @@ final class ExtensionManager: NSObject, WKScriptMessageHandler {
             }
             return .ok(NSNull())
         case "tabs.reload":
-            let id = (params["tabId"] as? NSNumber)?.flatMap { tabID(forChromeTabID: $0.intValue) } ?? store.activeTabID
+            let id = (params["tabId"] as? NSNumber).flatMap { tabID(forChromeTabID: $0.intValue) } ?? store.activeTabID
             if let id = id, store.controllers.existing(id) != nil { store.controllers.reload(tabID: id) }
             return .ok(NSNull())
         case "tabs.sendMessage":

@@ -145,7 +145,7 @@ struct BrowserView: View {
     @EnvironmentObject var store: BrowserStore
     @State private var sheet: BrowserSheet?
     @State private var popupWebView: WKWebView?
-    @State private var addressFocused: Bool = false
+    @FocusState private var addressFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var activeTab: TabItem? { store.activeTab }

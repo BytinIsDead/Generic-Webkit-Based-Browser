@@ -570,21 +570,6 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
             }
         }
 
-        override fun onProgressChanged(view: WPEView, progress: Int) {
-            val tab = viewToTab[view] ?: return
-            tab.progress = progress
-            listener?.onProgress(tab)
-        }
-
-        override fun onReceivedTitle(view: WPEView, title: String) {
-            val tab = viewToTab[view] ?: return
-            if (title.isNotBlank() && tab.title != title) {
-                tab.title = title
-                listener?.onTabUpdated(tab)
-                listener?.onTabsChanged()
-            }
-        }
-
         override fun onReceivedHttpError(view: WPEView, request: WPEResourceRequest, errorResponse: WPEResourceResponse) {
             val tab = viewToTab[view] ?: return
             if (errorResponse.statusCode >= 400 && request.url.toString().trimEnd('/') == tab.url.trimEnd('/')) {

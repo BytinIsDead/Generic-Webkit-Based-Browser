@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">WebKit Browser</string>
     <string name="address_hint">Search or enter website name</string>
+    <string name="action_search">Search</string>
     <string name="title_history">History</string>
     <string name="title_bookmarks">Bookmarks</string>
     <string name="title_downloads">Downloads</string>
