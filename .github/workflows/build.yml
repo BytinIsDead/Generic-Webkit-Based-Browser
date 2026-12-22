@@ -1,17 +1,14 @@
 name: Build
 
-# Two kinds of jobs:
-#   * linux   - builds, tests and packages the Linux app on a GitHub-hosted runner.
-#               This job needs no secrets or extra setup and runs on every push/PR.
-#   * remote  - optional matrix for the other platforms (macos, windows, android, ios,
-#               and linux on a build host). The GitHub-hosted job only orchestrates over SSH:
-#               this workflow -> ci/scripts/remote-build.sh -> ssh build host -> screen -dmS webkit-build-<platform>
-#                            -> ci/scripts/poll-build.sh waits for the completion marker
-#                            -> ci/scripts/fetch-artifacts.sh copies artifacts back -> upload-artifact.
-#               Any build step longer than 30 minutes runs inside the detached GNU screen session
-#               on the build host, so it survives SSH disconnects and CI job restarts.
-#               A remote job is skipped with a notice when SSH_PRIVATE_KEY or the platform's
-#               RUNNER_HOST_* variable is not configured (see ci/runner-setup.md).
+# Every platform builds directly on a GitHub-hosted runner. No SSH, no self-hosted
+# runner, no secrets or repository variables are needed.
+#   linux   - Ubuntu 24.04: Qt 6 + WebKitGTK, core tests, tar.gz package
+#   macos   - macOS: Qt 6 + system WebKit (WKWebView), core tests, .app zip
+#   windows - Windows: WebKit WinCairo built from source + Qt 6, browser exe + zip
+#   android - Ubuntu: Gradle + Android SDK, WPEView APK
+#   ios     - macOS: Xcode simulator build of the SwiftUI WKWebView app
+# The WinCairo build on Windows is the longest job; its WebKit build tree is cached
+# between runs so later builds are incremental.
 
 on:
   push:
@@ -28,10 +25,6 @@ on:
         description: Platforms to build (all, or a comma list of linux, macos, windows, android, ios)
         required: false
         default: all
-      timeout_seconds:
-        description: Maximum time to wait for a remote build
-        required: false
-        default: '21600'
 
 concurrency:
   group: build-${{ github.ref }}-${{ github.event.inputs.platform || 'all' }}
@@ -40,59 +33,58 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  DEFAULT_TIMEOUT: ${{ github.event.inputs.timeout_seconds || '21600' }}
-
 jobs:
   select:
     name: Select platforms
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
       ref: ${{ steps.matrix.outputs.ref }}
       run_linux: ${{ steps.matrix.outputs.run_linux }}
+      run_macos: ${{ steps.matrix.outputs.run_macos }}
+      run_windows: ${{ steps.matrix.outputs.run_windows }}
+      run_android: ${{ steps.matrix.outputs.run_android }}
+      run_ios: ${{ steps.matrix.outputs.run_ios }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.ref || github.sha }}
-      - id: matrix
-        name: Build platform matrix
+      - name: Resolve platform selection
+        id: matrix
         shell: bash
         env:
           REQUESTED: ${{ github.event.inputs.platform || 'all' }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
           set -euo pipefail
-          ref="${{ github.event.inputs.ref }}"
+          ref="${INPUT_REF}"
           if [[ -z "${ref}" ]]; then ref="${GITHUB_SHA}"; fi
-          if [[ -n "${ref}" && "${ref}" != "${GITHUB_SHA}" ]]; then
-            git fetch --depth 1 origin "${ref}" || true
-          fi
           all=(linux macos windows android ios)
-          declare -A hosts=(
-            [linux]='RUNNER_HOST_LINUX'
-            [macos]='RUNNER_HOST_MACOS'
-            [windows]='RUNNER_HOST_WINDOWS'
-            [android]='RUNNER_HOST_ANDROID'
-            [ios]='RUNNER_HOST_IOS'
+          declare -A known=(
+            [linux]=run_linux
+            [macos]=run_macos
+            [windows]=run_windows
+            [android]=run_android
+            [ios]=run_ios
           )
-          items='[]'
+          declare -A flags=(
+            [run_linux]=false
+            [run_macos]=false
+            [run_windows]=false
+            [run_android]=false
+            [run_ios]=false
+          )
           if [[ "${REQUESTED}" == "all" ]]; then selected=("${all[@]}"); else IFS=',' read -r -a selected <<< "${REQUESTED}"; fi
-          run_linux=false
           for p in "${selected[@]}"; do
             p="${p// /}"
             [[ -n "${p}" ]] || continue
-            if [[ -z "${hosts[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
-            if [[ "${p}" == "linux" ]]; then run_linux=true; fi
-            items="$(jq -c --argjson items "${items}" --arg p "${p}" --arg hostvar "${hosts[$p]}" \
-              '$items + [{platform: $p, host_var: $hostvar}]' <<< '{}')"
+            if [[ -z "${known[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
+            flags[${known[$p]}]=true
           done
-          echo "matrix={\"include\":${items}}" >> "${GITHUB_OUTPUT}"
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
-          echo "run_linux=${run_linux}" >> "${GITHUB_OUTPUT}"
-          printf 'Platforms: %s (linux build on GitHub runner: %s)\n' "${selected[*]}" "${run_linux}"
+          for k in run_linux run_macos run_windows run_android run_ios; do
+            echo "${k}=${flags[$k]}" >> "${GITHUB_OUTPUT}"
+          done
+          printf 'Selected: %s\n' "${selected[*]}"
 
   linux:
-    name: Linux build + tests (GitHub-hosted)
+    name: Linux build + tests
     needs: select
     if: needs.select.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
@@ -101,7 +93,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.sha }}
+          ref: ${{ needs.select.outputs.ref }}
 
       - name: Install build dependencies
         shell: bash
@@ -136,129 +128,192 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  remote:
-    name: Remote ${{ matrix.platform }} (SSH + screen)
+  macos:
+    name: macOS build + tests
     needs: select
-    runs-on: ubuntu-latest
-    # The remote build may take hours (WebKit WinCairo, Android WPE). The GitHub job only
-    # polls, so give it a generous timeout; the remote side enforces its own timeout too.
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 5
-      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    if: needs.select.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
     steps:
-      - name: Checkout orchestration scripts
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.select.outputs.ref }}
-          sparse-checkout: |
-            ci
-            scripts
-          sparse-checkout-cone-mode: false
 
-      - name: Check SSH configuration
-        id: config
+      - name: Install Qt 6
         shell: bash
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          HOST_VAR: ${{ matrix.host_var }}
-          MATRIX_PLATFORM: ${{ matrix.platform }}
-          SSH_USER: ${{ vars.RUNNER_USER || 'builder' }}
         run: |
           set -euo pipefail
-          host="${!HOST_VAR:-}"
-          if [[ -z "${SSH_PRIVATE_KEY}" || -z "${host}" ]]; then
-            if [[ -z "${SSH_PRIVATE_KEY}" ]]; then missing="secret SSH_PRIVATE_KEY"; else missing="variable ${HOST_VAR}"; fi
-            echo "::notice::Remote ${MATRIX_PLATFORM} build skipped: ${missing} is not set. See ci/runner-setup.md."
-            echo "skip=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "host=${host}" >> "${GITHUB_OUTPUT}"
-            echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
-          fi
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install qt ninja cmake
 
-      - name: Configure SSH key
-        if: steps.config.outputs.skip != 'true'
+      - name: Build
         shell: bash
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          install -d -m 700 "${HOME}/.ssh"
-          printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
-          chmod 600 "${HOME}/.ssh/id_ci"
-          if [[ -n "${SSH_KNOWN_HOSTS}" ]]; then
-            printf '%s\n' "${SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
-            chmod 644 "${HOME}/.ssh/known_hosts"
-          else
-            : > "${HOME}/.ssh/known_hosts"
-          fi
-          echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
+          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release \
+            QT_PREFIX="$(brew --prefix qt)" bash scripts/build-macos.sh
 
-      - name: Trigger remote build inside screen
-        id: trigger
-        if: steps.config.outputs.skip != 'true'
+      - name: Run core tests
         shell: bash
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.config.outputs.host }}
-          REF: ${{ needs.select.outputs.ref }}
+        run: ./build-cmake/core_tests
+
+      - name: Package app bundle
+        shell: bash
         run: |
           set -euo pipefail
-          chmod +x ci/scripts/*.sh ci/platforms/*.sh
-          info="$(ci/scripts/remote-build.sh "${RUNNER_HOST}" "${PLATFORM}" --ref "${REF}" --timeout "${DEFAULT_TIMEOUT}")"
-          printf '%s\n' "${info}"
-          rid="$(printf '%s\n' "${info}" | sed -n 's/^run_id=//p')"
-          wd="$(printf '%s\n' "${info}" | sed -n 's/^workdir=//p')"
-          echo "run_id=${rid}" >> "${GITHUB_OUTPUT}"
-          echo "workdir=${wd}" >> "${GITHUB_OUTPUT}"
+          APP="build-cmake/WebKit Browser.app"
+          [ -d "$APP" ] || { echo "app bundle not found at $APP" >&2; exit 1; }
+          codesign --force --deep --sign - "$APP" || true
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/WebKit-Browser-macOS.zip"
+          ( cd dist && shasum -a 256 WebKit-Browser-macOS.zip > WebKit-Browser-macOS.zip.sha256 )
 
-      - name: Poll for completion marker
-        if: steps.config.outputs.skip != 'true'
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.config.outputs.host }}
-          RUN_ID: ${{ steps.trigger.outputs.run_id }}
-          WORKDIR: ${{ steps.trigger.outputs.workdir }}
-        run: |
-          set -euo pipefail
-          mkdir -p "artifacts/${PLATFORM}"
-          ci/scripts/poll-build.sh "${RUNNER_HOST}" "${WORKDIR}" "${RUN_ID}" \
-            --timeout "${DEFAULT_TIMEOUT}" \
-            --local-log "artifacts/${PLATFORM}/${RUN_ID}.log"
-
-      - name: Fetch artifacts
-        if: always() && steps.config.outputs.skip != 'true' && steps.trigger.outputs.run_id != ''
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.config.outputs.host }}
-          RUN_ID: ${{ steps.trigger.outputs.run_id }}
-          WORKDIR: ${{ steps.trigger.outputs.workdir }}
-        run: |
-          set -o pipefail
-          ci/scripts/fetch-artifacts.sh "${RUNNER_HOST}" "${WORKDIR}" "${PLATFORM}" \
-            --out "artifacts/${PLATFORM}" --run-id "${RUN_ID}" || echo "::warning::No artifacts fetched for ${PLATFORM}"
-
-      - name: Upload build log
-        if: always() && steps.trigger.outputs.run_id != ''
+      - name: Upload macOS app
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.platform }}-${{ steps.trigger.outputs.run_id }}
-          path: artifacts/${{ matrix.platform }}/*.log
+          name: webkit-browser-macos-${{ github.run_id }}
+          path: dist/WebKit-Browser-macOS.zip*
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    name: Windows build (WinCairo + Qt 6)
+    needs: select
+    if: needs.select.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    # WinCairo from source is a long build. The WebKit build tree and libraries are cached.
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.ref }}
+
+      - name: Cache WebKit WinCairo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\webkit-src\WebKitBuild\Release
+            C:\webkit-src\WebKitLibraries\win
+          key: wincairo-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            wincairo-${{ runner.os }}-
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Qt 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet aqtinstall
+          python -m aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O C:/Qt
+
+      - name: Build WinCairo and WebKit Browser
+        shell: bash
+        env:
+          SRC: ${{ github.workspace }}
+          WORKDIR: ${{ github.workspace }}/build-ci
+          ARTIFACTS: ${{ github.workspace }}/artifacts/windows
+          RUN_ID: ${{ github.run_id }}
+          BUILD_TYPE: Release
+          WEBKIT_SRC: C:/webkit-src
+          WEBKIT_BUILD_DIR: C:/webkit-src/WebKitBuild/Release
+          WEBKIT_LIBRARIES: C:/webkit-src/WebKitLibraries/win
+          CMAKE_PREFIX_PATH: C:/Qt/6.7.2/msvc2019_64
+        run: bash ci/platforms/windows.sh
+
+      - name: Upload Windows package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-browser-windows-${{ github.run_id }}
+          path: artifacts/windows/*
           if-no-files-found: warning
           retention-days: 30
 
-      - name: Upload artifacts
-        if: always() && steps.trigger.outputs.run_id != ''
+  android:
+    name: Android build (WPEView)
+    needs: select
+    if: needs.select.outputs.run_android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.ref }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          gradle --no-daemon assembleDebug --console=plain
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: webkit-browser-${{ matrix.platform }}-${{ steps.trigger.outputs.run_id }}
-          path: |
-            artifacts/${{ matrix.platform }}/*
-            !artifacts/${{ matrix.platform }}/*.log
+          name: webkit-browser-android-${{ github.run_id }}
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  ios:
+    name: iOS build (simulator)
+    needs: select
+    if: needs.select.outputs.run_ios == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.ref }}
+
+      - name: Show Xcode version
+        shell: bash
+        run: xcodebuild -version
+
+      - name: Build simulator app
+        shell: bash
+        env:
+          SRC: ${{ github.workspace }}
+          WORKDIR: ${{ github.workspace }}/build-ci
+          ARTIFACTS: ${{ github.workspace }}/artifacts/ios
+          RUN_ID: ${{ github.run_id }}
+          BUILD_TYPE: Release
+        run: bash ci/platforms/ios.sh
+
+      - name: Upload iOS app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-browser-ios-${{ github.run_id }}
+          path: artifacts/ios/*
           if-no-files-found: warning
           retention-days: 30

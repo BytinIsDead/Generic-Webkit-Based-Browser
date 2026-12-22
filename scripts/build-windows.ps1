@@ -42,6 +42,7 @@ param(
     [string]$Qt6Dir = "",
     [string]$BuildDir = "",
     [string]$BuildType = "Release",
+    [int]$Jobs = 0,
     [switch]$Run
 )
 
@@ -49,6 +50,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $Root "build-cmake" }
+if ($Jobs -le 0) { $Jobs = [Environment]::ProcessorCount }
 
 function Fail([string]$Message) {
     Write-Error "build-windows: $Message"
@@ -117,7 +119,7 @@ if ($Qt6Dir) {
 & cmake @ConfigureArgs
 if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed (exit code $LASTEXITCODE). Check the Qt 6 path (-Qt6Dir) and the WinCairo paths above." }
 
-& cmake --build $BuildDir --config $BuildType
+& cmake --build $BuildDir --config $BuildType --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { Fail "Build failed (exit code $LASTEXITCODE)." }
 
 $Binary = Join-Path $BuildDir "$BuildType\webkit-browser.exe"

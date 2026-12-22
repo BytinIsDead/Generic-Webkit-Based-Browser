@@ -34,8 +34,8 @@ desktop/         Qt 6 desktop app (main window, tabs, toolbar, sidebar, dialogs,
 resources/       JS page scripts, sample MV2 extensions, content-blocker.json
 ios/             SwiftUI iOS app + Xcode project
 android/         Kotlin WPEView Android app + Gradle project
-ci/              SSH + screen CI runner setup, scripts and per-platform build commands
-.github/         GitHub Actions workflows that orchestrate remote builds over SSH
+ci/              local/optional SSH + screen CI scripts and per-platform build commands
+.github/         GitHub Actions workflows that build every platform on GitHub-hosted runners
 scripts/         local build/package helpers (build-linux.sh, build-macos.sh, build-windows.ps1, ...)
 packaging/       .desktop file, icon, macOS Info.plist template
 docs/            build-linux.md, build-macos.md, build-windows.md
@@ -116,20 +116,20 @@ Desktop command line options: `--data-dir <dir>`, `--theme light|dark|system`, `
 
 Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks covering URL/search, JSON, settings, session, history, bookmarks, downloads, autofill, shortcuts, extensions, extension runtime and content blocker.
 
-## CI: SSH runners + `screen`
+## CI: GitHub-hosted builds
 
-The `linux` job in `.github/workflows/build.yml` runs on a GitHub-hosted Ubuntu runner: it installs Qt 6 + WebKitGTK, builds, runs `core_tests`, packages the tar.gz and uploads it as an artifact. It needs no secrets or extra setup.
+`.github/workflows/build.yml` builds every platform directly on GitHub-hosted runners. It needs no secrets, no SSH hosts and no self-hosted runners:
 
-Long builds (WebKit WinCairo from source, WPE/GTK from source, Android/iOS builds) exceed hosted-CI limits. Those jobs run on GitHub-hosted runners too, but only orchestrate over SSH to your own build hosts:
+- `linux`: Ubuntu 24.04, Qt 6 + WebKitGTK, builds, runs `core_tests`, packages `dist/webkit-browser-linux-*.tar.gz`.
+- `macos`: macOS runner, `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle.
+- `windows`: Windows runner, installs Qt 6 with `aqtinstall`, builds WebKit WinCairo from the WebKit repository, builds the browser and uploads a zip. The WinCairo build tree is cached between runs; the first build is long.
+- `android`: Ubuntu runner, JDK 17 + Android SDK 35 + Gradle 8.7, builds the debug APK with the WPEView dependency.
+- `ios`: macOS runner, `xcodebuild` simulator build of the SwiftUI WKWebView app.
 
-1. `ci/scripts/remote-build.sh <host> <platform>` syncs the source and starts `screen -dmS webkit-build-<platform>-<run-id> ci/scripts/screen-run.sh ...`.
-2. `ci/scripts/poll-build.sh` streams the remote log and waits for the `.done` marker (exit code) written by `screen-run.sh`.
-3. `ci/scripts/fetch-artifacts.sh` copies artifacts back.
-
-`screen` is mandatory for every build step over 30 minutes. A remote job is skipped with a notice when `SSH_PRIVATE_KEY` or the platform's `RUNNER_HOST_*` variable is not set. See `ci/runner-setup.md` (SSH keys, `authorized_keys`, `screen` install, toolchains, runner directories), `ci/README.md` and `.github/workflows/build.yml`.
+Use **Run workflow** to build one platform (`platform: linux`, `macos`, `windows`, `android`, `ios` or a comma list). `.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets (`windows-wincairo`, `android-wpe`) on GitHub-hosted runners too. The scripts under `ci/scripts/` and `ci/platforms/` also work on your own machines; the SSH + `screen` host setup is optional and described in `ci/runner-setup.md` and `ci/README.md`.
 
 ## Verification status
 
-- **Linux desktop app:** built with CMake and run under Xvfb. Verified there: start page and internal links, HTTPS site load with lock icon/title/favicons, multiple tabs (Ctrl+T/Ctrl+W), typing in the smart search field and search via DuckDuckGo, HTTPS navigation, find-in-page with highlights and count, sidebar (bookmarks, reading list), bookmarks bar, Reader button visibility, two MV2 extensions loaded (toolbar buttons, content script injection, storage round-trip, background page), extension install via `--install-extension`, session save. Core tests: 433/433 pass.
+- **Built in CI on GitHub-hosted runners:** Linux, macOS, Windows, Android and iOS jobs are defined in `.github/workflows/build.yml`; check the Actions tab for the latest result of each platform. Earlier local checks: Linux desktop app built with CMake and run under Xvfb. Verified there: start page and internal links, HTTPS site load with lock icon/title/favicons, multiple tabs (Ctrl+T/Ctrl+W), typing in the smart search field and search via DuckDuckGo, HTTPS navigation, find-in-page with highlights and count, sidebar (bookmarks, reading list), bookmarks bar, Reader button visibility, two MV2 extensions loaded (toolbar buttons, content script injection, storage round-trip, background page), extension install via `--install-extension`, session save. Core tests: 433/433 pass.
 - **Not compiled or run in this environment:** macOS desktop, Windows WinCairo desktop, Android app, iOS app, and the Apple/Windows engines. They are written against the public platform APIs but need a first build on their target toolchains. `ios/README.md` and `android/README.md` list the known limits of the APIs used.
 - **Not exercised end-to-end:** some desktop UI paths (preferences dialog editing, download progress UI, session restore relaunch, dark theme, private window, remapped shortcuts) were implemented but not each driven through the UI in this environment.

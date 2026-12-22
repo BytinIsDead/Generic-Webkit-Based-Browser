@@ -1,9 +1,8 @@
-# SSH + `screen` build runner setup
+# Optional: SSH + `screen` build runner setup
 
-This guide sets up the self-hosted build hosts that compile WebKit Browser (and, where
-needed, WebKit itself). The CI job never compiles on the GitHub-hosted runner. It connects
-over SSH, starts the build inside a detached GNU `screen` session, polls for a completion
-marker and copies the artifacts back.
+GitHub Actions no longer needs SSH build hosts: `.github/workflows/build.yml` builds every
+platform directly on GitHub-hosted runners. This guide is only for people who want to run
+the same builds on their own machines with the `ci/scripts/` helpers.
 
 `screen` is **mandatory for every build step longer than 30 minutes** (for example the
 WebKit WinCairo build on Windows, which takes hours). A closed SSH connection, a network

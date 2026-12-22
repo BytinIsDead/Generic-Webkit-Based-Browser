@@ -1,12 +1,13 @@
-# CI: self-hosted SSH runners + GNU `screen`
+# CI: GitHub-hosted builds (plus optional SSH + `screen` hosts)
 
-Long WebKit builds do not fit into standard CI time limits. The CI setup therefore only
-**orchestrates** from the CI job and runs every real build on a self-hosted SSH build host
-inside a detached `screen` session. `screen` is mandatory for every step over 30 minutes
-(WebKit WinCairo from source, WPE builds, Android Gradle builds, iOS archives, ...).
+`.github/workflows/build.yml` now builds the Linux, macOS, Windows, Android and iOS targets
+directly on GitHub-hosted runners. No SSH key, host variable or self-hosted runner is needed.
+`.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets
+(`windows-wincairo`, `android-wpe`) on GitHub-hosted runners as well.
 
-See [`runner-setup.md`](runner-setup.md) for host preparation, SSH keys, `screen`
-installation and the required GitHub secrets/variables.
+The SSH + `screen` flow below is still available for your own long-running build hosts
+(`ci/scripts/*.sh` and `ci/platforms/*.sh`). `screen` remains mandatory there for every
+step over 30 minutes. See [`runner-setup.md`](runner-setup.md) if you want to use it.
 
 ## Flow
 
@@ -56,8 +57,8 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
-| `.github/workflows/build.yml` | matrix (linux, macos, windows, android, ios) calling the scripts |
-| `.github/workflows/build-webkit-runners.yml` | dedicated WebKit-from-source builds (hours) |
+| `.github/workflows/build.yml` | hosted builds for linux, macos, windows, android, ios |
+| `.github/workflows/build-webkit-runners.yml` | hosted WebKit-from-source builds (hours) |
 
 ## Environment variables
 
@@ -135,8 +136,6 @@ Notes:
 * `remote-build.sh` replaces `<workdir>/src` with a fresh export of the requested ref
   (`git archive`), so generated files and previous edits never leak between runs.
   Build trees under `<workdir>/build` are incremental.
-* The GitHub Actions jobs run on GitHub-hosted `ubuntu-latest` runners and only call
-  the scripts over SSH; no self-hosted GitHub runner is required. The `linux` job builds,
-  tests and packages the Linux app directly on the GitHub-hosted runner. Remote jobs are
-  skipped with a notice when `SSH_PRIVATE_KEY` or the platform's `RUNNER_HOST_*` variable
-  is not set.
+* The GitHub Actions jobs in `.github/workflows/build.yml` run on GitHub-hosted runners and
+  build each platform directly; they do not use SSH or the scripts in this folder. The SSH
+  scripts are optional for your own build hosts.
