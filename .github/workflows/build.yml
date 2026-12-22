@@ -150,9 +150,14 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
           BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release \
-            QT_PREFIX="$(brew --prefix qt)" bash scripts/build-macos.sh
+            QT_PREFIX="$(brew --prefix qt)" bash scripts/build-macos.sh 2>&1 | tee macos-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            grep -iE "error:|CMake Error|fatal error|ld: |clang: error|failed" macos-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            exit "${code}"
+          fi
 
       - name: Run core tests
         shell: bash
@@ -205,12 +210,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Qt 6
+      - name: Install Qt 6 and WebKit build tools
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install --quiet aqtinstall
           python -m aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O C:/Qt
+          choco install -y --no-progress gperf xampp-81 ruby || true
 
       - name: Build WinCairo and WebKit Browser
         shell: bash

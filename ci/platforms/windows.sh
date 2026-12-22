@@ -26,7 +26,7 @@ WEBKIT_REPO_URL="${WEBKIT_REPO_URL:-https://github.com/WebKit/WebKit.git}"
 WEBKIT_SRC="${WEBKIT_SRC:-${WORKDIR}/webkit}"
 WEBKIT_BUILD_DIR="${WEBKIT_BUILD_DIR:-${WEBKIT_SRC}/WebKitBuild/${BUILD_TYPE}}"
 WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES:-${WEBKIT_SRC}/WebKitLibraries/win}"
-WEBKIT_ARGS="${WEBKIT_ARGS:---wincairo --release}"
+WEBKIT_ARGS="${WEBKIT_ARGS:-}"
 BROWSER_BUILD_DIR="${WORKDIR}/build/windows-${BUILD_TYPE}"
 
 echo "[windows] src=${SRC} build=${BROWSER_BUILD_DIR}"
@@ -53,17 +53,53 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && ! -f "${WEBKIT_BUILD_DIR}/bin64/WebKit
         git -C "${WEBKIT_SRC}" fetch --depth 1 origin && git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
     fi
 
-    # WinCairo prerequisites: WebKit's own dependency script installs the toolchain
-    # and libraries (VS Build Tools with C++ workload, Ruby, Python, ICU, Cairo, ...).
-    if [[ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]]; then
+    # Prerequisites: WebKit's own scripts fetch the libraries and toolchain
+    # (Visual Studio C++ workload, Perl, Python, Ruby, CMake, Ninja, LLVM, vcpkg).
+    if [[ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-win-libs.py" ]]; then
+        echo "[windows] updating WebKit Windows libraries"
+        (cd "${WEBKIT_SRC}" && python3 Tools/Scripts/update-webkit-win-libs.py || python Tools/Scripts/update-webkit-win-libs.py)
+    elif [[ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]]; then
         echo "[windows] updating WinCairo libraries"
         (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" bash Tools/Scripts/update-webkit-wincairo-libs)
-    else
-        echo "[windows] warning: Tools/Scripts/update-webkit-wincairo-libs not found; assuming WEBKIT_LIBRARIES is prepared"
     fi
 
-    echo "[windows] building WebKit WinCairo (${WEBKIT_ARGS}) -- this can take hours"
-    (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" bash Tools/Scripts/build-webkit ${WEBKIT_ARGS})
+    # build-webkit is a Perl script, not a shell script.
+    BUILD_ARGS="${WEBKIT_ARGS}"
+    if [[ -z "${BUILD_ARGS}" ]]; then
+        if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
+            BUILD_ARGS="--wincairo --release"
+        else
+            BUILD_ARGS="--release"
+        fi
+    fi
+
+    # On Windows (Git Bash / MSYS2) load the MSVC environment and set vcpkg when present.
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW*|MSYS*|CYGWIN*)
+            for d in "${VCPKG_ROOT:-}" "C:/vcpkg" "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/vcpkg"; do
+                [[ -n "$d" && -d "$d" ]] && export VCPKG_ROOT="$d" && break
+            done
+            VSW=""
+            for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+                [[ -f "$cand" ]] && VSW="$cand" && break
+            done
+            if [[ -n "${VSW}" ]]; then
+                VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+                if [[ -n "${VSPATH}" ]]; then
+                    VCVARS="$(cd "$(dirname "${VSW}")" && pwd)/../../VC/Auxiliary/Build/vcvars64.bat"
+                    VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
+                    echo "[windows] loading MSVC environment from ${VCVARS_W}"
+                    while IFS='=' read -r key val; do
+                        [[ -n "${key}" ]] || continue
+                        export "${key}=${val}"
+                    done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                fi
+            fi
+            ;;
+    esac
+
+    echo "[windows] building WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- this can take hours"
+    (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
 else
     echo "[windows] using existing WinCairo build in ${WEBKIT_BUILD_DIR}"
 fi

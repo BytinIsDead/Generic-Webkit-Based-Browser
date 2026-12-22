@@ -59,23 +59,46 @@ jobs:
             git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
           fi
 
-      - name: Update WinCairo libraries
+      - name: Install WebKit build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          choco install -y --no-progress gperf xampp-81 ruby || true
+
+      - name: Update WebKit Windows libraries
         shell: bash
         run: |
           set -euo pipefail
           export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
-          if [ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]; then
+          if [ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-win-libs.py" ]; then
+            cd "${WEBKIT_SRC}"
+            python Tools/Scripts/update-webkit-win-libs.py || python3 Tools/Scripts/update-webkit-win-libs.py
+          elif [ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]; then
             cd "${WEBKIT_SRC}"
             bash Tools/Scripts/update-webkit-wincairo-libs
           fi
 
-      - name: Build WinCairo
+      - name: Build WebKit Windows port
         shell: bash
         run: |
           set -euo pipefail
           export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
+          for d in "${VCPKG_ROOT:-}" "C:/vcpkg"; do
+            [ -n "$d" ] && [ -d "$d" ] && export VCPKG_ROOT="$d" && break
+          done
+          VSW="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+          VCVARS_W="$(cygpath -w "$(dirname "${VSW}")/../../VC/Auxiliary/Build/vcvars64.bat")"
+          while IFS='=' read -r key val; do
+            [ -n "${key}" ] || continue
+            export "${key}=${val}"
+          done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
           cd "${WEBKIT_SRC}"
-          bash Tools/Scripts/build-webkit --wincairo --release
+          if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
+            perl Tools/Scripts/build-webkit --wincairo --release
+          else
+            perl Tools/Scripts/build-webkit --release
+          fi
 
       - name: Package WinCairo output
         shell: bash
