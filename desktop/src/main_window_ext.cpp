@@ -330,11 +330,7 @@ void MainWindow::startExtensionHosts()
         if (bgUrl.empty())
             bgUrl = std::string(kExtensionScheme) + "://" + manifest.id + "/_generated_background_page.html";
 
-        EngineOptions options;
-        options.privateMode = false;
-        options.javaScript = true;
-        options.blockPopups = true;
-        options.dataDirectory = ctx_.paths.profileDir;
+        EngineOptions options = engineOptionsFor(false, true);
         std::unique_ptr<BrowserEngine> engine = createBrowserEngine(options);
         if (!engine)
             continue;
@@ -633,11 +629,7 @@ void MainWindow::openActionPopup(const std::string& extId, const std::string& po
     frameLayout->addWidget(host);
     popupLayout->addWidget(frame);
 
-    EngineOptions options;
-    options.privateMode = false;
-    options.javaScript = true;
-    options.blockPopups = true;
-    options.dataDirectory = ctx_.paths.profileDir;
+    EngineOptions options = engineOptionsFor(false, true);
     host->setEngine(createBrowserEngine(options));
     BrowserEngine* engine = host->engine();
     if (!engine) {

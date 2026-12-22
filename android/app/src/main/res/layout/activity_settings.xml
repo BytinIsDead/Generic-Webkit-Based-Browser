@@ -110,11 +110,30 @@
             android:layout_height="wrap_content"
             android:text="AutoFill forms" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchDoNotTrack"
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Custom User Agent"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/uaEdit"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Send Do Not Track request" />
+            android:hint="Default WebKit user agent"
+            android:imeOptions="actionDone"
+            android:inputType="text"
+            android:singleLine="true"
+            android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Leave empty to use the WebKit default. Applies to open tabs when you return to the browser."
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="12sp" />
 
         <TextView
             android:layout_width="wrap_content"

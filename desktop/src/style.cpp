@@ -189,6 +189,13 @@ QSplitter::handle { background: @border; width: 1px; }
 #sidebarSegments QToolButton { background: transparent; border: none; border-radius: 6px; padding: 5px 10px; color: @textMuted; }
 #sidebarSegments QToolButton:checked { background: @field; color: @text; font-weight: 600; }
 #findBar QLabel { color: @textMuted; }
+
+/* ---- Non-modal page hang bar ---- */
+#hangBar { background: @chrome; border-bottom: 1px solid @border; }
+#hangBar QLabel { color: @chromeText; font-weight: 600; }
+#hangBar QPushButton { background: @field; border: 1px solid @fieldBorder; border-radius: 6px; padding: 4px 12px; color: @text; min-height: 18px; }
+#hangBar QPushButton:hover { background: @hover; }
+#hangBar QPushButton#hangReloadButton { background: @accent; border-color: @accent; color: white; }
 )QSS");
 
     css.replace("@window", window);

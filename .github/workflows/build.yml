@@ -25,6 +25,10 @@ on:
         description: Platforms to build (all, or a comma list of linux, macos, windows, android, ios)
         required: false
         default: all
+      webkit_ref:
+        description: Upstream WebKit ref (WebKit/WebKit.git) for the Windows build
+        required: false
+        default: main
 
 concurrency:
   group: build-${{ github.ref }}-${{ github.event.inputs.platform || 'all' }}
@@ -107,18 +111,39 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          set -euo pipefail
-          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release bash scripts/build-linux.sh
+          set +e
+          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release bash scripts/build-linux.sh 2>&1 | tee linux-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh linux-build.log 40
+            exit "${code}"
+          fi
 
       - name: Run core tests
         shell: bash
-        run: ./build-cmake/core_tests
+        run: |
+          set +e
+          ./build-cmake/core_tests 2>&1 | tee linux-tests.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh linux-tests.log 30
+            exit "${code}"
+          fi
 
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
           BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" bash scripts/package-linux.sh --no-build
+
+      - name: Upload Linux build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-build-log-${{ github.run_id }}
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
@@ -155,13 +180,20 @@ jobs:
             QT_PREFIX="$(brew --prefix qt)" bash scripts/build-macos.sh 2>&1 | tee macos-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
-            grep -iE "error:|CMake Error|fatal error|ld: |clang: error|failed" macos-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            bash ci/annotate-log.sh macos-build.log 40
             exit "${code}"
           fi
 
       - name: Run core tests
         shell: bash
-        run: ./build-cmake/core_tests
+        run: |
+          set +e
+          ./build-cmake/core_tests 2>&1 | tee macos-tests.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh macos-tests.log 30
+            exit "${code}"
+          fi
 
       - name: Package app bundle
         shell: bash
@@ -182,6 +214,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload macOS build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-build-log-${{ github.run_id }}
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 7
+
   windows:
     name: Windows build (WinCairo + Qt 6)
     needs: select
@@ -195,28 +236,50 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.ref }}
 
-      - name: Cache WebKit WinCairo build
+      - name: Resolve upstream WebKit revision
+        id: webkit
+        shell: bash
+        env:
+          WEBKIT_REF: ${{ github.event.inputs.webkit_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/WebKit/WebKit.git "refs/heads/${WEBKIT_REF}" | awk 'NR==1 { print $1 }')"
+          if [ -z "${sha}" ]; then
+            sha="$(git ls-remote https://github.com/WebKit/WebKit.git "${WEBKIT_REF}" | awk 'NR==1 { print $1 }')"
+          fi
+          if [ -z "${sha}" ]; then
+            echo "Could not resolve upstream WebKit ref '${WEBKIT_REF}'" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "Upstream WebKit ${WEBKIT_REF} is ${sha}"
+
+      - name: Cache WebKit WinCairo source and build
         uses: actions/cache@v4
         with:
           path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-            C:\webkit-src\WebKitLibraries\win
-          key: wincairo-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
           restore-keys: |
-            wincairo-${{ runner.os }}-
+            wincairo-v2-${{ runner.os }}-
 
       - name: Install Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
 
       - name: Install Qt 6 and WebKit build tools
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --quiet aqtinstall
+          python -m pip install --quiet pywin32 aqtinstall
           python -m aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O C:/Qt
-          choco install -y --no-progress gperf xampp-81 ruby || true
+          choco install -y --no-progress gperf || true
+          choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build script will use the system Perl"
+          choco install -y --no-progress llvm || true
+          git config --global core.autocrlf input
 
       - name: Build WinCairo and WebKit Browser
         shell: bash
@@ -228,14 +291,16 @@ jobs:
           BUILD_TYPE: Release
           WEBKIT_SRC: C:/webkit-src
           WEBKIT_BUILD_DIR: C:/webkit-src/WebKitBuild/Release
-          WEBKIT_LIBRARIES: C:/webkit-src/WebKitLibraries/win
+          WEBKIT_REPO_URL: https://github.com/WebKit/WebKit.git
+          WEBKIT_REF: ${{ github.event.inputs.webkit_ref || 'main' }}
+          WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
           CMAKE_PREFIX_PATH: C:/Qt/6.7.2/msvc2019_64
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
-            grep -iE "error|exception|not found|failed|throw" windows-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            bash ci/annotate-log.sh windows-build.log 40
             exit "${code}"
           fi
 
@@ -247,6 +312,15 @@ jobs:
           path: artifacts/windows/*
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload Windows build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-log-${{ github.run_id }}
+          path: windows-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   android:
     name: Android build (WPEView)
@@ -295,7 +369,7 @@ jobs:
           ( cd android && gradle --no-daemon assembleDebug --console=plain ) 2>&1 | tee android-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
-            grep -iE "^e: |error:|FAILURE|What went wrong|> " android-build.log | head -30 | while IFS= read -r line; do echo "::error::${line}"; done
+            bash ci/annotate-log.sh android-build.log 40
             exit "${code}"
           fi
 
@@ -306,6 +380,15 @@ jobs:
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload Android build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log-${{ github.run_id }}
+          path: android-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   ios:
     name: iOS build (simulator)
@@ -336,7 +419,7 @@ jobs:
           bash ci/platforms/ios.sh 2>&1 | tee ios-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
-            grep -E "error:|fatal error:|BUILD FAILED" ios-build.log | head -40 | while IFS= read -r line; do echo "::error::${line}"; done
+            bash ci/annotate-log.sh ios-build.log 40
             exit "${code}"
           fi
 
@@ -348,3 +431,12 @@ jobs:
           path: artifacts/ios/*
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload iOS build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log-${{ github.run_id }}
+          path: ios-build.log
+          if-no-files-found: ignore
+          retention-days: 7

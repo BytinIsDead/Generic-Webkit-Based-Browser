@@ -30,7 +30,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var switchContentBlocker: MaterialSwitch
     private lateinit var switchExtensions: MaterialSwitch
     private lateinit var switchAutofill: MaterialSwitch
-    private lateinit var switchDoNotTrack: MaterialSwitch
+    private lateinit var uaEdit: EditText
     private lateinit var afLabel: EditText
     private lateinit var afFullName: EditText
     private lateinit var afEmail: EditText
@@ -55,7 +55,7 @@ class SettingsActivity : AppCompatActivity() {
         switchContentBlocker = findViewById(R.id.switchContentBlocker)
         switchExtensions = findViewById(R.id.switchExtensions)
         switchAutofill = findViewById(R.id.switchAutofill)
-        switchDoNotTrack = findViewById(R.id.switchDoNotTrack)
+        uaEdit = findViewById(R.id.uaEdit)
         afLabel = findViewById(R.id.afLabel)
         afFullName = findViewById(R.id.afFullName)
         afEmail = findViewById(R.id.afEmail)
@@ -104,7 +104,7 @@ class SettingsActivity : AppCompatActivity() {
         switchContentBlocker.isChecked = s.enableContentBlocker
         switchExtensions.isChecked = s.enableExtensions
         switchAutofill.isChecked = s.enableAutofill
-        switchDoNotTrack.isChecked = s.sendDoNotTrack
+        uaEdit.setText(s.customUserAgent)
         afLabel.setText(s.autofillLabel)
         afFullName.setText(s.autofillFullName)
         afEmail.setText(s.autofillEmail)
@@ -125,7 +125,7 @@ class SettingsActivity : AppCompatActivity() {
         s.enableContentBlocker = switchContentBlocker.isChecked
         s.enableExtensions = switchExtensions.isChecked
         s.enableAutofill = switchAutofill.isChecked
-        s.sendDoNotTrack = switchDoNotTrack.isChecked
+        s.customUserAgent = sanitizeUserAgent(uaEdit.text.toString())
         s.autofillLabel = afLabel.text.toString().trim()
         s.autofillFullName = afFullName.text.toString().trim()
         s.autofillEmail = afEmail.text.toString().trim()

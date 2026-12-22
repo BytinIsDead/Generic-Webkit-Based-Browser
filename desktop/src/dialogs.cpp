@@ -766,6 +766,14 @@ QWidget* PreferencesDialog::buildGeneralPage()
     startupLayout->addWidget(bookmarksBar_);
     layout->addWidget(startupGroup);
 
+    auto* userAgentGroup = new QGroupBox(QStringLiteral("Custom User Agent"), page);
+    auto* userAgentLayout = new QVBoxLayout(userAgentGroup);
+    userAgent_ = new QLineEdit(QString::fromStdString(ctx_.settings.userAgent), userAgentGroup);
+    userAgent_->setPlaceholderText(QStringLiteral("Default WebKit user agent"));
+    userAgentLayout->addWidget(userAgent_);
+    userAgentLayout->addWidget(hintLabel(QStringLiteral("Leave empty to use the WebKit default. The value is sent as the User-Agent header and returned by navigator.userAgent. It applies to open tabs when you click OK."), userAgentGroup));
+    layout->addWidget(userAgentGroup);
+
     auto* readerGroup = new QGroupBox(QStringLiteral("Reader"), page);
     auto* readerLayout = new QVBoxLayout(readerGroup);
     readerTheme_ = new QComboBox(readerGroup);
@@ -798,8 +806,7 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     blockPopups_->setChecked(ctx_.settings.blockPopups);
     blockCrossSite_ = new QCheckBox(QStringLiteral("Prevent cross-site tracking"), group);
     blockCrossSite_->setChecked(ctx_.settings.blockCrossSiteTracking);
-    sendDnt_ = new QCheckBox(QStringLiteral("Send a “Do Not Track” header with web requests"), group);
-    sendDnt_->setChecked(ctx_.settings.sendDoNotTrack);
+    blockCrossSite_->setToolTip(QStringLiteral("Uses WebKit's native tracking prevention (ITP) where the WebKit port exposes it. macOS and iOS apply WebKit's built-in tracking prevention."));
     contentBlocker_ = new QCheckBox(QStringLiteral("Block ads and trackers (content blocker rules)"), group);
     contentBlocker_->setChecked(ctx_.settings.enableContentBlocker);
     enableJs_ = new QCheckBox(QStringLiteral("Enable JavaScript"), group);
@@ -808,7 +815,6 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     clearOnExit_->setChecked(ctx_.settings.clearOnExit);
     groupLayout->addWidget(blockPopups_);
     groupLayout->addWidget(blockCrossSite_);
-    groupLayout->addWidget(sendDnt_);
     groupLayout->addWidget(contentBlocker_);
     groupLayout->addWidget(enableJs_);
     groupLayout->addWidget(clearOnExit_);
@@ -1175,12 +1181,12 @@ void PreferencesDialog::accept()
     s.restoreSession = restoreSession_->isChecked();
     s.showFullUrl = showFullUrl_->isChecked();
     s.bookmarksBarVisible = bookmarksBar_->isChecked();
+    s.userAgent = browser::sanitizeUserAgent(userAgent_->text().trimmed().toStdString());
     s.readerTheme = readerTheme_->currentData().toString().toStdString();
     s.readerFontSize = readerFontSize_->value();
 
     s.blockPopups = blockPopups_->isChecked();
     s.blockCrossSiteTracking = blockCrossSite_->isChecked();
-    s.sendDoNotTrack = sendDnt_->isChecked();
     s.enableContentBlocker = contentBlocker_->isChecked();
     s.enableJavaScript = enableJs_->isChecked();
     s.clearOnExit = clearOnExit_->isChecked();

@@ -137,6 +137,12 @@ public:
         webkit_settings_set_allow_file_access_from_file_urls(settings_, TRUE);
         if (!options_.userAgent.empty())
             webkit_settings_set_user_agent(settings_, options_.userAgent.c_str());
+        else
+            webkit_settings_set_user_agent(settings_, nullptr);
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+        webkit_website_data_manager_set_itp_enabled(webkit_web_context_get_website_data_manager(context_),
+            options_.blockCrossSiteTracking ? TRUE : FALSE);
+#endif
 
         // User content manager: script message handler for the extension runtime.
         ucm_ = webkit_user_content_manager_new();
@@ -169,11 +175,6 @@ public:
         // still run their web process. attachTo() reparents this window into the browser UI.
         ensureWindow();
 
-        if (options_.doNotTrack) {
-            // Send DNT on every request.
-            WebKitWebsiteDataManager* dm = webkit_web_context_get_website_data_manager(context_);
-            webkit_website_data_manager_set_network_proxy_settings(dm, WEBKIT_NETWORK_PROXY_MODE_DEFAULT, nullptr);
-        }
         if (!options_.contentBlockerJson.empty() && options_.contentBlockerJson != "[]")
             installContentBlocker(options_.contentBlockerJson);
     }
@@ -312,6 +313,40 @@ public:
     {
         const gchar* ua = webkit_settings_get_user_agent(settings_);
         return ua ? std::string(ua) : std::string();
+    }
+    void setUserAgent(const std::string& userAgent) override
+    {
+        options_.userAgent = userAgent;
+        // Passing NULL restores the default user agent of WebKitGTK.
+        webkit_settings_set_user_agent(settings_, userAgent.empty() ? nullptr : userAgent.c_str());
+    }
+    void setJavaScriptEnabled(bool enabled) override
+    {
+        options_.javaScript = enabled;
+        webkit_settings_set_enable_javascript(settings_, enabled ? TRUE : FALSE);
+    }
+    void setBlockPopups(bool block) override
+    {
+        options_.blockPopups = block;
+        webkit_settings_set_javascript_can_open_windows_automatically(settings_, block ? FALSE : TRUE);
+    }
+    void setBlockCrossSiteTracking(bool block) override
+    {
+        options_.blockCrossSiteTracking = block;
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+        webkit_website_data_manager_set_itp_enabled(webkit_web_context_get_website_data_manager(context_), block ? TRUE : FALSE);
+#else
+        (void)block;
+#endif
+    }
+    bool supportsNativeResponsiveness() const override { return true; }
+    bool isResponsive() const override
+    {
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+        return webView_ ? webkit_web_view_get_is_web_process_responsive(webView_) != FALSE : true;
+#else
+        return true;
+#endif
     }
     void setZoom(double factor) override { webkit_web_view_set_zoom_level(webView_, factor); }
     double zoom() const override { return webkit_web_view_get_zoom_level(webView_); }

@@ -17,16 +17,21 @@ WebViewHost::WebViewHost(QWidget* parent)
 
 WebViewHost::~WebViewHost()
 {
+    if (engine_)
+        engine_->setCallbacks({});
     engine_.reset();
 }
 
 void WebViewHost::setEngine(std::unique_ptr<browser::BrowserEngine> engine)
 {
-    engine_ = std::move(engine);
+    // Destroy the old engine (and its native view) before the new one attaches.
+    if (engine_) {
+        engine_->setCallbacks({});
+        engine_.reset();
+    }
     attached_ = false;
-    if (engine_)
-        engine_->setCallbacks({}); // replaced by the owner through setCallbacks on a fresh engine
-    if (isVisible())
+    engine_ = std::move(engine);
+    if (engine_ && isVisible())
         ensureAttached();
 }
 

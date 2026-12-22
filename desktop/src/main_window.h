@@ -23,6 +23,7 @@ class QListWidget;
 class QMenu;
 class QProgressBar;
 class QPropertyAnimation;
+class QPushButton;
 class QStackedWidget;
 class QTabBar;
 class QTimer;
@@ -49,6 +50,17 @@ struct Tab {
     bool findInstalled = false;
     double zoom = 1.0;
     std::vector<std::string> extContextKeys; // "extId|contextId" registered for this page
+    // Responsiveness / hang recovery state
+    bool unresponsive = false;
+    bool crashLoop = false;
+    bool hangDismissed = false;
+    bool pendingPing = false;
+    qint64 pingSentMs = 0;
+    qint64 lastPongMs = 0;
+    qint64 hangSinceMs = 0;
+    qint64 hangDismissedMs = 0;
+    int crashCount = 0;
+    qint64 lastCrashMs = 0;
 };
 
 struct ClosedTabInfo {
@@ -93,7 +105,13 @@ private:
     void loadStartPage(Tab& tab);
     std::string buildStartPageHtml(const Tab& tab);
     void navigateTab(Tab& tab, const std::string& url);
+    browser::EngineOptions engineOptionsFor(bool privateMode, bool extensionHost = false) const;
     void setupEngineForTab(Tab& tab);
+    void restartTabEngine(Tab& tab);
+    void checkTabResponsiveness();
+    void updateHangBar();
+    void applyLiveSettingsToTabs();
+    void reloadWebTabs();
     void onTabLoadStarted(Tab& tab);
     void onTabLoadFinished(Tab& tab, bool ok, const std::string& error);
     void onTabTitleChanged(Tab& tab, const std::string& title);
@@ -216,6 +234,10 @@ private:
     QHBoxLayout* extensionButtonsLayout_ = nullptr;
     QProgressBar* progressBar_ = nullptr;
     QWidget* findBar_ = nullptr;
+    QWidget* hangBar_ = nullptr;
+    QLabel* hangLabel_ = nullptr;
+    QPushButton* hangWaitButton_ = nullptr;
+    QPushButton* hangReloadButton_ = nullptr;
     QLineEdit* findEdit_ = nullptr;
     QLabel* findCount_ = nullptr;
     QWidget* bookmarksBar_ = nullptr;
@@ -238,6 +260,7 @@ private:
     QLabel* statusLink_ = nullptr;
     QLabel* statusMessage_ = nullptr;
     QTimer* statusTimer_ = nullptr;
+    QTimer* responsivenessTimer_ = nullptr;
     QTimer* pumpTimer_ = nullptr;
     QTimer* extensionTimer_ = nullptr;
     QTimer* themeTimer_ = nullptr;
@@ -249,6 +272,9 @@ private:
     std::vector<ClosedTabInfo> closedTabs_;
     bool restoringSession_ = false;
     bool darkMode_ = false;
+    std::string appliedUserAgent_;
+    bool appliedJavaScript_ = true;
+    bool appliedContentBlocker_ = false;
     std::string themeOverride_; // "light" | "dark" | "" (follow system)
 
     // dialogs

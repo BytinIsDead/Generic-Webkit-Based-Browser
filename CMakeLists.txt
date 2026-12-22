@@ -68,18 +68,22 @@ set(WB_ENGINE_SOURCES "")
 
 if(WIN32)
     # --- Windows: WebKit Windows port (WinCairo) -------------------------------------------------
-    # WinCairo is built from source from https://github.com/WebKit/WebKit (Tools/Scripts/build-webkit
-    # --wincairo --release). Point WEBKIT_WINCAIRO_ROOT at the WebKit build output directory that
-    # contains include/WebKit/*.h and lib64/WebKit2.lib (default layout: <WebKit>/WebKitBuild/Release).
+    # WinCairo is built from source from upstream https://github.com/WebKit/WebKit
+    # (Tools/Scripts/build-webkit --release). Point WEBKIT_WINCAIRO_ROOT at the WebKit build output
+    # directory (default layout: <WebKit>/WebKitBuild/Release). Current upstream WebKit copies the
+    # public C API headers to WebKit/Headers/WebKit/*.h; older trees used include/WebKit/*.h.
     set(WEBKIT_WINCAIRO_ROOT "$ENV{WEBKIT_WINCAIRO_ROOT}" CACHE PATH
-        "WinCairo build output directory (contains include/WebKit and lib64/WebKit2.lib)")
+        "WinCairo build output directory (contains WebKit/Headers/WebKit or include/WebKit and lib64/WebKit2.lib)")
     set(WEBKIT_WINCAIRO_INCLUDE_DIR "" CACHE PATH "Directory that contains the WebKit/ header folder")
     set(WEBKIT_WINCAIRO_LIBRARY_DIR "" CACHE PATH "Directory that contains WebKit2.lib")
 
     find_path(WEBKIT_WINCAIRO_INCLUDE_DIR
         NAMES WebKit/WKBase.h WebKit/WKView.h
         HINTS "${WEBKIT_WINCAIRO_INCLUDE_DIR}" "${WEBKIT_WINCAIRO_ROOT}"
-              "${WEBKIT_WINCAIRO_ROOT}/include" "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/include")
+              "${WEBKIT_WINCAIRO_ROOT}/WebKit/Headers"
+              "${WEBKIT_WINCAIRO_ROOT}/include"
+              "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/WebKit/Headers"
+              "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/include")
     find_library(WEBKIT_WINCAIRO_WEBKIT2_LIBRARY
         NAMES WebKit2 WebKit2CFLite
         HINTS "${WEBKIT_WINCAIRO_LIBRARY_DIR}" "${WEBKIT_WINCAIRO_ROOT}"
@@ -87,10 +91,10 @@ if(WIN32)
     if(NOT WEBKIT_WINCAIRO_INCLUDE_DIR OR NOT WEBKIT_WINCAIRO_WEBKIT2_LIBRARY)
         message(FATAL_ERROR
             "WebKit WinCairo was not found.\n"
-            "Build it from https://github.com/WebKit/WebKit first (Tools/Scripts/build-webkit --wincairo --release)\n"
+            "Build it from upstream https://github.com/WebKit/WebKit first (Tools/Scripts/build-webkit --release)\n"
             "then configure with:\n"
             "  -DWEBKIT_WINCAIRO_ROOT=<path to WebKitBuild/Release>\n"
-            "or set -DWEBKIT_WINCAIRO_INCLUDE_DIR=<dir with WebKit/ headers> and\n"
+            "or set -DWEBKIT_WINCAIRO_INCLUDE_DIR=<dir with WebKit/ headers, e.g. WebKit/Headers> and\n"
             "       -DWEBKIT_WINCAIRO_LIBRARY_DIR=<dir with WebKit2.lib>.\n"
             "See docs/build-windows.md.")
     endif()

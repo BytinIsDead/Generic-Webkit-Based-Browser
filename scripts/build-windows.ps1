@@ -9,17 +9,16 @@
 
         git clone https://github.com/WebKit/WebKit.git C:\WebKit
         cd C:\WebKit
-        # In a "x64 Native Tools Command Prompt for VS 2022":
-        .\Tools\Scripts\update-webkit-dependencies.bat   (installs WebKit's own libraries/toolchain)
-        .\Tools\Scripts\build-webkit --wincairo --release  (long build: run it inside a screen/
-                                                           tmux or CI "screen" session, see ci/)
+        # Follow https://docs.webkit.org/Ports/WindowsPort.html (XAMPP Perl, LLVM clang-cl,
+        # vcpkg, Python + pywin32). In an "x64 Native Tools Command Prompt for VS 2022":
+        perl Tools\Scripts\build-webkit --release  (long build; see ci/platforms/windows.sh)
 
     The build output lives under C:\WebKit\WebKitBuild\Release (set WEBKIT_WINCAIRO_ROOT to that
-    folder). It contains the WebKit headers (include\WebKit\*.h) and the import library
-    (lib64\WebKit2.lib) used to link engine/windows/engine_wincairo.cpp.
+    folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h
+    and the import library to lib64\WebKit2.lib; older trees used include\WebKit\*.h.
 
 .PARAMETER WebKitBuildDir
-    The WinCairo build output directory (contains include\WebKit and lib64\WebKit2.lib).
+    The WinCairo build output directory (contains WebKit\Headers\WebKit and lib64\WebKit2.lib).
     Defaults to $env:WEBKIT_WINCAIRO_ROOT or C:\WebKit\WebKitBuild\Release.
 
 .PARAMETER Qt6Dir
@@ -71,18 +70,18 @@ WinCairo build directory '$WebKitBuildDir' does not exist.
 Build the WebKit Windows port from source first (see docs/build-windows.md):
     git clone https://github.com/WebKit/WebKit.git C:\WebKit
     cd C:\WebKit
-    Tools\Scripts\build-webkit --wincairo --release
+    perl Tools\Scripts\build-webkit --release
 Then pass -WebKitBuildDir C:\WebKit\WebKitBuild\Release (or set WEBKIT_WINCAIRO_ROOT).
 "@
 }
 
 # Locate the header folder (contains WebKit\WKBase.h) and the import library inside the build output.
 $IncludeDir = ""
-foreach ($Candidate in @($WebKitBuildDir, (Join-Path $WebKitBuildDir "include"), (Join-Path $WebKitBuildDir "Include"))) {
+foreach ($Candidate in @((Join-Path $WebKitBuildDir "WebKit\Headers"), (Join-Path $WebKitBuildDir "include"), (Join-Path $WebKitBuildDir "Include"), $WebKitBuildDir)) {
     if (Test-Path (Join-Path $Candidate "WebKit\WKBase.h")) { $IncludeDir = $Candidate; break }
 }
 if (-not $IncludeDir) {
-    Fail "Could not find WebKit\WKBase.h under '$WebKitBuildDir'. Make sure the WinCairo build finished and pass the folder that contains include\WebKit (or WebKit\WKBase.h) as -WebKitBuildDir."
+    Fail "Could not find WebKit\WKBase.h under '$WebKitBuildDir'. Make sure the upstream WinCairo build finished; upstream WebKit puts the headers in WebKit\Headers\WebKit."
 }
 
 $LibraryDir = ""
@@ -136,10 +135,10 @@ Write-Host "Run it from the repository root (resources are read from resources\)
 # when they are not already on PATH.
 $DllDir = Join-Path $LibraryDir "..\bin64"
 if (Test-Path $DllDir) {
-    Get-ChildItem -Path $DllDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -Path $DllDir -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination (Split-Path -Parent $Binary) -Force
     }
-    Write-Host "Copied WinCairo runtime DLLs from $DllDir next to the executable."
+    Write-Host "Copied WinCairo runtime files from $DllDir next to the executable."
 }
 
 if ($Run) {

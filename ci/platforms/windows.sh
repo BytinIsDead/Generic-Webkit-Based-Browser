@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Remote build script for Windows build hosts (run inside screen on an SSH host that
-# provides bash + screen, e.g. Git Bash / MSYS2, WSL, or a Linux host driving a
-# Windows toolchain through a mounted workspace).
-#
-# The browser uses the WebKit Windows port (WinCairo), built from the WebKit source
-# repository. There is no Chromium fallback. Building WebKit WinCairo from source takes
-# hours, so it runs inside the same detached `screen` session (mandatory for >30 min).
+# Windows build script (Git Bash / MSYS2 on a Windows host, including GitHub-hosted
+# windows-latest runners). It builds the WebKit Windows port (WinCairo) from the
+# upstream WebKit repository and then builds WebKit Browser against it.
 #
 # Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE, BUILD_CMD.
 # Optional:
 #   WEBKIT_SRC        path to the WebKit checkout (default: ${WORKDIR}/webkit)
 #   WEBKIT_BUILD_DIR  path to the WebKit WinCairo build output (default: ${WEBKIT_SRC}/WebKitBuild/Release)
-#   WEBKIT_LIBRARIES  path to the WinCairo dependencies bundle (default: ${WEBKIT_SRC}/WebKitLibraries/win)
+#   WEBKIT_LIBRARIES  path for WebKit's library variable (default: ${WEBKIT_SRC}/WebKitLibraries/win)
+#   WEBKIT_REPO_URL   upstream WebKit repository (default: https://github.com/WebKit/WebKit.git)
+#   WEBKIT_REF        upstream WebKit ref to build (default: main)
+#   WEBKIT_SHA        exact upstream commit to check out (optional; overrides WEBKIT_REF)
 #   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build
-#   WEBKIT_ARGS       extra arguments for build-webkit (default: --wincairo --release)
+#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release)
 
 set -euo pipefail
 
@@ -23,6 +22,8 @@ ARTIFACTS="${ARTIFACTS:-${WORKDIR}/artifacts/windows}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 WEBKIT_REPO_URL="${WEBKIT_REPO_URL:-https://github.com/WebKit/WebKit.git}"
+WEBKIT_REF="${WEBKIT_REF:-main}"
+WEBKIT_SHA="${WEBKIT_SHA:-}"
 WEBKIT_SRC="${WEBKIT_SRC:-${WORKDIR}/webkit}"
 WEBKIT_BUILD_DIR="${WEBKIT_BUILD_DIR:-${WEBKIT_SRC}/WebKitBuild/${BUILD_TYPE}}"
 WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES:-${WEBKIT_SRC}/WebKitLibraries/win}"
@@ -30,6 +31,7 @@ WEBKIT_ARGS="${WEBKIT_ARGS:-}"
 BROWSER_BUILD_DIR="${WORKDIR}/build/windows-${BUILD_TYPE}"
 
 echo "[windows] src=${SRC} build=${BROWSER_BUILD_DIR}"
+echo "[windows] upstream WebKit: ${WEBKIT_REPO_URL} ref=${WEBKIT_REF} sha=${WEBKIT_SHA:-latest}"
 cd "${SRC}"
 
 if [[ -n "${BUILD_CMD:-}" ]]; then
@@ -38,34 +40,45 @@ if [[ -n "${BUILD_CMD:-}" ]]; then
     exit 0
 fi
 
+winCairoDll() {
+    for sub in bin64 bin32; do
+        if [[ -f "${WEBKIT_BUILD_DIR}/${sub}/WebKit2.dll" ]]; then
+            echo "${WEBKIT_BUILD_DIR}/${sub}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
-# Step 1: WebKit WinCairo port, built from the WebKit repository (source of truth).
+# Step 1: upstream WebKit Windows port (WinCairo), built from source.
 # Skipped automatically when a usable build is already present, or when
-# SKIP_WEBKIT_BUILD=1. This step can take hours; keep it inside screen.
+# SKIP_WEBKIT_BUILD=1. This step can take hours.
 # ---------------------------------------------------------------------------
-if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && ! -f "${WEBKIT_BUILD_DIR}/bin64/WebKit2.dll" && ! -f "${WEBKIT_BUILD_DIR}/bin32/WebKit2.dll" ]]; then
+if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
     command -v git >/dev/null || { echo "git is required to fetch WebKit" >&2; exit 20; }
     if [[ ! -d "${WEBKIT_SRC}/.git" ]]; then
-        echo "[windows] cloning WebKit into ${WEBKIT_SRC} (shallow, this is large)"
-        git clone --depth 1 "${WEBKIT_REPO_URL}" "${WEBKIT_SRC}"
+        echo "[windows] cloning upstream WebKit into ${WEBKIT_SRC} (shallow, this is large)"
+        mkdir -p "$(dirname "${WEBKIT_SRC}")"
+        git clone --depth 1 --branch "${WEBKIT_REF}" "${WEBKIT_REPO_URL}" "${WEBKIT_SRC}"
+    fi
+    if [[ -n "${WEBKIT_SHA}" ]]; then
+        echo "[windows] checking out upstream WebKit commit ${WEBKIT_SHA}"
+        if ! git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_SHA}"; then
+            echo "[windows] commit fetch failed; fetching ${WEBKIT_REF}"
+            git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
+        fi
+        git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
     else
-        echo "[windows] updating existing WebKit checkout in ${WEBKIT_SRC}"
-        git -C "${WEBKIT_SRC}" fetch --depth 1 origin && git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
+        echo "[windows] updating existing upstream WebKit checkout"
+        git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
+        git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
     fi
 
-    # Prerequisites: WebKit's own scripts fetch the libraries and toolchain
-    # (Visual Studio C++ workload, Perl, Python, Ruby, CMake, Ninja, LLVM, vcpkg).
-    if [[ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-win-libs.py" ]]; then
-        echo "[windows] updating WebKit Windows libraries"
-        (cd "${WEBKIT_SRC}" && python3 Tools/Scripts/update-webkit-win-libs.py || python Tools/Scripts/update-webkit-win-libs.py)
-    elif [[ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]]; then
-        echo "[windows] updating WinCairo libraries"
-        (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" bash Tools/Scripts/update-webkit-wincairo-libs)
-    fi
-
-    # build-webkit is a Perl script, not a shell script.
     BUILD_ARGS="${WEBKIT_ARGS}"
     if [[ -z "${BUILD_ARGS}" ]]; then
+        # Current upstream build-webkit selects the Windows port automatically on Windows
+        # (--wincairo was removed; --win is the port flag). --release builds Release.
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
             BUILD_ARGS="--wincairo --release"
         else
@@ -73,12 +86,29 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && ! -f "${WEBKIT_BUILD_DIR}/bin64/WebKit
         fi
     fi
 
-    # On Windows (Git Bash / MSYS2) load the MSVC environment and set vcpkg when present.
     case "$(uname -s 2>/dev/null || echo unknown)" in
         MINGW*|MSYS*|CYGWIN*)
-            for d in "${VCPKG_ROOT:-}" "C:/vcpkg" "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/vcpkg"; do
-                [[ -n "$d" && -d "$d" ]] && export VCPKG_ROOT="$d" && break
+            # vcpkg is required by upstream build-webkit on Windows (VCPKG_ROOT).
+            VCPKG_DIR=""
+            for d in "${VCPKG_ROOT:-}" "${VCPKG_INSTALLATION_ROOT:-}" "/c/vcpkg" "C:/vcpkg"; do
+                [[ -n "$d" ]] || continue
+                if [[ -f "$d/scripts/buildsystems/vcpkg.cmake" ]] && { [[ -f "$d/vcpkg.exe" ]] || [[ -x "$d/vcpkg" ]]; }; then
+                    VCPKG_DIR="$d"
+                    break
+                fi
             done
+            if [[ -z "${VCPKG_DIR}" ]]; then
+                echo "[windows] vcpkg not found; bootstrapping C:/vcpkg"
+                if [[ ! -d "C:/vcpkg/.git" ]]; then
+                    git clone --depth 1 https://github.com/microsoft/vcpkg.git C:/vcpkg
+                fi
+                (cd "C:/vcpkg" && cmd //c "bootstrap-vcpkg.bat -disableMetrics")
+                VCPKG_DIR="C:/vcpkg"
+            fi
+            export VCPKG_ROOT="${VCPKG_DIR}"
+            echo "[windows] VCPKG_ROOT=${VCPKG_ROOT}"
+
+            # Load the MSVC environment (Windows SDK + MSVC headers/libs) for clang-cl.
             VSW=""
             for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
                 [[ -f "$cand" ]] && VSW="$cand" && break
@@ -93,18 +123,45 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && ! -f "${WEBKIT_BUILD_DIR}/bin64/WebKit
                         [[ -n "${key}" ]] || continue
                         export "${key}=${val}"
                     done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                    # vcvars sets PATH as a Windows semicolon list. Convert it back to a POSIX
+                    # PATH so bash can find commands; MSYS converts it for native tools again.
+                    if [[ -n "${PATH:-}" ]]; then
+                        _win_path="${PATH}"
+                        PATH=""
+                        IFS=';' read -r -a _entries <<< "${_win_path}"
+                        for entry in "${_entries[@]}"; do
+                            [[ -n "${entry}" ]] || continue
+                            posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
+                            PATH="${PATH:+${PATH}:}${posix_entry}"
+                        done
+                        export PATH
+                    fi
                 fi
             fi
+
+            # Upstream Windows docs put XAMPP's Perl and Apache first and LLVM (clang-cl) on PATH.
+            for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
+                [[ -d "$d" ]] && export PATH="$d:${PATH}"
+            done
+            export PATH
+            # Upstream WebKit dropped MSVC and requires clang-cl on Windows.
+            export CC=clang-cl
+            export CXX=clang-cl
+            echo "[windows] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
+            echo "[windows] clang-cl: $(command -v clang-cl || echo 'not found')"
             ;;
     esac
 
-    echo "[windows] building WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- this can take hours"
+    echo "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- this can take hours"
     (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
+    # The browser links against Qt's MSVC libraries; let CMake pick the default MSVC compiler.
+    unset CC CXX
 else
     echo "[windows] using existing WinCairo build in ${WEBKIT_BUILD_DIR}"
 fi
 
-if [[ ! -f "${WEBKIT_BUILD_DIR}/bin64/WebKit2.dll" && ! -f "${WEBKIT_BUILD_DIR}/bin32/WebKit2.dll" ]]; then
+WEBKIT_BIN_DIR="$(winCairoDll || true)"
+if [[ -z "${WEBKIT_BIN_DIR}" ]]; then
     echo "[windows] WinCairo build output not found in ${WEBKIT_BUILD_DIR} (expected bin64/WebKit2.dll or bin32/WebKit2.dll)" >&2
     exit 21
 fi
@@ -112,22 +169,26 @@ fi
 # ---------------------------------------------------------------------------
 # Step 2: build the browser against the WinCairo tree.
 # ---------------------------------------------------------------------------
-export WEBKIT_LIBRARIES
 export WEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}"
 
-if [[ -x "${SRC}/scripts/build-windows.sh" ]]; then
-    echo "[windows] using scripts/build-windows.sh"
-    CMAKE_BUILD_TYPE="${BUILD_TYPE}" BUILD_DIR="${BROWSER_BUILD_DIR}" JOBS="${JOBS}" \
-        WEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}" WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" \
-        bash "${SRC}/scripts/build-windows.sh"
-elif [[ -f "${SRC}/scripts/build-windows.ps1" ]] && command -v pwsh >/dev/null 2>&1; then
+echo "[windows] browser build via scripts/build-windows.ps1 or CMake"
+BROWSER_BUILT=0
+if [[ -f "${SRC}/scripts/build-windows.ps1" ]] && command -v pwsh >/dev/null 2>&1; then
     echo "[windows] using scripts/build-windows.ps1 via pwsh"
-    pwsh -NoProfile -ExecutionPolicy Bypass -File "${SRC}/scripts/build-windows.ps1" \
-        -BuildDir "${BROWSER_BUILD_DIR}" -BuildType "${BUILD_TYPE}" -WebKitBuildDir "${WEBKIT_BUILD_DIR}"
-else
+    if ! pwsh -NoProfile -ExecutionPolicy Bypass -File "${SRC}/scripts/build-windows.ps1" \
+        -BuildDir "${BROWSER_BUILD_DIR}" -BuildType "${BUILD_TYPE}" -WebKitBuildDir "${WEBKIT_BUILD_DIR}"; then
+        echo "[windows] scripts/build-windows.ps1 failed; retrying CMake configure directly" >&2
+    else
+        BROWSER_BUILT=1
+    fi
+fi
+if [[ "${BROWSER_BUILT}" != "1" ]]; then
     echo "[windows] configuring with CMake"
     cmake -S "${SRC}" -B "${BROWSER_BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-        -DWEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}" -DWEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}"
+        -DWEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}" \
+        -DWEBKIT_WINCAIRO_INCLUDE_DIR="${WEBKIT_BUILD_DIR}/WebKit/Headers" \
+        -DWEBKIT_WINCAIRO_LIBRARY_DIR="${WEBKIT_BUILD_DIR}/lib64" \
+        -DWB_BUILD_TESTS=ON
     cmake --build "${BROWSER_BUILD_DIR}" --config "${BUILD_TYPE}" --parallel "${JOBS}"
 fi
 
@@ -144,12 +205,28 @@ trap 'rm -rf "${STAGE}"' EXIT
 PKG="${STAGE}/webkit-browser-windows-${RUN_ID:-local}"
 mkdir -p "${PKG}/bin"
 cp -f "${BIN}" "${PKG}/bin/"
-# Ship the WinCairo runtime DLLs needed next to the executable.
-for dir in "$(dirname "${BIN}")" "${WEBKIT_BUILD_DIR}/bin64" "${WEBKIT_BUILD_DIR}/bin32"; do
-    for dll in WebKit2.dll WebKit.dll WebCore.dll JavaScriptCore.dll Cairo.dll libcairo-2.dll icudt*.dll ICU*.dll; do
-        [[ -f "${dir}/${dll}" ]] && cp -f "${dir}/${dll}" "${PKG}/bin/" || true
+# Ship the complete WinCairo runtime next to the executable (WebKit DLLs, helper
+# processes such as WebKitWebProcess/WebKitNetworkProcess and ICU data).
+if [[ -d "${WEBKIT_BIN_DIR}" ]]; then
+    cp -a "${WEBKIT_BIN_DIR}/." "${PKG}/bin/"
+fi
+# Qt runtime DLLs and platform plugin (windeployqt from the Qt used for the build).
+WINDEPLOYQT=""
+for qt_path in ${CMAKE_PREFIX_PATH:-} C:/Qt/6.7.2/msvc2019_64; do
+    for cand in "${qt_path}/bin/windeployqt.exe" "${qt_path}/bin/windeployqt" "/c/${qt_path#C:/}/bin/windeployqt.exe"; do
+        if [[ -f "${cand}" ]]; then
+            WINDEPLOYQT="${cand}"
+            break 2
+        fi
     done
 done
+if [[ -n "${WINDEPLOYQT}" ]]; then
+    echo "[windows] running windeployqt"
+    PKG_BIN_WIN="$(cygpath -w "${PKG}/bin/webkit-browser.exe" 2>/dev/null || echo "${PKG}/bin/webkit-browser.exe")"
+    "${WINDEPLOYQT}" --release --no-translations "${PKG_BIN_WIN}" || echo "[windows] warning: windeployqt failed; add Qt's bin folder to PATH to run"
+else
+    echo "[windows] warning: windeployqt not found; add Qt's bin folder to PATH to run"
+fi
 [[ -d "${SRC}/resources" ]] && cp -r "${SRC}/resources" "${PKG}/"
 printf '%s\n' "${RUN_ID:-}" > "${PKG}/RUN_ID"
 ( cd "${STAGE}" && zip -qr "${ARTIFACTS}/webkit-browser-windows-${RUN_ID:-local}.zip" "$(basename "${PKG}")" 2>/dev/null \

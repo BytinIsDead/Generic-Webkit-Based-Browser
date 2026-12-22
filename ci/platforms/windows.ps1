@@ -17,7 +17,9 @@ param(
     [string]$WebKitSrc = $env:WEBKIT_SRC,
     [string]$WebKitBuildDir = $env:WEBKIT_BUILD_DIR,
     [string]$WebKitLibraries = $env:WEBKIT_LIBRARIES,
-    [string]$WebKitArgs = $(if ($env:WEBKIT_ARGS) { $env:WEBKIT_ARGS } else { '--wincairo --release' }),
+    [string]$WebKitArgs = $(if ($env:WEBKIT_ARGS) { $env:WEBKIT_ARGS } else { '--release' }),
+    [string]$WebKitRef = $(if ($env:WEBKIT_REF) { $env:WEBKIT_REF } else { 'main' }),
+    [string]$WebKitSha = $env:WEBKIT_SHA,
     [switch]$SkipWebKitBuild,
     [int]$Jobs = 0
 )
@@ -52,33 +54,56 @@ function Find-WinCairoDll {
 $winCairoBinDir = if ($SkipWebKitBuild) { Find-WinCairoDll } else { $null }
 if (-not $SkipWebKitBuild -and -not (Find-WinCairoDll)) {
     if (-not (Test-Path (Join-Path $WebKitSrc '.git'))) {
-        Write-Host "[windows] cloning WebKit into $WebKitSrc"
-        git clone --depth 1 https://github.com/WebKit/WebKit.git $WebKitSrc
+        Write-Host "[windows] cloning upstream WebKit into $WebKitSrc"
+        git clone --depth 1 --branch $WebKitRef https://github.com/WebKit/WebKit.git $WebKitSrc
         if ($LASTEXITCODE -ne 0) { throw 'git clone WebKit failed' }
-    } else {
-        Write-Host "[windows] updating WebKit checkout in $WebKitSrc"
-        git -C $WebKitSrc fetch --depth 1 origin
-        git -C $WebKitSrc reset --hard FETCH_HEAD
     }
+    if ($WebKitSha) {
+        Write-Host "[windows] checking out upstream WebKit commit $WebKitSha"
+        git -C $WebKitSrc fetch --depth 1 origin $WebKitSha
+        if ($LASTEXITCODE -ne 0) { git -C $WebKitSrc fetch --depth 1 origin $WebKitRef }
+    } else {
+        Write-Host "[windows] updating upstream WebKit checkout in $WebKitSrc"
+        git -C $WebKitSrc fetch --depth 1 origin $WebKitRef
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'git fetch WebKit failed' }
+    git -C $WebKitSrc reset --hard FETCH_HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'git reset WebKit failed' }
 
+    # Upstream WebKit requires vcpkg on Windows.
+    $vcpkg = $null
+    foreach ($candidate in @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT, 'C:\vcpkg')) {
+        if ($candidate -and (Test-Path (Join-Path $candidate 'scripts\buildsystems\vcpkg.cmake')) -and (Test-Path (Join-Path $candidate 'vcpkg.exe'))) { $vcpkg = $candidate; break }
+    }
+    if (-not $vcpkg) {
+        Write-Host '[windows] vcpkg not found; bootstrapping C:\vcpkg'
+        if (-not (Test-Path 'C:\vcpkg\.git')) { git clone --depth 1 https://github.com/microsoft/vcpkg.git C:\vcpkg }
+        & 'C:\vcpkg\bootstrap-vcpkg.bat' -disableMetrics
+        $vcpkg = 'C:\vcpkg'
+    }
+    $env:VCPKG_ROOT = $vcpkg
+    Write-Host "[windows] VCPKG_ROOT=$vcpkg"
+
+    # XAMPP Perl first (as in upstream Windows docs) and clang-cl for the WebKit build.
+    foreach ($dir in @('C:\xampp\perl\bin', 'C:\xampp\apache\bin', 'C:\Program Files\LLVM\bin', 'C:\Program Files (x86)\LLVM\bin')) {
+        if (Test-Path $dir) { $env:PATH = "$dir;$env:PATH" }
+    }
     $env:WEBKIT_LIBRARIES = $WebKitLibraries
-    $updateLibs = Join-Path $WebKitSrc 'Tools\Scripts\update-webkit-wincairo-libs'
-    if (Test-Path $updateLibs) {
-        Write-Host '[windows] updating WinCairo libraries and dependencies'
-        Push-Location $WebKitSrc
-        try { & $updateLibs } finally { Pop-Location }
-    } else {
-        Write-Warning 'update-webkit-wincairo-libs not found; assuming WebKitLibraries is prepared'
-    }
+    $env:CC = 'clang-cl'
+    $env:CXX = 'clang-cl'
 
-    Write-Host "[windows] building WebKit WinCairo ($WebKitArgs) -- this takes hours"
+    Write-Host "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit $WebKitArgs) -- this takes hours"
     Push-Location $WebKitSrc
     try {
         $buildScript = Join-Path $WebKitSrc 'Tools\Scripts\build-webkit'
         $argsList = $WebKitArgs -split '\s+' | Where-Object { $_ }
-        & $buildScript @argsList
+        & perl $buildScript @argsList
         if ($LASTEXITCODE -ne 0) { throw "build-webkit failed with exit code $LASTEXITCODE" }
-    } finally { Pop-Location }
+    } finally {
+        Pop-Location
+        Remove-Item Env:CC -ErrorAction SilentlyContinue
+        Remove-Item Env:CXX -ErrorAction SilentlyContinue
+    }
     $winCairoBinDir = Find-WinCairoDll
 } else {
     $winCairoBinDir = Find-WinCairoDll
@@ -123,12 +148,16 @@ $pkg = Join-Path $stage "webkit-browser-windows-$RunId"
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'bin') | Out-Null
 Copy-Item $bin.FullName (Join-Path $pkg 'bin\webkit-browser.exe') -Force
 
-$dllNames = @('WebKit2.dll', 'WebKit.dll', 'WebCore.dll', 'JavaScriptCore.dll', 'Cairo.dll', 'libcairo-2.dll', 'icudt*.dll', 'ICU*.dll')
 foreach ($dir in @((Split-Path $bin.FullName), $winCairoBinDir)) {
-    foreach ($pattern in $dllNames) {
-        Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue |
-            ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'bin') -Force }
+    if ($dir -and (Test-Path $dir)) {
+        Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @('.dll', '.exe', '.dat', '.pak', '.pdb') } |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'bin') -Force -ErrorAction SilentlyContinue }
     }
+}
+$windeployqt = Get-Command windeployqt.exe -ErrorAction SilentlyContinue
+if ($windeployqt) {
+    & $windeployqt.Source --release --no-translations (Join-Path $pkg 'bin\webkit-browser.exe') 2>$null
 }
 $resources = Join-Path $Src 'resources'
 if (Test-Path $resources) { Copy-Item $resources (Join-Path $pkg 'resources') -Recurse -Force }

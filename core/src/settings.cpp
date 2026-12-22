@@ -6,6 +6,26 @@
 
 namespace browser {
 
+std::string sanitizeUserAgent(const std::string& value)
+{
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u == '\t') {
+            out.push_back(' ');
+            continue;
+        }
+        if (u < 0x20 || u == 0x7f)
+            continue;
+        out.push_back(c);
+    }
+    out = util::trim(out);
+    if (out.size() > 512)
+        out.resize(512);
+    return out;
+}
+
 std::string Settings::shortcutFor(const std::string& action) const
 {
     auto it = shortcuts.find(action);
@@ -59,7 +79,7 @@ Json Settings::toJson() const
     json["enableJavaScript"] = enableJavaScript;
     json["enableExtensions"] = enableExtensions;
     json["blockCrossSiteTracking"] = blockCrossSiteTracking;
-    json["sendDoNotTrack"] = sendDoNotTrack;
+    json["userAgent"] = userAgent;
     json["clearOnExit"] = clearOnExit;
     json["autofillEnabled"] = autofillEnabled;
     json["askWhereToSave"] = askWhereToSave;
@@ -92,7 +112,7 @@ void Settings::fromJson(const Json& json)
     enableJavaScript = json.getBool("enableJavaScript", enableJavaScript);
     enableExtensions = json.getBool("enableExtensions", enableExtensions);
     blockCrossSiteTracking = json.getBool("blockCrossSiteTracking", blockCrossSiteTracking);
-    sendDoNotTrack = json.getBool("sendDoNotTrack", sendDoNotTrack);
+    userAgent = sanitizeUserAgent(json.getString("userAgent", userAgent));
     clearOnExit = json.getBool("clearOnExit", clearOnExit);
     autofillEnabled = json.getBool("autofillEnabled", autofillEnabled);
     askWhereToSave = json.getBool("askWhereToSave", askWhereToSave);

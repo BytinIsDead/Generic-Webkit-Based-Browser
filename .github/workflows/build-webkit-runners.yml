@@ -1,10 +1,10 @@
 name: Build WebKit from source (GitHub-hosted runners)
 
-# Dedicated workflow for the two long WebKit-from-source builds. They run directly on
-# GitHub-hosted runners; no SSH host or self-hosted runner is needed.
-#   windows-wincairo: WebKit WinCairo port (Tools/Scripts/build-webkit --wincairo --release)
+# Dedicated workflow for WebKit-from-source builds, all on GitHub-hosted runners.
+#   windows-wincairo: upstream WebKit Windows port (WinCairo), Tools/Scripts/build-webkit --release
 #   android-wpe:      WPE WebKit Android sources packaged for later use
-# Both jobs are long; GitHub cancels a job after 6 hours, so the timeout is 350 minutes.
+# Both jobs use upstream https://github.com/WebKit/WebKit.git (main by default).
+# The Windows build is long; GitHub cancels a job after 6 hours, so the timeout is 350 minutes.
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
         required: true
         default: windows-wincairo
       ref:
-        description: 'WebKit ref to build (branch, tag or SHA)'
+        description: 'Upstream WebKit ref to build (branch, tag or SHA)'
         required: false
         default: main
 
@@ -38,66 +38,124 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Cache WebKit WinCairo build
-        uses: actions/cache@v4
-        with:
-          path: |
-            C:\webkit-src\WebKitBuild\Release
-            C:\webkit-src\WebKitLibraries\win
-          key: wincairo-${{ runner.os }}-${{ github.event.inputs.ref }}
-          restore-keys: |
-            wincairo-${{ runner.os }}-
-
-      - name: Clone WebKit
+      - name: Resolve upstream WebKit revision
+        id: webkit
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -d "${WEBKIT_SRC}/.git" ]; then
-            git clone --depth 1 --branch "${WEBKIT_REF}" https://github.com/WebKit/WebKit.git "${WEBKIT_SRC}"
-          else
-            git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
-            git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
+          sha="$(git ls-remote https://github.com/WebKit/WebKit.git "refs/heads/${WEBKIT_REF}" | awk 'NR==1 { print $1 }')"
+          if [ -z "${sha}" ]; then
+            sha="$(git ls-remote https://github.com/WebKit/WebKit.git "${WEBKIT_REF}" | awk 'NR==1 { print $1 }')"
           fi
+          if [ -z "${sha}" ]; then echo "Could not resolve upstream WebKit ref '${WEBKIT_REF}'" >&2; exit 1; fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "Upstream WebKit ${WEBKIT_REF} is ${sha}"
+
+      - name: Cache WebKit WinCairo source and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          restore-keys: |
+            wincairo-v2-${{ runner.os }}-
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
       - name: Install WebKit build tools
         shell: bash
         run: |
           set -euo pipefail
-          choco install -y --no-progress gperf xampp-81 ruby || true
+          python -m pip install --quiet pywin32
+          choco install -y --no-progress gperf || true
+          choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build will use the system Perl"
+          choco install -y --no-progress llvm || true
+          git config --global core.autocrlf input
 
-      - name: Update WebKit Windows libraries
+      - name: Clone or update upstream WebKit
         shell: bash
         run: |
           set -euo pipefail
-          export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
-          if [ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-win-libs.py" ]; then
-            cd "${WEBKIT_SRC}"
-            python Tools/Scripts/update-webkit-win-libs.py || python3 Tools/Scripts/update-webkit-win-libs.py
-          elif [ -f "${WEBKIT_SRC}/Tools/Scripts/update-webkit-wincairo-libs" ]; then
-            cd "${WEBKIT_SRC}"
-            bash Tools/Scripts/update-webkit-wincairo-libs
+          SHA="${{ steps.webkit.outputs.sha }}"
+          if [ ! -d "${WEBKIT_SRC}/.git" ]; then
+            mkdir -p "$(dirname "${WEBKIT_SRC}")"
+            git clone --depth 1 --branch "${WEBKIT_REF}" https://github.com/WebKit/WebKit.git "${WEBKIT_SRC}"
           fi
+          if ! git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${SHA}"; then
+            git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
+          fi
+          git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
 
       - name: Build WebKit Windows port
         shell: bash
         run: |
-          set -euo pipefail
-          export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
-          for d in "${VCPKG_ROOT:-}" "C:/vcpkg"; do
-            [ -n "$d" ] && [ -d "$d" ] && export VCPKG_ROOT="$d" && break
-          done
-          VSW="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-          VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
-          VCVARS_W="$(cygpath -w "$(dirname "${VSW}")/../../VC/Auxiliary/Build/vcvars64.bat")"
-          while IFS='=' read -r key val; do
-            [ -n "${key}" ] || continue
-            export "${key}=${val}"
-          done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
-          cd "${WEBKIT_SRC}"
-          if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
-            perl Tools/Scripts/build-webkit --wincairo --release
-          else
-            perl Tools/Scripts/build-webkit --release
+          set +e
+          (
+            set -uo pipefail
+            export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
+            VCPKG_DIR=""
+            for d in "${VCPKG_ROOT:-}" "${VCPKG_INSTALLATION_ROOT:-}" "/c/vcpkg" "C:/vcpkg"; do
+              [[ -n "$d" ]] || continue
+              if [[ -f "$d/scripts/buildsystems/vcpkg.cmake" ]] && { [[ -f "$d/vcpkg.exe" ]] || [[ -x "$d/vcpkg" ]]; }; then
+                VCPKG_DIR="$d"; break
+              fi
+            done
+            if [[ -z "${VCPKG_DIR}" ]]; then
+              echo "[webkit] vcpkg not found; bootstrapping C:/vcpkg"
+              if [[ ! -d "C:/vcpkg/.git" ]]; then git clone --depth 1 https://github.com/microsoft/vcpkg.git C:/vcpkg; fi
+              (cd "C:/vcpkg" && cmd //c "bootstrap-vcpkg.bat -disableMetrics")
+              VCPKG_DIR="C:/vcpkg"
+            fi
+            export VCPKG_ROOT="${VCPKG_DIR}"
+            echo "[webkit] VCPKG_ROOT=${VCPKG_ROOT}"
+
+            VSW=""
+            for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+              [[ -f "$cand" ]] && VSW="$cand" && break
+            done
+            if [[ -n "${VSW}" ]]; then
+              VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+              if [[ -n "${VSPATH}" ]]; then
+                VCVARS="$(cd "$(dirname "${VSW}")" && pwd)/../../VC/Auxiliary/Build/vcvars64.bat"
+                VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
+                while IFS='=' read -r key val; do
+                  [[ -n "${key}" ]] || continue
+                  export "${key}=${val}"
+                done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                # Convert the Windows semicolon PATH from vcvars back to a POSIX PATH.
+                _win_path="${PATH:-}"
+                PATH=""
+                IFS=';' read -r -a _entries <<< "${_win_path}"
+                for entry in "${_entries[@]}"; do
+                  [[ -n "${entry}" ]] || continue
+                  posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
+                  PATH="${PATH:+${PATH}:}${posix_entry}"
+                done
+                export PATH
+              fi
+            fi
+            for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
+              [[ -d "$d" ]] && export PATH="$d:${PATH}"
+            done
+            export PATH
+            echo "[webkit] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
+            echo "[webkit] clang-cl: $(command -v clang-cl || echo 'not found')"
+            cd "${WEBKIT_SRC}"
+            if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
+              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release
+            else
+              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release
+            fi
+          ) 2>&1 | tee webkit-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh webkit-build.log 40
+            exit "${code}"
           fi
 
       - name: Package WinCairo output
@@ -105,12 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          if [ -x "${WEBKIT_SRC}/WebKitBuild/Release/bin64/WebKit2.dll" ] || [ -f "${WEBKIT_SRC}/WebKitBuild/Release/bin64/WebKit2.dll" ]; then
-            tar -C "${WEBKIT_SRC}/WebKitBuild/Release" -czf "artifacts/webkit-wincairo-${GITHUB_RUN_ID}.tar.gz" bin64 include lib64 2>/dev/null \
-              || tar -C "${WEBKIT_SRC}/WebKitBuild/Release" -czf "artifacts/webkit-wincairo-${GITHUB_RUN_ID}.tar.gz" .
-          else
-            tar -C "${WEBKIT_SRC}/WebKitBuild/Release" -czf "artifacts/webkit-wincairo-${GITHUB_RUN_ID}.tar.gz" .
-          fi
+          tar -C "${WEBKIT_SRC}/WebKitBuild/Release" -czf "artifacts/webkit-wincairo-${GITHUB_RUN_ID}.tar.gz" .
           ls -la artifacts
 
       - name: Upload WinCairo artifacts
@@ -121,6 +174,15 @@ jobs:
           path: artifacts/**
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload WinCairo build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-wincairo-log-${{ github.run_id }}
+          path: webkit-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   android-wpe:
     name: WebKit WPE Android source package

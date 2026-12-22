@@ -635,6 +635,8 @@ struct SettingsSheet: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) private var dismiss
     @State private var showShortcuts = false
+    @State private var userAgentDraft = ""
+    @State private var initialUserAgent = ""
 
     var body: some View {
         NavigationStack {
@@ -673,10 +675,6 @@ struct SettingsSheet: View {
                         get: { store.settings.saveHistory },
                         set: { store.settings.saveHistory = $0 }
                     ))
-                    Toggle("Send Do Not Track", isOn: Binding(
-                        get: { store.settings.doNotTrack },
-                        set: { store.settings.doNotTrack = $0 }
-                    ))
                     Toggle("Save Tabs on Quit", isOn: Binding(
                         get: { store.settings.restoreSession },
                         set: { store.settings.restoreSession = $0 }
@@ -685,6 +683,15 @@ struct SettingsSheet: View {
                         store.clearHistory()
                         store.showToast("History cleared")
                     }
+                }
+
+                Section("User Agent") {
+                    TextField("Custom User Agent", text: $userAgentDraft)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                    Text("Leave empty to use the WebKit default. Applies to open tabs when you tap Done.")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
                 }
 
                 Section("Content Blocker") {
@@ -792,10 +799,24 @@ struct SettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") {
+                        let ua = BrowserSettings.sanitizeUserAgent(userAgentDraft)
+                        let changed = ua != initialUserAgent
+                        store.settings.customUserAgent = ua
+                        userAgentDraft = ua
+                        initialUserAgent = ua
                         store.saveSettings()
+                        if changed {
+                            store.controllers.reloadWebTabs()
+                            store.showToast("User agent updated")
+                        }
                         dismiss()
                     }
                 }
+            }
+            .onAppear {
+                let ua = BrowserSettings.sanitizeUserAgent(store.settings.customUserAgent)
+                userAgentDraft = ua
+                initialUserAgent = ua
             }
             .navigationDestination(isPresented: $showShortcuts) {
                 ShortcutsEditorView()

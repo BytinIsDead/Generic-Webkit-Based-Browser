@@ -120,7 +120,7 @@ struct BrowserSettings: Codable, Equatable {
     var enableContentBlocker: Bool = true
     var enableAutofill: Bool = true
     var saveHistory: Bool = true
-    var doNotTrack: Bool = true
+    var customUserAgent: String = ""
     var sidebarVisible: Bool = true
     var readerTheme: String = "light"
     var readerFontSizePercent: Int = 100
@@ -140,7 +140,7 @@ struct BrowserSettings: Codable, Equatable {
         enableContentBlocker = try c.decodeIfPresent(Bool.self, forKey: .enableContentBlocker) ?? d.enableContentBlocker
         enableAutofill = try c.decodeIfPresent(Bool.self, forKey: .enableAutofill) ?? d.enableAutofill
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? d.saveHistory
-        doNotTrack = try c.decodeIfPresent(Bool.self, forKey: .doNotTrack) ?? d.doNotTrack
+        customUserAgent = BrowserSettings.sanitizeUserAgent(try c.decodeIfPresent(String.self, forKey: .customUserAgent) ?? "")
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? d.sidebarVisible
         readerTheme = try c.decodeIfPresent(String.self, forKey: .readerTheme) ?? d.readerTheme
         readerFontSizePercent = try c.decodeIfPresent(Int.self, forKey: .readerFontSizePercent) ?? d.readerFontSizePercent
@@ -156,6 +156,20 @@ struct BrowserSettings: Codable, Equatable {
 
     var searchEngineDisplayName: String {
         searchEngine == "google" ? "Google" : "DuckDuckGo"
+    }
+
+    /// Strips control characters and limits the length. Empty means the WebKit default user agent.
+    static func sanitizeUserAgent(_ raw: String) -> String {
+        var cleaned = ""
+        for scalar in raw.unicodeScalars {
+            if scalar == "\t" {
+                cleaned.append(" ")
+            } else if scalar.value >= 0x20 && scalar.value != 0x7f {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(trimmed.prefix(512))
     }
 }
 
@@ -357,7 +371,12 @@ final class BrowserStore: ObservableObject {
     @Published var activeTabID: UUID? = nil
     @Published var settings: BrowserSettings = BrowserSettings() {
         didSet {
-            if oldValue != settings { saveSettings() }
+            if oldValue != settings {
+                saveSettings()
+                if oldValue.customUserAgent != settings.customUserAgent {
+                    controllers.setUserAgent(settings.customUserAgent)
+                }
+            }
         }
     }
     @Published var history: [HistoryEntry] = []

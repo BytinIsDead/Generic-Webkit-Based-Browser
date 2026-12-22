@@ -7,7 +7,7 @@ It runs on macOS, Windows, Linux, Android and iOS, and supports **Manifest V2** 
 |---|---|---|---|
 | Linux | WebKitGTK 4.1 (`webkit2gtk-4.1`) | C++17 + Qt 6 Widgets, WebKit view embedded through X11 (`XReparentWindow`) | Built and run on Linux (see *Verification*) |
 | macOS | System WebKit (`WKWebView`) | Same Qt 6 desktop app, `WKWebView` inside an `NSView` | Source complete, not compiled here |
-| Windows | WebKit Windows port (**WinCairo**, built from the WebKit repository) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete, not compiled here |
+| Windows | Upstream WebKit Windows port (**WinCairo**, built from WebKit/WebKit main) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete; CI builds upstream WebKit + browser |
 | Android | WPE WebKit Android port (`org.wpewebkit.wpeview`) | Kotlin + AndroidX views | Source complete, not compiled here |
 | iOS | System WebKit (`WKWebView`) | SwiftUI | Source complete, not compiled here |
 
@@ -49,7 +49,7 @@ CMakeLists.txt   desktop build (Linux, macOS, Windows)
 - `browser::BrowserEngine` — one object per web view (tab, background page or popup): navigation (`loadUrl`, `back`, `forward`, `reload`, `stop`), JavaScript evaluation, zoom, document-start scripts, content-blocker installation, focus, visibility, bounds and `attachTo(NativeHandle)`.
 - `NativeHandle` carries the host's native view (`void*` pointer plus an integer id). Each platform engine embeds the real WebKit view into it: GTK window reparented into the Qt X11 window (Linux), `WKWebView` added as a subview of the host `NSView` (macOS), `WKView` parented into the host `HWND` (Windows).
 - `EngineCallbacks` reports everything back to the UI: load started/finished/progress, URL/title, navigation state, hovered link, favicon, new-tab and popup requests, navigation policy, downloads (request + progress), JavaScript dialogs, script messages, custom-scheme requests (`safari-start://`, `safari-ext://`), process termination, key events and page focus.
-- `EngineOptions` carries private-mode, data directory, popup-blocking, JavaScript and user-agent settings.
+- `EngineOptions` carries private-mode, data directory, popup-blocking, cross-site tracking, content-blocker and custom user-agent settings. Live setters (`setUserAgent`, `setJavaScriptEnabled`, `setBlockPopups`, `setBlockCrossSiteTracking`) apply preference changes to open web views without recreating them; an empty user agent restores each WebKit port's default.
 - `browser::createBrowserEngine(options)` is implemented once per platform and selected at link time.
 - `browser::linuxPumpGtkEvents()` pumps the GLib main context from the Qt event loop on Linux.
 
@@ -57,10 +57,10 @@ Navigation policy, JavaScript dialogs, popups, downloads, custom schemes and key
 
 ## Windows: WebKit porting path
 
-Windows has no system WebKit, so the browser uses the **WinCairo** port built from source:
+Windows has no system WebKit, so the browser uses the **WinCairo** port built from **upstream WebKit**:
 
-1. Clone `https://github.com/WebKit/WebKit.git` and open a WebKit developer command prompt (`Tools/Scripts/update-webkit-dependencies` / `update-webkit-wincairo-libs` to fetch dependencies).
-2. Build with `Tools/Scripts/build-webkit --wincairo --release` (or `Tools/PlatformWin.cmd`). This is a multi-hour build; in CI it runs inside `screen` (see `ci/`).
+1. Clone `https://github.com/WebKit/WebKit.git` and install the upstream Windows port prerequisites (Visual Studio 2022 C++ workload, LLVM clang-cl, XAMPP 8.1 Perl, Python 3.11 + pywin32, CMake, Ninja, gperf, Ruby, and vcpkg with `VCPKG_ROOT` set). CI pins each run to the latest upstream `main` commit SHA.
+2. Build with `perl Tools/Scripts/build-webkit --release` in a VS 2022 x64 environment with `CC=clang-cl` and `CXX=clang-cl` (older trees used `--wincairo --release`). Current upstream stores headers in `WebKitBuild/Release/WebKit/Headers/WebKit` and libraries in `lib64`.
 3. Build this browser with `scripts/build-windows.ps1 -WebKitBuildDir <WebKitBuild/Release>`; CMake links `engine/windows/engine_wincairo.cpp` against the WinCairo headers and import libraries.
 
 `engine/windows/engine_wincairo.cpp` uses the public WebKit C API (`WKViewCreate`, `WKPage*Client` callbacks, `WKDownloadClient`, `WKUserContentController` message handler named `safariExt`, `WKPageLoadHTMLString`/`WKPageLoadFile` for the browser's custom schemes, and an HWND subclass for key forwarding). There is no Chromium fallback. Details and caveats are in `docs/build-windows.md` and the header comment of the file.
@@ -79,7 +79,9 @@ MV2 is supported everywhere extensions work; MV3-only substitution is not used.
 
 Details common to all platforms: unpacked extensions live in `<dataDir>/extensions/<name>`; extension id is `wb` + the first 14 hex characters of the 64-bit FNV-1a hash of the lower-cased folder name; state is stored in `extensions-state.json` / `extension-state.json`. Two sample MV2 extensions ship in `resources/extensions/` (`reading-tint` with a content script, storage, action popup and badge; `link-collector` with a background page, tabs API and action popup).
 
-**Content blocking:** Apple platforms compile `resources/content-blocker.json` to `WKContentRuleList`; WebKitGTK compiles the same rules to a `WebKitUserContentFilter`; WinCairo and Android use the CSS/JS fallback because their APIs expose no native content-filter hook (documented in the engine/app sources).
+- **Custom User Agent and live settings:** Settings › General has a Custom User Agent field (empty = each WebKit port's default). It is stored in settings.json (`userAgent` / `customUserAgent`), applied live to every open web view (WebKitGTK settings API, `WKWebView.customUserAgent`, `WKPageSetCustomUserAgent`, WPE `setUserAgentString`), and tabs reload when the user agent, JavaScript, content blocker or cross-site tracking setting changes so the new value applies from the start of the load. The obsolete Do Not Track option was removed because upstream WebKit removed DNT; cross-site tracking uses WebKit's native tracking prevention (`webkit_website_data_manager_set_itp_enabled` on WebKitGTK, Resource Load Statistics on WinCairo, WebKit's built-in prevention on Apple platforms).
+- **Hang and crash recovery:** a frozen web content process no longer blocks the whole app behind a modal question. Desktops poll WebKit's native process-responsiveness API (WebKitGTK `webkit_web_view_get_is_web_process_responsive`, WinCairo `WKPageStateClient` responsiveness callbacks) and fall back to a JavaScript heartbeat on macOS; a tab whose main thread stops answering (even while its native view still scrolls) shows a non-modal in-tab bar with **Wait** and **Reload Page**. Reload Page destroys the hung engine and creates a fresh one at the same URL; background tabs hung for 45 s are restored automatically; crashed processes restart automatically with a crash-loop guard instead of a modal dialog. iOS uses a JavaScript heartbeat that reloads the active tab after 12 s; Android uses a JS heartbeat that shows a non-modal Snackbar with Reload (which recreates the `WPEView`).
+- **Content blocking:** Apple platforms compile `resources/content-blocker.json` to `WKContentRuleList`; WebKitGTK compiles the same rules to a `WebKitUserContentFilter`; WinCairo and Android use the CSS/JS fallback because their APIs expose no native content-filter hook (documented in the engine/app sources).
 
 ## Safari-familiarity choices
 
@@ -122,7 +124,7 @@ Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks coverin
 
 - `linux`: Ubuntu 24.04, Qt 6 + WebKitGTK, builds, runs `core_tests`, packages `dist/webkit-browser-linux-*.tar.gz`.
 - `macos`: macOS runner, `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle.
-- `windows`: Windows runner, installs Qt 6 with `aqtinstall`, builds WebKit WinCairo from the WebKit repository, builds the browser and uploads a zip. The WinCairo build tree is cached between runs; the first build is long.
+- `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed by that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin64` runtime and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
 - `android`: Ubuntu runner, JDK 17 + Android SDK 35 + Gradle 8.7, builds the debug APK with the WPEView dependency.
 - `ios`: macOS runner, `xcodebuild` simulator build of the SwiftUI WKWebView app.
 

@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
     private val screenLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val url = result.data?.getStringExtra(EXTRA_RESULT_URL)
         if (!url.isNullOrEmpty()) controller.openInNewTab(url, false, true)
+        controller.syncSettings()
         controller.syncExtensions()
         refreshChrome()
     }
@@ -237,8 +238,16 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
 
     override fun onResume() {
         super.onResume()
+        controller.syncSettings()
         controller.syncExtensions()
         refreshChrome()
+    }
+
+    override fun onPageUnresponsive(tab: BrowserTab) {
+        if (tab.id != controller.activeTabId) return
+        Snackbar.make(root, "This page is not responding.", Snackbar.LENGTH_INDEFINITE)
+            .setAction("Reload") { controller.recoverTab(tab) }
+            .show()
     }
 
     override fun onPause() {

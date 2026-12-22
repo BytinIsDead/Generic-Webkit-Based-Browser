@@ -9,6 +9,10 @@
 
 namespace browser {
 
+// Removes control characters and whitespace that must not reach an HTTP header, and limits the
+// length. Empty means "use the engine's default user agent".
+std::string sanitizeUserAgent(const std::string& value);
+
 struct Settings {
     std::string homepage = "about:start";
     SearchEngine searchEngine = SearchEngine::Google;
@@ -18,7 +22,7 @@ struct Settings {
     bool enableJavaScript = true;
     bool enableExtensions = true;
     bool blockCrossSiteTracking = true;
-    bool sendDoNotTrack = true;
+    std::string userAgent; // empty = default user agent of the WebKit port
     bool clearOnExit = false;
     bool autofillEnabled = true;
     bool askWhereToSave = false;

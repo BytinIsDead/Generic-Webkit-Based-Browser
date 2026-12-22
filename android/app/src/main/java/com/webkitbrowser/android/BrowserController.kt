@@ -5,6 +5,7 @@ import android.content.DialogInterface
 import android.content.res.AssetManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
@@ -46,6 +47,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
         fun onExtensionsChanged()
         fun onFullscreen(entered: Boolean, customView: View?)
         fun openScreen(screen: String)
+        fun onPageUnresponsive(tab: BrowserTab)
     }
 
     var listener: Listener? = null
@@ -84,6 +86,19 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
     private var customViewCallback: WPEChromeClient.CustomViewCallback? = null
 
     private var sessionRunnable: Runnable? = null
+    private var appliedSettingsSignature: String? = null
+    private val heartbeatPending = mutableSetOf<Int>()
+    private val heartbeatSent = mutableMapOf<Int, Long>()
+    private val heartbeatPong = mutableMapOf<Int, Long>()
+    private val hangReported = mutableSetOf<Int>()
+    private var heartbeatStarted = false
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (!heartbeatStarted) return
+            checkActiveTabResponsiveness()
+            if (heartbeatStarted) main.postDelayed(this, 2000)
+        }
+    }
 
     // Page scripts bundled as assets (copied from resources/js of the repository).
     private val shimJs: String
@@ -141,6 +156,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
 
     /** Creates the first tab, restores the previous session or opens the configured homepage. */
     fun start(launchUrl: String?) {
+        startHeartbeat()
         if (!launchUrl.isNullOrEmpty()) {
             createTab(launchUrl, false, true)
             return
@@ -181,6 +197,12 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
     }
 
     fun shutdown() {
+        heartbeatStarted = false
+        main.removeCallbacks(heartbeatRunnable)
+        heartbeatPending.clear()
+        heartbeatSent.clear()
+        heartbeatPong.clear()
+        hangReported.clear()
         sessionRunnable?.let { main.removeCallbacks(it) }
         saveSession()
         closeActionPopup()
@@ -234,6 +256,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
         if (privateMode) privateTabsUsed = true
         val ctx = if (privateMode) privateCtx() else normal()
         val view = WPEView(ctx)
+        applyUserAgent(view)
         tab.view = view
         view.setWPEViewClient(viewClient)
         view.setWPEChromeClient(chromeClient)
@@ -279,6 +302,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
             }
         }
         activeTabId = tab.id
+        resetHeartbeat(tab)
         val container = contentContainer
         val view = tab.view
         if (container != null && view != null && view.parent == null) {
@@ -426,6 +450,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
         tab.loading = true
         tab.progress = 5
         tab.title = UrlHelper.titleFromUrl(url)
+        resetHeartbeat(tab)
         clearTabExtensionContexts(tab)
         view.loadUrl(url)
         listener?.onTabUpdated(tab)
@@ -868,8 +893,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
                     val url = o.optString("url", "")
                     val filename = o.optString("filename", "")
                     val mime = o.optString("mime", "")
-                    var cookie = o.optString("cookie", "")
-                    if (repo.settings.sendDoNotTrack && cookie.isNotEmpty()) cookie += "; DNT=1"
+                    val cookie = o.optString("cookie", "")
                     val referer = o.optString("referer", "")
                     val ua = o.optString("userAgent", "")
                     // Downloads run asynchronously; the prompt only queues the work.
@@ -1135,6 +1159,147 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
     // Manifest V2 extensions
     // =======================================================================================
 
+    // =======================================================================================
+    // Settings live sync, user agent and hang detection
+    // =======================================================================================
+
+    private fun applyUserAgent(view: WPEView) {
+        val ua = repo.settings.customUserAgent.trim()
+        try {
+            view.getSettings().setUserAgentString(if (ua.isEmpty()) null else ua)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyUserAgentToViews() {
+        val seen = java.util.Collections.newSetFromMap(IdentityHashMap<WPEView, Boolean>())
+        for (tab in tabs) tab.view?.let { if (seen.add(it)) applyUserAgent(it) }
+        for (v in backgroundViews.values) if (seen.add(v)) applyUserAgent(v)
+        popupView?.let { if (seen.add(it)) applyUserAgent(it) }
+    }
+
+    /** Applies changed settings (custom user agent, content blocker) to open tabs without restarting the app. */
+    fun syncSettings() {
+        val sig = repo.settings.customUserAgent.trim() + "|" + repo.settings.enableContentBlocker
+        val previous = appliedSettingsSignature
+        appliedSettingsSignature = sig
+        if (previous == null) {
+            applyUserAgentToViews()
+            return
+        }
+        if (previous == sig) return
+        applyUserAgentToViews()
+        for (tab in tabs) {
+            if (tab.startPage || UrlHelper.isStartUrl(tab.url)) continue
+            if (UrlHelper.isWebUrl(tab.url)) {
+                try {
+                    tab.view?.reload()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        resetHeartbeat(activeTab() ?: return)
+    }
+
+    private fun startHeartbeat() {
+        if (heartbeatStarted) return
+        heartbeatStarted = true
+        main.postDelayed(heartbeatRunnable, 3000)
+    }
+
+    private fun resetHeartbeat(tab: BrowserTab) {
+        val id = tab.id
+        heartbeatPending.remove(id)
+        heartbeatSent.remove(id)
+        heartbeatPong[id] = SystemClock.uptimeMillis()
+        hangReported.remove(id)
+    }
+
+    /**
+     * Watches the active tab's main thread with a JavaScript ping. A frozen page stops answering
+     * even if the native view still scrolls; the UI then offers a non-modal reload that recreates
+     * the WPEView so the hung web process is dropped.
+     */
+    private fun checkActiveTabResponsiveness() {
+        val tab = activeTab() ?: return
+        val view = tab.view ?: return
+        if (tab.startPage || UrlHelper.isStartUrl(tab.url) || tab.loading || tab.readerActive) {
+            resetHeartbeat(tab)
+            return
+        }
+        val id = tab.id
+        val now = SystemClock.uptimeMillis()
+        if (heartbeatPending.contains(id)) {
+            if (now - (heartbeatSent[id] ?: now) >= 12000L) {
+                if (hangReported.add(id)) listener?.onPageUnresponsive(tab)
+            }
+            return
+        }
+        val last = heartbeatPong[id] ?: now.also { heartbeatPong[id] = now }
+        if (now - last >= 2000L) {
+            heartbeatPending.add(id)
+            heartbeatSent[id] = now
+            try {
+                view.evaluateJavascript("(function(){return 1;})()") { _ ->
+                    main.post {
+                        val current = tabById(id) ?: return@post
+                        if (current.view !== view) return@post
+                        heartbeatPending.remove(id)
+                        heartbeatSent.remove(id)
+                        heartbeatPong[id] = SystemClock.uptimeMillis()
+                        hangReported.remove(id)
+                    }
+                }
+            } catch (_: Exception) {
+                heartbeatPending.remove(id)
+            }
+        }
+    }
+
+    /** Drops the current WPEView of a tab and reloads its URL in a fresh view. */
+    fun recoverTab(tab: BrowserTab) {
+        if (tabs.none { it.id == tab.id }) return
+        val url = if (tab.startPage || UrlHelper.isStartUrl(tab.url)) {
+            UrlHelper.START_URL
+        } else {
+            tab.url.ifEmpty { UrlHelper.START_URL }
+        }
+        val old = tab.view
+        val ctx = if (tab.privateMode) privateCtx() else normal()
+        val view = WPEView(ctx)
+        applyUserAgent(view)
+        view.setWPEViewClient(viewClient)
+        view.setWPEChromeClient(chromeClient)
+        tab.view = view
+        if (old != null) {
+            viewToTab.remove(old)
+            try {
+                contentContainer?.removeView(old)
+            } catch (_: Exception) {
+            }
+            try {
+                old.destroy()
+            } catch (_: Exception) {
+            }
+        }
+        viewToTab[view] = tab
+        tab.loading = false
+        tab.progress = 0
+        tab.startPage = UrlHelper.isStartUrl(url)
+        tab.pageInjected = false
+        resetHeartbeat(tab)
+        if (tab.id == activeTabId) {
+            val container = contentContainer
+            if (container != null && view.parent == null) {
+                container.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+            view.requestFocus()
+        }
+        if (UrlHelper.isStartUrl(url)) loadStartPage(tab) else navigate(tab, url)
+        listener?.onTabUpdated(tab)
+        listener?.onTabsChanged()
+    }
+
     private fun extensionSignature(): String {
         if (!repo.settings.enableExtensions) return "off"
         extensions.loadAll()
@@ -1166,6 +1331,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
             val reply = ExtensionPages.serveSchemeRequest(extensions, bgUrl, -1, shimJs, polyfillJs)
             if (!reply.found || !reply.isHtml) continue
             val bgView = WPEView(normal(), true)
+            applyUserAgent(bgView)
             bgView.setWPEViewClient(viewClient)
             bgView.setWPEChromeClient(chromeClient)
             val key = manifest.id + "|bg"
@@ -1329,6 +1495,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
                 val foreground = if (args.has("active")) args.optBoolean("active", true) else true
                 val tab = BrowserTab(nextTabId++, false)
                 val view = WPEView(normal())
+                applyUserAgent(view)
                 tab.view = view
                 view.setWPEViewClient(viewClient)
                 view.setWPEChromeClient(chromeClient)
@@ -1441,6 +1608,7 @@ class BrowserController(private val activity: MainActivity, val repo: BrowserRep
         dialog.setContentView(R.layout.dialog_extension_popup)
         val container = dialog.findViewById<FrameLayout>(R.id.popupContainer)
         val popup = WPEView(activity)
+        applyUserAgent(popup)
         popup.setWPEViewClient(viewClient)
         popup.setWPEChromeClient(chromeClient)
         val key = extId + "|page"

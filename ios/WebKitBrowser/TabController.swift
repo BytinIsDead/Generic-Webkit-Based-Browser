@@ -39,6 +39,24 @@ final class TabControllerRegistry {
         controllers[tabID]?.reload()
     }
 
+    /// Applies a custom user agent (empty = WebKit default) to every live web view.
+    func setUserAgent(_ userAgent: String) {
+        for (_, controller) in controllers {
+            controller.applyUserAgent(userAgent)
+        }
+    }
+
+    /// Reloads web tabs so a changed custom user agent applies from the start of the page load.
+    func reloadWebTabs() {
+        guard let store = store else { return }
+        for (id, controller) in controllers {
+            guard let tab = store.tabs.first(where: { $0.id == id }) else { continue }
+            if BrowserURL.isWebURL(tab.url) {
+                controller.reload()
+            }
+        }
+    }
+
     /// Re-injects extension content scripts after extensions are installed, toggled or removed.
     func reloadAllExtensionContent() {
         guard let store = store else { return }
@@ -107,6 +125,11 @@ final class TabWebController: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     private var findInstalled = false
     private var autofillInstalled = false
     private var lastErrorURL: String?
+    private var pingTimer: Timer?
+    private var pingPending = false
+    private var pingSentAt = Date()
+    private var lastPongAt = Date()
+    private var hangReported = false
 
     var currentURL: String? {
         return webView.url?.absoluteString
@@ -140,11 +163,65 @@ final class TabWebController: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.scrollView.keyboardDismissMode = .interactive
         view.backgroundColor = .systemBackground
+        let userAgent = BrowserSettings.sanitizeUserAgent(store.settings.customUserAgent)
+        view.customUserAgent = userAgent.isEmpty ? nil : userAgent
         observeWebView()
+        startHeartbeat()
+    }
+
+    func applyUserAgent(_ raw: String) {
+        let userAgent = BrowserSettings.sanitizeUserAgent(raw)
+        webView.customUserAgent = userAgent.isEmpty ? nil : userAgent
+    }
+
+    private func startHeartbeat() {
+        pingTimer?.invalidate()
+        lastPongAt = Date()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.checkResponsiveness()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pingTimer = timer
+    }
+
+    /// JavaScript ping on the active tab. If WebKit's web content process stops answering for 12
+    /// seconds (while the native scroll view can still scroll), reload the page so the hung process
+    /// is replaced instead of leaving a frozen tab on screen.
+    private func checkResponsiveness() {
+        guard !tornDown, let store = store, store.activeTabID == tabID else { return }
+        guard let url = webView.url?.absoluteString, BrowserURL.isWebURL(url) else { return }
+        if webView.isLoading {
+            pingPending = false
+            lastPongAt = Date()
+            return
+        }
+        if pingPending {
+            if !hangReported && Date().timeIntervalSince(pingSentAt) >= 12.0 {
+                hangReported = true
+                store.showToast("This page is not responding. Reloading…")
+                webView.stopLoading()
+                webView.reload()
+            }
+            return
+        }
+        if Date().timeIntervalSince(lastPongAt) >= 2.0 {
+            pingPending = true
+            pingSentAt = Date()
+            webView.evaluateJavaScript("(function(){return 1;})()") { [weak self] _, _ in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    self.pingPending = false
+                    self.lastPongAt = Date()
+                    self.hangReported = false
+                }
+            }
+        }
     }
 
     func teardown() {
         tornDown = true
+        pingTimer?.invalidate()
+        pingTimer = nil
         observations.forEach { $0.invalidate() }
         observations.removeAll()
         downloadObservations.values.forEach { list in list.forEach { $0.invalidate() } }
@@ -560,6 +637,9 @@ final class TabWebController: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        pingPending = false
+        hangReported = false
+        lastPongAt = Date()
         store?.showToast("The web content process stopped. Reloading…")
         webView.reload()
     }
@@ -582,6 +662,9 @@ final class TabWebController: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     private func pageDidFinish() {
         guard let store = store, !tornDown else { return }
+        pingPending = false
+        hangReported = false
+        lastPongAt = Date()
         let urlString = webView.url?.absoluteString ?? lastURLString
         let title = webView.title ?? ""
         let isStart = BrowserURL.isStartPage(urlString)

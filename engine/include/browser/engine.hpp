@@ -66,11 +66,10 @@ struct EngineOptions {
     bool privateMode = false;
     bool javaScript = true;
     bool blockPopups = true;
-    bool doNotTrack = false;
     bool blockCrossSiteTracking = false;
     bool developerExtras = false;
     std::string dataDirectory;      // profile directory (cookies, cache); ignored in private mode
-    std::string userAgent;
+    std::string userAgent;          // empty = default user agent of the WebKit port
     std::string contentBlockerJson; // WebKit content blocker JSON array ("" = none); native filtering where supported
 };
 
@@ -111,6 +110,17 @@ public:
     virtual bool isLoading() const = 0;
     virtual double estimatedProgress() const = 0;
     virtual std::string userAgent() const = 0;
+
+    // Live settings: apply to this view without recreating it. An empty user agent restores
+    // the default user agent of the WebKit port.
+    virtual void setUserAgent(const std::string& userAgent) = 0;
+    virtual void setJavaScriptEnabled(bool enabled) = 0;
+    virtual void setBlockPopups(bool block) = 0;
+    virtual void setBlockCrossSiteTracking(bool block) = 0;
+    // Native detection of a hung web content process. Engines that return false use the host's
+    // JavaScript heartbeat fallback.
+    virtual bool supportsNativeResponsiveness() const { return false; }
+    virtual bool isResponsive() const { return true; }
 
     virtual void setZoom(double factor) = 0;
     virtual double zoom() const = 0;

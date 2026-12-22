@@ -5,6 +5,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+fun sanitizeUserAgent(raw: String): String =
+    raw.map { if (it == '\t') ' ' else it }
+        .filter { it.code >= 0x20 && it.code != 0x7f }
+        .joinToString("")
+        .trim()
+        .take(512)
+
 data class BrowserSettings(
     var homepage: String = UrlHelper.START_URL,
     var searchEngine: String = "duckduckgo",
@@ -13,7 +20,7 @@ data class BrowserSettings(
     var enableExtensions: Boolean = true,
     var enableContentBlocker: Boolean = true,
     var enableAutofill: Boolean = true,
-    var sendDoNotTrack: Boolean = false,
+    var customUserAgent: String = "",
     var autofillLabel: String = "",
     var autofillFullName: String = "",
     var autofillEmail: String = "",
@@ -123,7 +130,7 @@ class BrowserRepository(context: Context) {
             settings.enableExtensions = o.optBoolean("enableExtensions", true)
             settings.enableContentBlocker = o.optBoolean("enableContentBlocker", true)
             settings.enableAutofill = o.optBoolean("enableAutofill", true)
-            settings.sendDoNotTrack = o.optBoolean("sendDoNotTrack", false)
+            settings.customUserAgent = sanitizeUserAgent(o.optString("customUserAgent", ""))
             settings.autofillLabel = o.optString("autofillLabel", "")
             settings.autofillFullName = o.optString("autofillFullName", "")
             settings.autofillEmail = o.optString("autofillEmail", "")
@@ -157,7 +164,7 @@ class BrowserRepository(context: Context) {
             o.put("enableExtensions", settings.enableExtensions)
             o.put("enableContentBlocker", settings.enableContentBlocker)
             o.put("enableAutofill", settings.enableAutofill)
-            o.put("sendDoNotTrack", settings.sendDoNotTrack)
+            o.put("customUserAgent", settings.customUserAgent)
             o.put("autofillLabel", settings.autofillLabel)
             o.put("autofillFullName", settings.autofillFullName)
             o.put("autofillEmail", settings.autofillEmail)

@@ -66,12 +66,12 @@ private:
     QCheckBox* restoreSession_ = nullptr;
     QCheckBox* showFullUrl_ = nullptr;
     QCheckBox* bookmarksBar_ = nullptr;
+    QLineEdit* userAgent_ = nullptr;
     QComboBox* readerTheme_ = nullptr;
     QSpinBox* readerFontSize_ = nullptr;
     // Privacy
     QCheckBox* blockPopups_ = nullptr;
     QCheckBox* blockCrossSite_ = nullptr;
-    QCheckBox* sendDnt_ = nullptr;
     QCheckBox* contentBlocker_ = nullptr;
     QCheckBox* clearOnExit_ = nullptr;
     QCheckBox* enableJs_ = nullptr;

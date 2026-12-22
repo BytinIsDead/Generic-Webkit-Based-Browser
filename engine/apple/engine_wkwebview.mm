@@ -260,6 +260,11 @@ public:
     bool isLoading() const override;
     double estimatedProgress() const override;
     std::string userAgent() const override;
+    void setUserAgent(const std::string& userAgent) override;
+    void setJavaScriptEnabled(bool enabled) override;
+    void setBlockPopups(bool block) override;
+    void setBlockCrossSiteTracking(bool block) override;
+    bool javaScriptEnabled() const { return options_.javaScript; }
 
     void setZoom(double factor) override;
     double zoom() const override;
@@ -338,6 +343,7 @@ private:
     std::vector<NSValue*> stoppedSchemeTasks_;
     std::map<void*, DownloadState> downloads_;
     std::string currentUserAgent_;
+    std::string defaultUserAgent_;
     double zoom_ = 1.0;
     bool attached_ = false;
     bool visible_ = true;
@@ -356,9 +362,8 @@ WKWebViewEngine::WKWebViewEngine(const browser::EngineOptions& options)
 {
     @autoreleasepool {
         // Default user agent string (Safari-compatible); the host may override it.
-        currentUserAgent_ = options_.userAgent.empty()
-            ? std::string("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-            : options_.userAgent;
+        defaultUserAgent_ = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+        currentUserAgent_ = options_.userAgent.empty() ? defaultUserAgent_ : options_.userAgent;
 
         contentHandler_ = [[WBUserContentHandler alloc] initWithEngine:this];
         schemeHandler_ = [[WBSchemeHandler alloc] initWithEngine:this];
@@ -403,6 +408,8 @@ WKWebViewEngine::WKWebViewEngine(const browser::EngineOptions& options)
         webView_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         if (!options_.userAgent.empty())
             webView_.customUserAgent = stdToNSString(options_.userAgent);
+        else
+            webView_.customUserAgent = nil;
 
         for (NSString* keyPath in @[ @"estimatedProgress", @"title", @"URL", @"loading", @"canGoBack", @"canGoForward" ])
             [webView_ addObserver:kvoObserver_ forKeyPath:keyPath options:NSKeyValueObservingOptionNew context:nullptr];
@@ -664,6 +671,43 @@ std::string WKWebViewEngine::userAgent() const
     if (webView_ && webView_.customUserAgent.length > 0)
         return nsStringToStd(webView_.customUserAgent);
     return currentUserAgent_;
+}
+
+void WKWebViewEngine::setUserAgent(const std::string& userAgent)
+{
+    options_.userAgent = userAgent;
+    if (userAgent.empty()) {
+        currentUserAgent_ = defaultUserAgent_;
+        if (webView_)
+            webView_.customUserAgent = nil;
+    } else {
+        currentUserAgent_ = userAgent;
+        if (webView_)
+            webView_.customUserAgent = stdToNSString(userAgent);
+    }
+}
+
+void WKWebViewEngine::setJavaScriptEnabled(bool enabled)
+{
+    options_.javaScript = enabled;
+    if (webViewConfiguration_) {
+        webViewConfiguration_.preferences.javaScriptEnabled = enabled;
+        webViewConfiguration_.defaultWebpagePreferences.allowsContentJavaScript = enabled;
+    }
+}
+
+void WKWebViewEngine::setBlockPopups(bool block)
+{
+    options_.blockPopups = block;
+    if (webViewConfiguration_)
+        webViewConfiguration_.preferences.javaScriptCanOpenWindowsAutomatically = !block;
+}
+
+void WKWebViewEngine::setBlockCrossSiteTracking(bool block)
+{
+    // WKWebView has no public API to switch WebKit's tracking prevention per view; WebKit applies
+    // its built-in tracking prevention to all apps. Keep the option for popup/extension logic.
+    options_.blockCrossSiteTracking = block;
 }
 
 void WKWebViewEngine::setZoom(double factor)
@@ -1392,6 +1436,20 @@ void WKWebViewEngine::maybeLoadNativeExtensions()
         return;
     }
     decisionHandler(_engine->handleNavigationAction(navigationAction));
+}
+
+// macOS 11+/iOS 14+: apply the current JavaScript setting to every navigation so that toggling
+// the setting takes effect in already-open tabs after the host reloads them.
+- (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction preferences:(WKWebpagePreferences*)preferences decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences*))decisionHandler
+{
+    (void)webView;
+    if (!_engine) {
+        decisionHandler(WKNavigationActionPolicyCancel, preferences);
+        return;
+    }
+    if (@available(macOS 11.0, iOS 14.0, *))
+        preferences.allowsContentJavaScript = _engine->javaScriptEnabled() ? YES : NO;
+    decisionHandler(_engine->handleNavigationAction(navigationAction), preferences);
 }
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationResponse:(WKNavigationResponse*)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler

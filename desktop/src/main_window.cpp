@@ -30,6 +30,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPropertyAnimation>
+#include <QPushButton>
 #include <QScreen>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -97,6 +98,9 @@ MainWindow::MainWindow(AppContext& context, QWidget* parent)
 {
     setMinimumSize(780, 500);
     resize(1280, 820);
+    appliedUserAgent_ = ctx_.settings.userAgent;
+    appliedJavaScript_ = ctx_.settings.enableJavaScript;
+    appliedContentBlocker_ = ctx_.settings.enableContentBlocker;
 
     std::string themeEnv = util::getEnv("WEBKIT_BROWSER_THEME");
     if (themeEnv == "dark" || themeEnv == "light")
@@ -175,6 +179,10 @@ MainWindow::MainWindow(AppContext& context, QWidget* parent)
     });
     themeTimer_->start(1500);
 
+    responsivenessTimer_ = new QTimer(this);
+    connect(responsivenessTimer_, &QTimer::timeout, this, [this]() { checkTabResponsiveness(); });
+    responsivenessTimer_->start(1000);
+
     startExtensionHosts();
     refreshChrome();
     updateWindowTitle();
@@ -188,6 +196,8 @@ MainWindow::~MainWindow()
         extensionTimer_->stop();
     if (themeTimer_)
         themeTimer_->stop();
+    if (responsivenessTimer_)
+        responsivenessTimer_->stop();
     closeActionPopup();
     stopExtensionHosts();
     // Destroy every engine explicitly before Qt destroys the native windows they are embedded in.
@@ -530,9 +540,55 @@ void MainWindow::buildChrome()
     bodyLayout_ = new QHBoxLayout(body);
     bodyLayout_->setContentsMargins(0, 0, 0, 0);
     bodyLayout_->setSpacing(0);
-    stack_ = new QStackedWidget(body);
+
+    auto* contentColumn = new QWidget(body);
+    auto* contentLayout = new QVBoxLayout(contentColumn);
+    contentLayout->setContentsMargins(0, 0, 0, 0);
+    contentLayout->setSpacing(0);
+
+    // Non-modal bar shown inside the active tab when its web content process stops responding.
+    hangBar_ = new QWidget(contentColumn);
+    hangBar_->setObjectName("hangBar");
+    hangBar_->setFixedHeight(40);
+    auto* hangLayout = new QHBoxLayout(hangBar_);
+    hangLayout->setContentsMargins(12, 5, 10, 5);
+    hangLayout->setSpacing(8);
+    hangLabel_ = new QLabel(QStringLiteral("This page is not responding."), hangBar_);
+    hangLabel_->setObjectName("hangLabel");
+    hangWaitButton_ = new QPushButton(QStringLiteral("Wait"), hangBar_);
+    hangWaitButton_->setObjectName("hangWaitButton");
+    hangWaitButton_->setFocusPolicy(Qt::NoFocus);
+    hangReloadButton_ = new QPushButton(QStringLiteral("Reload Page"), hangBar_);
+    hangReloadButton_->setObjectName("hangReloadButton");
+    hangReloadButton_->setFocusPolicy(Qt::NoFocus);
+    hangLayout->addWidget(hangLabel_, 1);
+    hangLayout->addWidget(hangWaitButton_);
+    hangLayout->addWidget(hangReloadButton_);
+    hangBar_->setVisible(false);
+    connect(hangWaitButton_, &QPushButton::clicked, this, [this]() {
+        Tab* tab = activeTab();
+        if (!tab)
+            return;
+        tab->hangDismissed = true;
+        tab->hangDismissedMs = util::nowMillis();
+        updateHangBar();
+    });
+    connect(hangReloadButton_, &QPushButton::clicked, this, [this]() {
+        Tab* tab = activeTab();
+        if (!tab)
+            return;
+        int id = tab->id;
+        QTimer::singleShot(0, this, [this, id]() {
+            Tab* target = tabById(id);
+            if (target)
+                restartTabEngine(*target);
+        });
+    });
+    contentLayout->addWidget(hangBar_);
+    stack_ = new QStackedWidget(contentColumn);
     stack_->setObjectName("contentStack");
-    bodyLayout_->addWidget(stack_, 1);
+    contentLayout->addWidget(stack_, 1);
+    bodyLayout_->addWidget(contentColumn, 1);
     root->addWidget(body, 1);
 }
 
@@ -787,14 +843,7 @@ Tab* MainWindow::createTab(const std::string& inputUrl, bool foreground, bool pr
     auto* host = new WebViewHost(stack_);
     tab->host = host;
 
-    EngineOptions options;
-    options.privateMode = privateMode;
-    options.javaScript = ctx_.settings.enableJavaScript;
-    options.blockPopups = ctx_.settings.blockPopups;
-    options.doNotTrack = ctx_.settings.sendDoNotTrack;
-    options.blockCrossSiteTracking = ctx_.settings.blockCrossSiteTracking;
-    options.dataDirectory = privateMode ? ctx_.paths.privateProfileDir : ctx_.paths.profileDir;
-    options.contentBlockerJson = ctx_.settings.enableContentBlocker ? ctx_.blocker.rulesJson() : "";
+    EngineOptions options = engineOptionsFor(privateMode);
     host->setEngine(createBrowserEngine(options));
 
     stack_->addWidget(host);
@@ -895,6 +944,7 @@ void MainWindow::selectTab(int index)
     updateNavButtons();
     updateProgress();
     refreshChrome();
+    updateHangBar();
     updateWindowTitle();
     if (findBar_->isVisible() && !findEdit_->text().isEmpty())
         runFind(findEdit_->text().toStdString(), true);
@@ -1134,16 +1184,35 @@ void MainWindow::refreshChrome()
     sidebarButton_->setChecked(sidebarShown_);
     updateProgress();
     updateReaderButton();
+    updateHangBar();
 }
 
 // =============================================================================================
 // Engine callbacks
 // =============================================================================================
 
+EngineOptions MainWindow::engineOptionsFor(bool privateMode, bool extensionHost) const
+{
+    EngineOptions options;
+    options.privateMode = extensionHost ? false : privateMode;
+    options.javaScript = extensionHost ? true : ctx_.settings.enableJavaScript;
+    options.blockPopups = extensionHost ? true : ctx_.settings.blockPopups;
+    options.blockCrossSiteTracking = extensionHost ? false : ctx_.settings.blockCrossSiteTracking;
+    options.dataDirectory = (extensionHost || !privateMode) ? ctx_.paths.profileDir : ctx_.paths.privateProfileDir;
+    options.contentBlockerJson = (!extensionHost && ctx_.settings.enableContentBlocker) ? ctx_.blocker.rulesJson() : "";
+    options.userAgent = ctx_.settings.userAgent;
+    return options;
+}
+
 void MainWindow::setupEngineForTab(Tab& tab)
 {
     BrowserEngine* engine = tab.host->engine();
+    if (!engine)
+        return;
     Tab* t = &tab;
+    tab.lastPongMs = util::nowMillis();
+    tab.pendingPing = false;
+    tab.hangSinceMs = 0;
     EngineCallbacks cb;
 
     cb.onLoadStarted = [this, t]() { onTabLoadStarted(*t); };
@@ -1214,11 +1283,37 @@ void MainWindow::setupEngineForTab(Tab& tab)
         return serveExtensionUrl(url, mime, body, engine);
     };
     cb.onProcessTerminated = [this, t](const std::string& reason) {
-        showStatus(QString::fromStdString(reason), 6000);
-        if (QMessageBox::question(this, QString::fromLatin1(kAppName),
-                QStringLiteral("%1.\n\nReload the page?").arg(QString::fromStdString(reason)))
-            == QMessageBox::Yes) {
-            t->host->engine()->reload();
+        // Never block the UI with a modal dialog. Restart the tab engine asynchronously, with a
+        // crash-loop guard so a page that always crashes cannot spin forever.
+        if (!t || !t->host || !t->host->engine())
+            return;
+        t->loading = false;
+        t->pendingPing = false;
+        long long now = util::nowMillis();
+        if (now - t->lastCrashMs > 20000) {
+            t->crashCount = 0;
+            t->crashLoop = false;
+        }
+        t->lastCrashMs = now;
+        t->crashCount++;
+        if (t->crashCount <= 2) {
+            showStatus(QString::fromStdString(reason) + QStringLiteral(" — restoring the page"), 5000);
+            int id = t->id;
+            QTimer::singleShot(0, this, [this, id]() {
+                Tab* target = tabById(id);
+                if (target)
+                    restartTabEngine(*target);
+            });
+        } else {
+            t->unresponsive = true;
+            t->crashLoop = true;
+            t->hangDismissed = false;
+            t->hangSinceMs = now;
+            showStatus(QStringLiteral("This page stopped working several times. Choose Reload Page to try again."), 8000);
+            if (t == activeTab()) {
+                refreshChrome();
+                updateHangBar();
+            }
         }
     };
     cb.onKeyEvent = [this](const std::string& eventSpec, const std::string& text) { return handleKeyInput(eventSpec, text); };
@@ -1229,6 +1324,245 @@ void MainWindow::setupEngineForTab(Tab& tab)
     engine->setCallbacks(std::move(cb));
 }
 
+void MainWindow::restartTabEngine(Tab& tab)
+{
+    if (!tab.host)
+        return;
+    std::string target = !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
+    if (target.empty())
+        target = kStartPageUrl;
+
+    clearTabExtensionContexts(tab);
+    BrowserEngine* oldEngine = tab.host->engine();
+    if (oldEngine)
+        oldEngine->setCallbacks({});
+    // Destroy the old engine (and its hung web process / native view) before creating the new one.
+    tab.host->setEngine(nullptr);
+
+    tab.loading = false;
+    tab.progress = 0.0;
+    tab.unresponsive = false;
+    tab.crashLoop = false;
+    tab.hangDismissed = false;
+    tab.hangSinceMs = 0;
+    tab.pendingPing = false;
+    tab.lastPongMs = util::nowMillis();
+    tab.findInstalled = false;
+    tab.readerActive = false;
+    tab.readerAvailable = false;
+    tab.blockedPopup.clear();
+
+    tab.host->setEngine(createBrowserEngine(engineOptionsFor(tab.privateMode)));
+    if (!tab.host->engine()) {
+        showStatus(QStringLiteral("Could not restart the WebKit engine for this tab"), 6000);
+        return;
+    }
+    setupEngineForTab(tab);
+    tab.host->engine()->setZoom(tab.zoom);
+    updateTabUi(tab);
+    if (&tab == activeTab()) {
+        refreshChrome();
+        updateHangBar();
+        updateAddressDisplay();
+        updateSecurityIcon();
+        updateReaderButton();
+    }
+    if (isStartPageUrl(target))
+        loadStartPage(tab);
+    else
+        navigateTab(tab, target);
+    saveSessionState();
+}
+
+void MainWindow::updateHangBar()
+{
+    if (!hangBar_)
+        return;
+    Tab* tab = activeTab();
+    bool show = tab && tab->unresponsive && !tab->hangDismissed;
+    if (show && hangLabel_) {
+        hangLabel_->setText(tab->crashLoop
+            ? QStringLiteral("This page stopped working several times.")
+            : QStringLiteral("This page is not responding."));
+    }
+    hangBar_->setVisible(show);
+}
+
+void MainWindow::checkTabResponsiveness()
+{
+    const long long now = util::nowMillis();
+    const long long kPingIntervalMs = 2000;
+    const long long kPingTimeoutMs = 12000;
+    const long long kDismissMs = 15000;
+    const long long kBackgroundRestartMs = 45000;
+    std::vector<int> restartIds;
+    bool activeVisualChanged = false;
+
+    for (auto& tabPtr : tabs_) {
+        Tab& tab = *tabPtr;
+        if (!tab.host || !tab.host->engine())
+            continue;
+        BrowserEngine* engine = tab.host->engine();
+
+        if (tab.crashLoop) {
+            // Keep the crash-loop bar until the user reloads or navigates; just honour Wait.
+            if (tab.hangDismissed && now - tab.hangDismissedMs >= kDismissMs) {
+                tab.hangDismissed = false;
+                activeVisualChanged = activeVisualChanged || (&tab == activeTab());
+            }
+            continue;
+        }
+
+        if (isStartPageUrl(tab.url) && !tab.loading) {
+            if (tab.unresponsive) {
+                tab.unresponsive = false;
+                tab.hangDismissed = false;
+                tab.crashLoop = false;
+                activeVisualChanged = activeVisualChanged || (&tab == activeTab());
+            }
+            tab.hangSinceMs = 0;
+            tab.pendingPing = false;
+            tab.lastPongMs = now;
+            continue;
+        }
+
+        bool responsive = true;
+        bool native = engine->supportsNativeResponsiveness();
+        bool nativeDebouncing = false;
+        if (native) {
+            responsive = engine->isResponsive();
+            if (!responsive) {
+                if (tab.hangSinceMs == 0)
+                    tab.hangSinceMs = now;
+                if (now - tab.hangSinceMs < 2000) {
+                    responsive = true; // debounce short stalls without losing hangSinceMs
+                    nativeDebouncing = true;
+                }
+            }
+        } else {
+            if (tab.loading) {
+                // Do not flag a page as hung while it is still loading.
+                tab.pendingPing = false;
+                tab.lastPongMs = now;
+                tab.hangSinceMs = 0;
+                if (tab.unresponsive) {
+                    tab.unresponsive = false;
+                    tab.hangDismissed = false;
+                    tab.crashLoop = false;
+                    activeVisualChanged = activeVisualChanged || (&tab == activeTab());
+                }
+                continue;
+            }
+            if (!tab.pendingPing && now - tab.lastPongMs >= kPingIntervalMs) {
+                tab.pendingPing = true;
+                tab.pingSentMs = now;
+                int id = tab.id;
+                // The callback only runs when the page's main thread is able to answer.
+                engine->evaluateJavaScript("(function(){return 1;})()", [this, id, engine](const std::string&, const std::string&) {
+                    Tab* t = tabById(id);
+                    if (!t || !t->host || t->host->engine() != engine)
+                        return;
+                    if (t->crashLoop) {
+                        t->pendingPing = false;
+                        return;
+                    }
+                    t->pendingPing = false;
+                    t->lastPongMs = util::nowMillis();
+                    t->hangSinceMs = 0;
+                    if (t->unresponsive) {
+                        t->unresponsive = false;
+                        t->hangDismissed = false;
+                        t->crashLoop = false;
+                        if (t == activeTab()) {
+                            refreshChrome();
+                            updateHangBar();
+                        }
+                    }
+                });
+            }
+            if (tab.pendingPing && now - tab.pingSentMs >= kPingTimeoutMs)
+                responsive = false;
+        }
+
+        if (!responsive) {
+            if (tab.hangSinceMs == 0)
+                tab.hangSinceMs = now;
+            if (!tab.unresponsive) {
+                tab.unresponsive = true;
+                activeVisualChanged = activeVisualChanged || (&tab == activeTab());
+            }
+            if (tab.hangDismissed && now - tab.hangDismissedMs >= kDismissMs)
+                tab.hangDismissed = false;
+            // Restore background tabs that stay hung; active tabs show the non-modal hang bar.
+            if (&tab != activeTab() && now - tab.hangSinceMs >= kBackgroundRestartMs)
+                restartIds.push_back(tab.id);
+        } else {
+            if (!tab.crashLoop && !tab.pendingPing && !nativeDebouncing) {
+                tab.hangSinceMs = 0;
+                if (tab.unresponsive) {
+                    tab.unresponsive = false;
+                    tab.hangDismissed = false;
+                    tab.crashLoop = false;
+                    activeVisualChanged = activeVisualChanged || (&tab == activeTab());
+                }
+            }
+        }
+    }
+
+    Tab* active = activeTab();
+    if (active && active->hangDismissed && active->unresponsive && now - active->hangDismissedMs >= kDismissMs) {
+        active->hangDismissed = false;
+        activeVisualChanged = true;
+    }
+    if (activeVisualChanged) {
+        refreshChrome();
+        updateHangBar();
+    }
+    for (int id : restartIds) {
+        QTimer::singleShot(0, this, [this, id]() {
+            Tab* target = tabById(id);
+            if (target && target->unresponsive)
+                restartTabEngine(*target);
+        });
+    }
+}
+
+void MainWindow::applyLiveSettingsToTabs()
+{
+    for (auto& tabPtr : tabs_) {
+        Tab& tab = *tabPtr;
+        if (!tab.host || !tab.host->engine())
+            continue;
+        BrowserEngine* engine = tab.host->engine();
+        engine->setUserAgent(ctx_.settings.userAgent);
+        engine->setJavaScriptEnabled(ctx_.settings.enableJavaScript);
+        engine->setBlockPopups(ctx_.settings.blockPopups);
+        engine->setBlockCrossSiteTracking(ctx_.settings.blockCrossSiteTracking);
+    }
+}
+
+void MainWindow::reloadWebTabs()
+{
+    for (auto& tabPtr : tabs_) {
+        Tab& tab = *tabPtr;
+        if (!tab.host || !tab.host->engine())
+            continue;
+        std::string target = !tab.url.empty() ? tab.url : tab.pendingUrl;
+        if (target.empty() || isStartPageUrl(target))
+            continue;
+        if (!isWebUrl(target))
+            continue;
+        tab.pendingPing = false;
+        tab.hangSinceMs = 0;
+        tab.unresponsive = false;
+        tab.hangDismissed = false;
+        tab.crashLoop = false;
+        tab.lastPongMs = util::nowMillis();
+        tab.host->engine()->reload();
+    }
+    updateHangBar();
+}
+
 void MainWindow::onTabLoadStarted(Tab& tab)
 {
     tab.loading = true;
@@ -1236,6 +1570,12 @@ void MainWindow::onTabLoadStarted(Tab& tab)
     tab.findInstalled = false;
     tab.readerActive = false;
     tab.readerAvailable = false;
+    tab.pendingPing = false;
+    tab.lastPongMs = util::nowMillis();
+    tab.hangSinceMs = 0;
+    tab.unresponsive = false;
+    tab.hangDismissed = false;
+    tab.crashLoop = false;
     clearTabExtensionContexts(tab);
     if (&tab == activeTab())
         refreshChrome();
@@ -1257,6 +1597,11 @@ void MainWindow::onTabLoadFinished(Tab& tab, bool ok, const std::string& error)
 {
     tab.loading = false;
     tab.progress = 1.0;
+    tab.pendingPing = false;
+    tab.lastPongMs = util::nowMillis();
+    tab.hangSinceMs = 0;
+    tab.unresponsive = false;
+    tab.hangDismissed = false;
     if (!ok && !error.empty()) {
         std::string target = !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
         showStatus(QStringLiteral("Could not load page: %1").arg(QString::fromStdString(error)), 6000);
@@ -1954,7 +2299,27 @@ void MainWindow::applyPreferences()
     setBookmarksBarVisible(ctx_.settings.bookmarksBarVisible);
     if (sidebarShown_ != ctx_.settings.sidebarVisible)
         setSidebarVisible(ctx_.settings.sidebarVisible, true);
+    applyLiveSettingsToTabs();
+    bool blockerChanged = ctx_.settings.enableContentBlocker != appliedContentBlocker_;
+    bool needsReload = ctx_.settings.enableJavaScript != appliedJavaScript_
+        || ctx_.settings.userAgent != appliedUserAgent_;
+    appliedUserAgent_ = ctx_.settings.userAgent;
+    appliedJavaScript_ = ctx_.settings.enableJavaScript;
+    appliedContentBlocker_ = ctx_.settings.enableContentBlocker;
     applyContentBlockerToTabs();
+    if (blockerChanged) {
+        // Native content-rule lists/filters are installed per engine; recreate web tabs so
+        // turning the content blocker on or off really takes effect on already-open pages.
+        for (auto& tabPtr : tabs_) {
+            Tab& t = *tabPtr;
+            std::string target = !t.url.empty() ? t.url : t.pendingUrl;
+            if (t.host && t.host->engine() && isWebUrl(target))
+                restartTabEngine(t);
+        }
+        updateHangBar();
+    } else if (needsReload) {
+        reloadWebTabs();
+    }
     updateAddressDisplay();
     updateSecurityIcon();
     refreshChrome();

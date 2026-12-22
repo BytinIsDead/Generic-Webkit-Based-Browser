@@ -14,36 +14,56 @@ The work happens in two stages:
 
 ## 1. Build WebKit for Windows (WinCairo)
 
-Prerequisites (Windows 10/11 x64):
+Prerequisites (Windows 10/11 x64), matching the upstream Windows port documentation
+(https://docs.webkit.org/Ports/WindowsPort.html):
 
-* Visual Studio 2022 with the **Desktop development with C++** workload (MSVC v143, Windows SDK).
-* Git for Windows, Python 3 (the WebKit build scripts need it), Perl is bundled by WebKit's
-  dependency update.
-* CMake (WebKit's `build-webkit` can use the copy installed by Visual Studio or a standalone one).
-* Several GB of free disk space and a stable network connection for WebKit's dependencies.
+* Visual Studio 2022 with the **Desktop development with C++** workload (MSVC headers/libraries,
+  Windows SDK). Upstream WebKit compiles with **clang-cl** (`CC=clang-cl`, `CXX=clang-cl`).
+* Git for Windows, Python 3.11 with `pywin32`, CMake, Ninja, Ruby, gperf, LLVM (clang-cl) and
+  XAMPP 8.1 (its Perl and Apache `bin` folders go first in `PATH`):
 
-In an **x64 Native Tools Command Prompt for VS 2022**:
+  ```powershell
+  choco install -y python311 pywin32 gperf xampp-81 llvm ruby cmake ninja git
+  python -m pip install pywin32
+  git config --global core.autocrlf input
+  ```
+* **vcpkg** with `vcpkg.exe`; upstream `build-webkit` requires `VCPKG_ROOT`:
+
+  ```powershell
+  git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+  C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+  $env:VCPKG_ROOT = 'C:\vcpkg'
+  ```
+
+  WebKit downloads and builds its C++ dependencies (ICU, Cairo/Skia, curl, OpenSSL, ...) through
+  vcpkg using its manifest; the first configure takes a long time.
+* Several GB of free disk space and a stable network connection.
+
+In an **x64 Native Tools Command Prompt for VS 2022** (or after loading `vcvars64.bat`):
 
 ```bat
 git clone https://github.com/WebKit/WebKit.git C:\WebKit
 cd C:\WebKit
 
-REM Download WebKit's prebuilt Windows libraries and toolchain (WebKitLibraries\win, etc.)
-Tools\Scripts\update-webkit-dependencies.bat
+set VCPKG_ROOT=C:\vcpkg
+set PATH=C:\xampp\perl\bin;C:\xampp\apache\bin;C:\Program Files\LLVM\bin;%PATH%
+set CC=clang-cl
+set CXX=clang-cl
 
-REM Configure and build the WinCairo port in Release mode.
-REM Tools\PlatformWin.cmd sets up the environment; build-webkit drives CMake.
-Tools\PlatformWin.cmd Tools\Scripts\build-webkit --wincairo --release
+REM Configure and build the current upstream Windows port (WinCairo) in Release mode.
+perl Tools\Scripts\build-webkit --release
 ```
 
 Notes:
 
-* `Tools/Scripts/build-webkit --wincairo --release` builds WebKit (WebKit2, WebCore, JavaScriptCore,
-  PAL, WTF, bmalloc, ANGLE, etc.) and installs the result under `C:\WebKit\WebKitBuild\Release`.
+* `Tools/Scripts/build-webkit --release` builds the upstream Windows port (WebKit2, WebCore,
+  JavaScriptCore, PAL, WTF, bmalloc, ANGLE, ...) and installs the result under
+  `C:\WebKit\WebKitBuild\Release`. Older WebKit revisions used `--wincairo --release`;
+  current upstream selects the Windows port automatically and also accepts `--win`.
+* `Tools/Scripts/build-webkit` must run with Perl (`perl Tools/Scripts/build-webkit ...` on
+  Windows without a `.bat` association).
 * Use `--clean` only when needed (it roughly doubles the build time). Incremental rebuilds are
   much faster.
-* The optional `--use-lld` / `--use-clang` flags can speed up linking; plain MSVC is the
-  best-tested configuration.
 * Long builds must not run in a session that can drop. On a build host, start it inside a detached
   `screen` session and poll for a completion marker:
 
@@ -63,6 +83,14 @@ The WinCairo output directory (`C:\WebKit\WebKitBuild\Release`) contains:
 * `lib64\WebKit2.lib` and `lib64\WebKit2CFLite.lib` — the import libraries of the WinCairo DLLs;
 * `bin64\*.dll` — WebKit, WebCore, JavaScriptCore, ICU, Cairo, ... runtime DLLs.
 
+Current upstream WebKit (`main`) copies the public C API headers to
+`WebKit\Headers\WebKit\*.h` (the folder to pass as `WEBKIT_WINCAIRO_INCLUDE_DIR` is then
+`WebKitBuild\Release\WebKit\Headers`) and names the import library `lib64\WebKit2.lib`. It also
+emits helper processes `WebKitWebProcess.exe`, `WebKitNetworkProcess.exe` and
+`WebKitGPUProcess.exe` into `bin64`; copy the whole `bin64` folder next to the browser
+executable when packaging. Both layout variants are detected by CMake and
+`scripts/build-windows.ps1`.
+
 ## 2. Build WebKit Browser
 
 Prerequisites for this stage:
@@ -81,14 +109,17 @@ From the repository root in PowerShell:
 
 The script:
 
-1. checks that `WebKit\WKBase.h` and `WebKit2.lib` exist under `-WebKitBuildDir`;
+1. checks that `WebKit\Headers\WebKit\WKBase.h` (or `include\WebKit\WKBase.h`) and
+   `WebKit2.lib` exist under `-WebKitBuildDir`;
 2. runs `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DWEBKIT_WINCAIRO_INCLUDE_DIR=... -DWEBKIT_WINCAIRO_LIBRARY_DIR=... -DCMAKE_PREFIX_PATH=<Qt6Dir>`;
 3. runs `cmake --build build-cmake --config Release`;
-4. copies the WinCairo runtime DLLs from `bin64` next to `webkit-browser.exe`.
+4. copies the WinCairo runtime files from `bin64` next to `webkit-browser.exe`.
 
-The result is `build-cmake\Release\webkit-browser.exe` (Qt's `windeployqt`
-`build-cmake\Release\webkit-browser.exe` can copy the Qt DLLs next to the executable if Qt is not
-on `PATH`; the WinCairo `bin64` folder must be on `PATH` or its DLLs next to the exe).
+The result is `build-cmake\Release\webkit-browser.exe`. Run `windeployqt --release
+build-cmake\Release\webkit-browser.exe` once to copy the Qt DLLs and `platforms\qwindows.dll`
+next to the executable, or keep Qt's `bin` folder on `PATH`. The WinCairo `bin64` files must be
+next to the exe or on `PATH`. The CI package (`ci/platforms/windows.sh`) does all of this
+automatically.
 
 Equivalent manual commands:
 
@@ -104,15 +135,16 @@ CMake variables:
 
 | Variable | Meaning |
 |---|---|
-| `WEBKIT_WINCAIRO_ROOT` | WinCairo build output directory (`include\WebKit`, `lib64\WebKit2.lib`). |
+| `WEBKIT_WINCAIRO_ROOT` | WinCairo build output directory (`WebKit\Headers\WebKit` or `include\WebKit`, and `lib64\WebKit2.lib`). |
 | `WEBKIT_WINCAIRO_INCLUDE_DIR` | Directory that contains the `WebKit` header folder (overrides detection). |
 | `WEBKIT_WINCAIRO_LIBRARY_DIR` | Directory that contains `WebKit2.lib` (overrides detection). |
 | `CMAKE_PREFIX_PATH` / `Qt6_DIR` | Qt 6 installation prefix. |
 | `WB_ENABLE_ASAN` | Builds with AddressSanitizer (MSVC: not supported by this flag; use GCC/Clang on other platforms). |
 
 If CMake reports `WebKit WinCairo was not found`, the paths above are wrong: point
-`-DWEBKIT_WINCAIRO_INCLUDE_DIR` at the folder that directly contains `WebKit\WKBase.h` and
-`-DWEBKIT_WINCAIRO_LIBRARY_DIR` at the folder with `WebKit2.lib`.
+`-DWEBKIT_WINCAIRO_INCLUDE_DIR` at the folder that directly contains the `WebKit` header folder
+(for example `C:\WebKit\WebKitBuild\Release\WebKit\Headers`, which contains
+`WebKit\WKBase.h`) and `-DWEBKIT_WINCAIRO_LIBRARY_DIR` at the folder with `WebKit2.lib`.
 
 ## Run
 

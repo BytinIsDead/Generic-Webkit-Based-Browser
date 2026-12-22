@@ -313,6 +313,12 @@ public:
     bool isLoading() const override;
     double estimatedProgress() const override;
     std::string userAgent() const override;
+    void setUserAgent(const std::string& userAgent) override;
+    void setJavaScriptEnabled(bool enabled) override;
+    void setBlockPopups(bool block) override;
+    void setBlockCrossSiteTracking(bool block) override;
+    bool supportsNativeResponsiveness() const override { return true; }
+    bool isResponsive() const override { return responsive_; }
 
     void setZoom(double factor) override;
     double zoom() const override;
@@ -441,6 +447,8 @@ private:
     static void stateDidChangeIsLoading(const void*);
     static void stateDidChangeEstimatedProgress(const void*);
     static void stateDidChangeActiveURL(const void*);
+    static void stateWillChangeResponsive(const void*);
+    static void stateDidChangeResponsive(const void*);
 
     // Script message handler.
     static void scriptMessageReceived(WKScriptMessageRef, WKCompletionListenerRef, const void*);
@@ -478,6 +486,8 @@ private:
     bool loading_ = false;
     bool inPageFocusCallback_ = false;
     bool swallowNextChar_ = false;
+    bool responsive_ = true;
+    bool pendingResponsiveChange_ = false;
     double zoom_ = 1.0;
 
     WKPageNavigationClientV3 navigationClient_ = {};
@@ -600,6 +610,8 @@ void WinCairoEngine::createView()
     stateClient_.didChangeIsLoading = &WinCairoEngine::stateDidChangeIsLoading;
     stateClient_.didChangeEstimatedProgress = &WinCairoEngine::stateDidChangeEstimatedProgress;
     stateClient_.didChangeActiveURL = &WinCairoEngine::stateDidChangeActiveURL;
+    stateClient_.willChangeWebProcessIsResponsive = &WinCairoEngine::stateWillChangeResponsive;
+    stateClient_.didChangeWebProcessIsResponsive = &WinCairoEngine::stateDidChangeResponsive;
     WKPageSetPageStateClient(page_, &stateClient_.base);
 
     if (!options_.userAgent.empty()) {
@@ -864,9 +876,47 @@ std::string WinCairoEngine::userAgent() const
 {
     if (!page_)
         return options_.userAgent;
+    WkPtr<WKStringRef> custom(WKPageCopyCustomUserAgent(page_));
+    std::string customText = wkToStd(custom.get());
+    if (!customText.empty())
+        return customText;
     WkPtr<WKStringRef> agent(WKPageCopyUserAgent(page_));
-    std::string text = wkToStd(agent.get());
-    return text.empty() ? options_.userAgent : text;
+    return wkToStd(agent.get());
+}
+
+void WinCairoEngine::setUserAgent(const std::string& userAgent)
+{
+    options_.userAgent = userAgent;
+    if (!page_)
+        return;
+    // A null string clears the custom user agent and restores the WebKit default.
+    if (userAgent.empty()) {
+        WKPageSetCustomUserAgent(page_, nullptr);
+        return;
+    }
+    WkPtr<WKStringRef> custom(WKStringCreateWithUTF8CString(userAgent.c_str()));
+    WKPageSetCustomUserAgent(page_, custom.get());
+}
+
+void WinCairoEngine::setJavaScriptEnabled(bool enabled)
+{
+    options_.javaScript = enabled;
+    if (preferences_)
+        WKPreferencesSetJavaScriptEnabled(preferences_.get(), enabled);
+}
+
+void WinCairoEngine::setBlockPopups(bool block)
+{
+    options_.blockPopups = block;
+    if (preferences_)
+        WKPreferencesSetJavaScriptCanOpenWindowsAutomatically(preferences_.get(), !block);
+}
+
+void WinCairoEngine::setBlockCrossSiteTracking(bool block)
+{
+    options_.blockCrossSiteTracking = block;
+    if (dataStore_)
+        WKWebsiteDataStoreSetResourceLoadStatisticsEnabled(dataStore_.get(), block);
 }
 
 void WinCairoEngine::setZoom(double factor)
@@ -1564,6 +1614,21 @@ void WinCairoEngine::uiMouseDidMoveOverElement(WKPageRef, WKHitTestResultRef hit
 // ------------------------------------------------------------------------------------------------
 // State client callbacks
 // ------------------------------------------------------------------------------------------------
+
+void WinCairoEngine::stateWillChangeResponsive(const void* clientInfo)
+{
+    if (WinCairoEngine* engine = engineFrom(clientInfo))
+        engine->pendingResponsiveChange_ = true;
+}
+
+void WinCairoEngine::stateDidChangeResponsive(const void* clientInfo)
+{
+    WinCairoEngine* engine = engineFrom(clientInfo);
+    if (engine && engine->pendingResponsiveChange_) {
+        engine->pendingResponsiveChange_ = false;
+        engine->responsive_ = !engine->responsive_;
+    }
+}
 
 void WinCairoEngine::stateDidChangeTitle(const void* clientInfo)
 {
