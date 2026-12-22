@@ -96,7 +96,7 @@ jobs:
         with:
           name: webkit-wincairo-${{ github.run_id }}
           path: artifacts/**
-          if-no-files-found: warning
+          if-no-files-found: warn
           retention-days: 30
 
   android-wpe:
@@ -125,5 +125,5 @@ jobs:
         with:
           name: webkit-android-wpe-${{ github.run_id }}
           path: artifacts/**
-          if-no-files-found: warning
+          if-no-files-found: warn
           retention-days: 30
