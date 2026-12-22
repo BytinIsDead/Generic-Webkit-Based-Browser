@@ -41,7 +41,7 @@ Write-Host "[windows] src=$Src build=$BrowserBuildDir jobs=$Jobs"
 Set-Location $Src
 
 function Find-WinCairoDll {
-    foreach ($sub in @('bin64', 'bin32')) {
+    foreach ($sub in @('bin', 'bin64', 'bin32')) {
         $candidate = Join-Path $WebKitBuildDir "$sub\WebKit2.dll"
         if (Test-Path $candidate) { return (Split-Path -Parent $candidate) }
     }
@@ -111,7 +111,7 @@ if (-not $SkipWebKitBuild -and -not (Find-WinCairoDll)) {
 }
 
 if (-not $winCairoBinDir) {
-    throw "WinCairo build output not found under $WebKitBuildDir (expected bin64\WebKit2.dll or bin32\WebKit2.dll)"
+    throw "WinCairo build output not found under $WebKitBuildDir (expected bin\WebKit2.dll; older trees used bin64\WebKit2.dll)"
 }
 
 # ---------------------------------------------------------------------------

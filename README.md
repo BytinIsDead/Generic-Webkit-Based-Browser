@@ -60,7 +60,7 @@ Navigation policy, JavaScript dialogs, popups, downloads, custom schemes and key
 Windows has no system WebKit, so the browser uses the **WinCairo** port built from **upstream WebKit**:
 
 1. Clone `https://github.com/WebKit/WebKit.git` and install the upstream Windows port prerequisites (Visual Studio 2022 C++ workload, LLVM clang-cl, XAMPP 8.1 Perl, Python 3.11 + pywin32, CMake, Ninja, gperf, Ruby, and vcpkg with `VCPKG_ROOT` set). CI pins each run to the latest upstream `main` commit SHA.
-2. Build with `perl Tools/Scripts/build-webkit --release` in a VS 2022 x64 environment with `CC=clang-cl` and `CXX=clang-cl` (older trees used `--wincairo --release`). Current upstream stores headers in `WebKitBuild/Release/WebKit/Headers/WebKit` and libraries in `lib64`.
+2. Build with `perl Tools/Scripts/build-webkit --release` in a VS 2022 x64 environment with `CC=clang-cl` and `CXX=clang-cl` (older trees used `--wincairo --release`). Current upstream stores headers in `WebKitBuild/Release/WebKit/Headers/WebKit`, DLLs/helper processes in `bin` and import libraries in `lib` (older trees used `bin64`/`lib64`).
 3. Build this browser with `scripts/build-windows.ps1 -WebKitBuildDir <WebKitBuild/Release>`; CMake links `engine/windows/engine_wincairo.cpp` against the WinCairo headers and import libraries.
 
 `engine/windows/engine_wincairo.cpp` uses the public WebKit C API (`WKViewCreate`, `WKPage*Client` callbacks, `WKDownloadClient`, `WKUserContentController` message handler named `safariExt`, `WKPageLoadHTMLString`/`WKPageLoadFile` for the browser's custom schemes, and an HWND subclass for key forwarding). There is no Chromium fallback. Details and caveats are in `docs/build-windows.md` and the header comment of the file.
@@ -124,7 +124,7 @@ Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks coverin
 
 - `linux`: Ubuntu 24.04, Qt 6 + WebKitGTK, builds, runs `core_tests`, packages `dist/webkit-browser-linux-*.tar.gz`.
 - `macos`: macOS runner, `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle.
-- `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed by that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin64` runtime and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
+- `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed by that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin` runtime (`bin64` on older trees) and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
 - `android`: Ubuntu runner, JDK 17 + Android SDK 35 + Gradle 8.7, builds the debug APK with the WPEView dependency.
 - `ios`: macOS runner, `xcodebuild` simulator build of the SwiftUI WKWebView app.
 

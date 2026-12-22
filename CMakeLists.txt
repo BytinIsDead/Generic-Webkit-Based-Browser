@@ -71,9 +71,10 @@ if(WIN32)
     # WinCairo is built from source from upstream https://github.com/WebKit/WebKit
     # (Tools/Scripts/build-webkit --release). Point WEBKIT_WINCAIRO_ROOT at the WebKit build output
     # directory (default layout: <WebKit>/WebKitBuild/Release). Current upstream WebKit copies the
-    # public C API headers to WebKit/Headers/WebKit/*.h; older trees used include/WebKit/*.h.
+    # public C API headers to WebKit/Headers/WebKit/*.h and puts DLLs in bin/ with import
+    # libraries in lib/; older trees used include/WebKit/*.h with bin64/ and lib64/.
     set(WEBKIT_WINCAIRO_ROOT "$ENV{WEBKIT_WINCAIRO_ROOT}" CACHE PATH
-        "WinCairo build output directory (contains WebKit/Headers/WebKit or include/WebKit and lib64/WebKit2.lib)")
+        "WinCairo build output directory (contains WebKit/Headers/WebKit or include/WebKit, and lib or lib64/WebKit2.lib)")
     set(WEBKIT_WINCAIRO_INCLUDE_DIR "" CACHE PATH "Directory that contains the WebKit/ header folder")
     set(WEBKIT_WINCAIRO_LIBRARY_DIR "" CACHE PATH "Directory that contains WebKit2.lib")
 
@@ -87,7 +88,9 @@ if(WIN32)
     find_library(WEBKIT_WINCAIRO_WEBKIT2_LIBRARY
         NAMES WebKit2 WebKit2CFLite
         HINTS "${WEBKIT_WINCAIRO_LIBRARY_DIR}" "${WEBKIT_WINCAIRO_ROOT}"
-              "${WEBKIT_WINCAIRO_ROOT}/lib64" "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/lib64")
+              "${WEBKIT_WINCAIRO_ROOT}/lib" "${WEBKIT_WINCAIRO_ROOT}/lib64"
+              "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/lib"
+              "${WEBKIT_WINCAIRO_ROOT}/WebKitBuild/Release/lib64")
     if(NOT WEBKIT_WINCAIRO_INCLUDE_DIR OR NOT WEBKIT_WINCAIRO_WEBKIT2_LIBRARY)
         message(FATAL_ERROR
             "WebKit WinCairo was not found.\n"

@@ -80,15 +80,15 @@ The WinCairo output directory (`C:\WebKit\WebKitBuild\Release`) contains:
 
 * `include\WebKit\*.h` (or `WebKit\*.h` directly in the output folder) — the C API headers
   (`WKView.h`, `WKPage.h`, `WKPageNavigationClient.h`, ...);
-* `lib64\WebKit2.lib` and `lib64\WebKit2CFLite.lib` — the import libraries of the WinCairo DLLs;
-* `bin64\*.dll` — WebKit, WebCore, JavaScriptCore, ICU, Cairo, ... runtime DLLs.
+* `lib\WebKit2.lib` (older trees: `lib64\WebKit2.lib`) — the import library of the WinCairo DLL;
+* `bin\*.dll` (older trees: `bin64\*.dll`) — WebKit, WebCore, JavaScriptCore, ICU, Cairo, ... runtime DLLs and helper processes.
 
 Current upstream WebKit (`main`) copies the public C API headers to
 `WebKit\Headers\WebKit\*.h` (the folder to pass as `WEBKIT_WINCAIRO_INCLUDE_DIR` is then
-`WebKitBuild\Release\WebKit\Headers`) and names the import library `lib64\WebKit2.lib`. It also
+`WebKitBuild\Release\WebKit\Headers`), puts the import library in `lib\WebKit2.lib` and
 emits helper processes `WebKitWebProcess.exe`, `WebKitNetworkProcess.exe` and
-`WebKitGPUProcess.exe` into `bin64`; copy the whole `bin64` folder next to the browser
-executable when packaging. Both layout variants are detected by CMake and
+`WebKitGPUProcess.exe` into `bin`; copy the whole `bin` folder next to the browser
+executable when packaging. Older trees used `lib64`/`bin64`; both layout variants are detected by CMake and
 `scripts/build-windows.ps1`.
 
 ## 2. Build WebKit Browser
@@ -113,11 +113,11 @@ The script:
    `WebKit2.lib` exist under `-WebKitBuildDir`;
 2. runs `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DWEBKIT_WINCAIRO_INCLUDE_DIR=... -DWEBKIT_WINCAIRO_LIBRARY_DIR=... -DCMAKE_PREFIX_PATH=<Qt6Dir>`;
 3. runs `cmake --build build-cmake --config Release`;
-4. copies the WinCairo runtime files from `bin64` next to `webkit-browser.exe`.
+4. copies the WinCairo runtime files from `bin` (or `bin64` on older trees) next to `webkit-browser.exe`.
 
 The result is `build-cmake\Release\webkit-browser.exe`. Run `windeployqt --release
 build-cmake\Release\webkit-browser.exe` once to copy the Qt DLLs and `platforms\qwindows.dll`
-next to the executable, or keep Qt's `bin` folder on `PATH`. The WinCairo `bin64` files must be
+next to the executable, or keep Qt's `bin` folder on `PATH`. The WinCairo `bin` files must be
 next to the exe or on `PATH`. The CI package (`ci/platforms/windows.sh`) does all of this
 automatically.
 
@@ -135,7 +135,7 @@ CMake variables:
 
 | Variable | Meaning |
 |---|---|
-| `WEBKIT_WINCAIRO_ROOT` | WinCairo build output directory (`WebKit\Headers\WebKit` or `include\WebKit`, and `lib64\WebKit2.lib`). |
+| `WEBKIT_WINCAIRO_ROOT` | WinCairo build output directory (`WebKit\Headers\WebKit` or `include\WebKit`, and `lib\WebKit2.lib`; older trees use `lib64` and `bin64`). |
 | `WEBKIT_WINCAIRO_INCLUDE_DIR` | Directory that contains the `WebKit` header folder (overrides detection). |
 | `WEBKIT_WINCAIRO_LIBRARY_DIR` | Directory that contains `WebKit2.lib` (overrides detection). |
 | `CMAKE_PREFIX_PATH` / `Qt6_DIR` | Qt 6 installation prefix. |

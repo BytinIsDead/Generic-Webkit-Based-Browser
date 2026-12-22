@@ -41,9 +41,33 @@ if [[ -n "${BUILD_CMD:-}" ]]; then
 fi
 
 winCairoDll() {
-    for sub in bin64 bin32; do
+    for sub in bin bin64 bin32; do
         if [[ -f "${WEBKIT_BUILD_DIR}/${sub}/WebKit2.dll" ]]; then
             echo "${WEBKIT_BUILD_DIR}/${sub}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+winCairoLibDir() {
+    for sub in lib lib64; do
+        if [[ -f "${WEBKIT_BUILD_DIR}/${sub}/WebKit2.lib" ]]; then
+            echo "${WEBKIT_BUILD_DIR}/${sub}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+winCairoIncludeDir() {
+    for sub in "WebKit/Headers" "include" "Include" ""; do
+        if [[ -f "${WEBKIT_BUILD_DIR}/${sub:+${sub}/}WebKit/WKBase.h" ]]; then
+            if [[ -n "${sub}" ]]; then
+                echo "${WEBKIT_BUILD_DIR}/${sub}"
+            else
+                echo "${WEBKIT_BUILD_DIR}"
+            fi
             return 0
         fi
     done
@@ -162,9 +186,11 @@ fi
 
 WEBKIT_BIN_DIR="$(winCairoDll || true)"
 if [[ -z "${WEBKIT_BIN_DIR}" ]]; then
-    echo "[windows] WinCairo build output not found in ${WEBKIT_BUILD_DIR} (expected bin64/WebKit2.dll or bin32/WebKit2.dll)" >&2
+    echo "[windows] WinCairo build output not found in ${WEBKIT_BUILD_DIR} (expected bin/WebKit2.dll; older trees used bin64/WebKit2.dll)" >&2
     exit 21
 fi
+WEBKIT_LIB_DIR="$(winCairoLibDir || true)"
+WEBKIT_INCLUDE_DIR="$(winCairoIncludeDir || true)"
 
 # ---------------------------------------------------------------------------
 # Step 2: build the browser against the WinCairo tree.
@@ -184,10 +210,12 @@ if [[ -f "${SRC}/scripts/build-windows.ps1" ]] && command -v pwsh >/dev/null 2>&
 fi
 if [[ "${BROWSER_BUILT}" != "1" ]]; then
     echo "[windows] configuring with CMake"
+    CMAKE_EXTRA=()
+    [[ -n "${WEBKIT_INCLUDE_DIR}" ]] && CMAKE_EXTRA+=("-DWEBKIT_WINCAIRO_INCLUDE_DIR=${WEBKIT_INCLUDE_DIR}")
+    [[ -n "${WEBKIT_LIB_DIR}" ]] && CMAKE_EXTRA+=("-DWEBKIT_WINCAIRO_LIBRARY_DIR=${WEBKIT_LIB_DIR}")
     cmake -S "${SRC}" -B "${BROWSER_BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
         -DWEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}" \
-        -DWEBKIT_WINCAIRO_INCLUDE_DIR="${WEBKIT_BUILD_DIR}/WebKit/Headers" \
-        -DWEBKIT_WINCAIRO_LIBRARY_DIR="${WEBKIT_BUILD_DIR}/lib64" \
+        "${CMAKE_EXTRA[@]}" \
         -DWB_BUILD_TESTS=ON
     cmake --build "${BROWSER_BUILD_DIR}" --config "${BUILD_TYPE}" --parallel "${JOBS}"
 fi

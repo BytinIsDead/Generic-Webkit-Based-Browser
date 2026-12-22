@@ -14,11 +14,12 @@
         perl Tools\Scripts\build-webkit --release  (long build; see ci/platforms/windows.sh)
 
     The build output lives under C:\WebKit\WebKitBuild\Release (set WEBKIT_WINCAIRO_ROOT to that
-    folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h
-    and the import library to lib64\WebKit2.lib; older trees used include\WebKit\*.h.
+    folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h,
+    the import library to lib\WebKit2.lib and the runtime DLLs/helper processes to bin\; older
+    trees used include\WebKit\*.h with lib64 and bin64.
 
 .PARAMETER WebKitBuildDir
-    The WinCairo build output directory (contains WebKit\Headers\WebKit and lib64\WebKit2.lib).
+    The WinCairo build output directory (contains WebKit\Headers\WebKit and lib\WebKit2.lib, or the older include\WebKit with lib64\WebKit2.lib).
     Defaults to $env:WEBKIT_WINCAIRO_ROOT or C:\WebKit\WebKitBuild\Release.
 
 .PARAMETER Qt6Dir
@@ -86,7 +87,7 @@ if (-not $IncludeDir) {
 
 $LibraryDir = ""
 $WebKit2Lib = ""
-foreach ($Candidate in @((Join-Path $WebKitBuildDir "lib64"), (Join-Path $WebKitBuildDir "lib"), $WebKitBuildDir)) {
+foreach ($Candidate in @((Join-Path $WebKitBuildDir "lib"), (Join-Path $WebKitBuildDir "lib64"), $WebKitBuildDir)) {
     foreach ($Name in @("WebKit2.lib", "WebKit2CFLite.lib")) {
         $Path = Join-Path $Candidate $Name
         if (Test-Path $Path) { $WebKit2Lib = $Path; $LibraryDir = $Candidate; break }
@@ -133,8 +134,12 @@ Write-Host "Run it from the repository root (resources are read from resources\)
 
 # The WebKit DLLs and Qt DLLs must be found at runtime. Copy the WinCairo runtime DLLs next to the exe
 # when they are not already on PATH.
-$DllDir = Join-Path $LibraryDir "..\bin64"
-if (Test-Path $DllDir) {
+$DllDir = $null
+foreach ($BinName in @("bin", "bin64", "bin32")) {
+    $CandidateDir = Join-Path (Split-Path -Parent $LibraryDir) $BinName
+    if (Test-Path (Join-Path $CandidateDir "WebKit2.dll")) { $DllDir = $CandidateDir; break }
+}
+if ($DllDir -and (Test-Path $DllDir)) {
     Get-ChildItem -Path $DllDir -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination (Split-Path -Parent $Binary) -Force
     }
