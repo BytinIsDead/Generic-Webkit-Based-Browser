@@ -124,8 +124,9 @@ The CMake build already produces an app bundle. For distribution:
   * Otherwise (or when the host uses the JavaScript bridge): the shared Manifest V2 engine runs
     the same way as on Linux — `chrome.*` shim (`resources/js/shim.js`) over the
     `window.webkit.messageHandlers.safariExt` message handler and injected content scripts.
-* **Developer extras.** Web Inspector can be enabled through the engine option
-  `developerExtras` (Preferences → Advanced/Privacy toggles in the shared settings).
+* **Developer extras.** The `developerExtras` engine option is honoured on Linux (WebKitGTK)
+  and Windows (WinCairo). WKWebView has no public API to enable developer extras, so macOS
+  leaves the option off.
 
 ## What is verified
 

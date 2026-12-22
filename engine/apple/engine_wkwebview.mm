@@ -379,7 +379,8 @@ WKWebViewEngine::WKWebViewEngine(const browser::EngineOptions& options)
         WKPreferences* preferences = webViewConfiguration_.preferences;
         preferences.javaScriptEnabled = options_.javaScript;
         preferences.javaScriptCanOpenWindowsAutomatically = !options_.blockPopups;
-        preferences.developerExtrasEnabled = options_.developerExtras;
+        // WKWebView has no public API to enable developer extras (Web Inspector); the option is
+        // honoured on Linux and Windows only.
         webViewConfiguration_.defaultWebpagePreferences.allowsContentJavaScript = options_.javaScript;
         webViewConfiguration_.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
 
