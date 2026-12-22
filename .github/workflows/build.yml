@@ -1,11 +1,17 @@
-name: Build (SSH runners + screen)
+name: Build
 
-# Long builds never run on the GitHub-hosted runner. Each job only orchestrates over SSH:
-#   this workflow -> ci/scripts/remote-build.sh -> ssh build host -> screen -dmS webkit-build-<platform> ...
-#                -> ci/scripts/poll-build.sh waits for the completion marker
-#                -> ci/scripts/fetch-artifacts.sh copies artifacts back -> upload-artifact.
-# Any build step longer than 30 minutes runs inside the detached GNU screen session on the
-# self-hosted runner, so it survives SSH disconnects and CI job restarts.
+# Two kinds of jobs:
+#   * linux   - builds, tests and packages the Linux app on a GitHub-hosted runner.
+#               This job needs no secrets or extra setup and runs on every push/PR.
+#   * remote  - optional matrix for the other platforms (macos, windows, android, ios,
+#               and linux on a build host). The GitHub-hosted job only orchestrates over SSH:
+#               this workflow -> ci/scripts/remote-build.sh -> ssh build host -> screen -dmS webkit-build-<platform>
+#                            -> ci/scripts/poll-build.sh waits for the completion marker
+#                            -> ci/scripts/fetch-artifacts.sh copies artifacts back -> upload-artifact.
+#               Any build step longer than 30 minutes runs inside the detached GNU screen session
+#               on the build host, so it survives SSH disconnects and CI job restarts.
+#               A remote job is skipped with a notice when SSH_PRIVATE_KEY or the platform's
+#               RUNNER_HOST_* variable is not configured (see ci/runner-setup.md).
 
 on:
   push:
@@ -19,11 +25,11 @@ on:
         required: false
         default: ''
       platform:
-        description: Platform to build (all, linux, macos, windows, android, ios)
+        description: Platforms to build (all, or a comma list of linux, macos, windows, android, ios)
         required: false
         default: all
       timeout_seconds:
-        description: Maximum time to wait for the remote build
+        description: Maximum time to wait for a remote build
         required: false
         default: '21600'
 
@@ -35,8 +41,6 @@ permissions:
   contents: read
 
 env:
-  # Shared SSH + runner settings. Host names come from repository variables, one per platform.
-  CI_SCRIPT_DIR: ci/scripts
   DEFAULT_TIMEOUT: ${{ github.event.inputs.timeout_seconds || '21600' }}
 
 jobs:
@@ -46,6 +50,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       ref: ${{ steps.matrix.outputs.ref }}
+      run_linux: ${{ steps.matrix.outputs.run_linux }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,13 +68,6 @@ jobs:
             git fetch --depth 1 origin "${ref}" || true
           fi
           all=(linux macos windows android ios)
-          declare -A labels=(
-            [linux]='["self-hosted","linux","webkit-ssh"]'
-            [macos]='["self-hosted","macos","webkit-ssh"]'
-            [windows]='["self-hosted","windows","webkit-ssh"]'
-            [android]='["self-hosted","linux","webkit-ssh"]'
-            [ios]='["self-hosted","macos","webkit-ssh"]'
-          )
           declare -A hosts=(
             [linux]='RUNNER_HOST_LINUX'
             [macos]='RUNNER_HOST_MACOS'
@@ -79,26 +77,72 @@ jobs:
           )
           items='[]'
           if [[ "${REQUESTED}" == "all" ]]; then selected=("${all[@]}"); else IFS=',' read -r -a selected <<< "${REQUESTED}"; fi
+          run_linux=false
           for p in "${selected[@]}"; do
             p="${p// /}"
             [[ -n "${p}" ]] || continue
-            if [[ -z "${labels[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
-            sorted='false'
-            if [[ "${p}" != "ios" ]]; then sorted='true'; fi
-            items="$(jq -c --argjson items "${items}" --arg p "${p}" --argjson labels "${labels[$p]}" --arg hostvar "${hosts[$p]}" --argjson sorted "${sorted}" \
-              '$items + [{platform: $p, labels: $labels, host_var: $hostvar, needs_apple_tools: $sorted}]' <<< '{}')"
+            if [[ -z "${hosts[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
+            if [[ "${p}" == "linux" ]]; then run_linux=true; fi
+            items="$(jq -c --argjson items "${items}" --arg p "${p}" --arg hostvar "${hosts[$p]}" \
+              '$items + [{platform: $p, host_var: $hostvar}]' <<< '{}')"
           done
           echo "matrix={\"include\":${items}}" >> "${GITHUB_OUTPUT}"
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
-          printf 'Platforms: %s\n' "${selected[*]}"
+          echo "run_linux=${run_linux}" >> "${GITHUB_OUTPUT}"
+          printf 'Platforms: %s (linux build on GitHub runner: %s)\n' "${selected[*]}" "${run_linux}"
 
-  build:
-    name: Build ${{ matrix.platform }} (remote, screen)
+  linux:
+    name: Linux build + tests (GitHub-hosted)
     needs: select
-    runs-on: ${{ matrix.labels }}
+    if: needs.select.outputs.run_linux == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config python3 \
+            qt6-base-dev libwebkit2gtk-4.1-dev libx11-dev libgl1-mesa-dev
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release bash scripts/build-linux.sh
+
+      - name: Run core tests
+        shell: bash
+        run: ./build-cmake/core_tests
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" bash scripts/package-linux.sh --no-build
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: webkit-browser-linux-${{ github.run_id }}
+          path: dist/webkit-browser-linux-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  remote:
+    name: Remote ${{ matrix.platform }} (SSH + screen)
+    needs: select
+    runs-on: ubuntu-latest
     # The remote build may take hours (WebKit WinCairo, Android WPE). The GitHub job only
     # polls, so give it a generous timeout; the remote side enforces its own timeout too.
-    timeout-minutes: 360
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -113,16 +157,35 @@ jobs:
             scripts
           sparse-checkout-cone-mode: false
 
+      - name: Check SSH configuration
+        id: config
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST_VAR: ${{ matrix.host_var }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          SSH_USER: ${{ vars.RUNNER_USER || 'builder' }}
+        run: |
+          set -euo pipefail
+          host="${!HOST_VAR:-}"
+          if [[ -z "${SSH_PRIVATE_KEY}" || -z "${host}" ]]; then
+            if [[ -z "${SSH_PRIVATE_KEY}" ]]; then missing="secret SSH_PRIVATE_KEY"; else missing="variable ${HOST_VAR}"; fi
+            echo "::notice::Remote ${MATRIX_PLATFORM} build skipped: ${missing} is not set. See ci/runner-setup.md."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+            echo "host=${host}" >> "${GITHUB_OUTPUT}"
+            echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
+          fi
+
       - name: Configure SSH key
+        if: steps.config.outputs.skip != 'true'
         shell: bash
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if [[ -z "${SSH_PRIVATE_KEY}" ]]; then
-            echo "::error::Secret SSH_PRIVATE_KEY is not set. See ci/runner-setup.md"; exit 1
-          fi
           install -d -m 700 "${HOME}/.ssh"
           printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
           chmod 600 "${HOME}/.ssh/id_ci"
@@ -134,31 +197,13 @@ jobs:
           fi
           echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
 
-      - name: Resolve runner host
-        id: host
-        shell: bash
-        env:
-          HOST_VAR: ${{ matrix.host_var }}
-          SSH_USER: ${{ vars.RUNNER_USER || 'builder' }}
-        run: |
-          set -euo pipefail
-          host="${!HOST_VAR:-}"
-          if [[ -z "${host}" ]]; then
-            echo "::warning::Repository variable ${HOST_VAR} is not set; skipping ${MATRIX_PLATFORM:-${{ matrix.platform }}}"
-            echo "skip=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "host=${host}" >> "${GITHUB_OUTPUT}"
-            echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
-          fi
-
       - name: Trigger remote build inside screen
         id: trigger
-        if: steps.host.outputs.skip != 'true'
+        if: steps.config.outputs.skip != 'true'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          RUNNER_HOST: ${{ steps.config.outputs.host }}
           REF: ${{ needs.select.outputs.ref }}
         run: |
           set -euo pipefail
@@ -171,11 +216,11 @@ jobs:
           echo "workdir=${wd}" >> "${GITHUB_OUTPUT}"
 
       - name: Poll for completion marker
-        if: steps.host.outputs.skip != 'true'
+        if: steps.config.outputs.skip != 'true'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          RUNNER_HOST: ${{ steps.config.outputs.host }}
           RUN_ID: ${{ steps.trigger.outputs.run_id }}
           WORKDIR: ${{ steps.trigger.outputs.workdir }}
         run: |
@@ -186,11 +231,11 @@ jobs:
             --local-log "artifacts/${PLATFORM}/${RUN_ID}.log"
 
       - name: Fetch artifacts
-        if: always() && steps.host.outputs.skip != 'true' && steps.trigger.outputs.run_id != ''
+        if: always() && steps.config.outputs.skip != 'true' && steps.trigger.outputs.run_id != ''
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-          RUNNER_HOST: ${{ steps.host.outputs.host }}
+          RUNNER_HOST: ${{ steps.config.outputs.host }}
           RUN_ID: ${{ steps.trigger.outputs.run_id }}
           WORKDIR: ${{ steps.trigger.outputs.workdir }}
         run: |

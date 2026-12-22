@@ -135,5 +135,8 @@ Notes:
 * `remote-build.sh` replaces `<workdir>/src` with a fresh export of the requested ref
   (`git archive`), so generated files and previous edits never leak between runs.
   Build trees under `<workdir>/build` are incremental.
-* GitHub Actions matrix jobs run on labels `self-hosted, <os>, webkit-ssh` and only call
-  the scripts; if a host variable is missing the job warns and skips that platform.
+* The GitHub Actions jobs run on GitHub-hosted `ubuntu-latest` runners and only call
+  the scripts over SSH; no self-hosted GitHub runner is required. The `linux` job builds,
+  tests and packages the Linux app directly on the GitHub-hosted runner. Remote jobs are
+  skipped with a notice when `SSH_PRIVATE_KEY` or the platform's `RUNNER_HOST_*` variable
+  is not set.

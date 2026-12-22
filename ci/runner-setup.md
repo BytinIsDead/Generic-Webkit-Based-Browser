@@ -102,7 +102,7 @@ Store the host names (and optional user) as repository **variables**:
 | `RUNNER_HOST_IOS` | SSH host name or IP of the macOS host used for iOS archives |
 | `RUNNER_USER` | SSH user name (default `builder`) |
 
-The private key is written to `~/.ssh/id_ci` in the job workspace runner with mode 600.
+The private key is written to `~/.ssh/id_ci` on the GitHub-hosted job runner with mode 600.
 If `SSH_KNOWN_HOSTS` is empty the scripts use `StrictHostKeyChecking=accept-new` on the
 first connection.
 
@@ -119,9 +119,9 @@ Host wb-linux
 ```
 
 Firewall: allow TCP/22 (or your custom `REMOTE_SSH_PORT`) from the internet or from your
-CI network to the build hosts only. If GitHub-hosted runners must reach the host, GitHub's
-published runner IP ranges can be allow-listed, or use a self-hosted SSH runner inside
-your network (the workflows use labels `self-hosted, <os>, webkit-ssh`).
+CI network to the build hosts only. The workflows run their orchestration jobs on
+GitHub-hosted `ubuntu-latest` runners, so allow GitHub's published runner IP ranges (or
+reach the hosts through a VPN / jump host). No self-hosted GitHub runner is needed.
 
 ## 3. Runner directory layout
 

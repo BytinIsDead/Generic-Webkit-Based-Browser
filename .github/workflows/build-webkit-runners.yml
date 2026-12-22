@@ -1,11 +1,13 @@
-name: Build WebKit from source (self-hosted SSH + screen)
+name: Build WebKit from source (SSH hosts + screen)
 
 # Dedicated workflow for the two long WebKit-from-source builds:
-#   * windows: WebKit WinCairo port (Tools/Scripts/build-webkit --wincairo --release)
-#   * android: WPE WebKit Android dependencies, if rebuilt from source on the runner
+#   * windows-wincairo: WebKit WinCairo port (Tools/Scripts/build-webkit --wincairo --release)
+#   * android-wpe: WPE WebKit Android sources, if rebuilt from source on the runner
 # Both can take hours. They ALWAYS run inside a detached GNU screen session on the
-# build host (screen is mandatory for any step over 30 minutes). The runner only
-# starts the session, polls the marker and downloads the artifacts.
+# SSH build host (screen is mandatory for any step over 30 minutes). The GitHub-hosted
+# job only starts the session, polls the marker and downloads the artifacts.
+# It is skipped with a notice when SSH_PRIVATE_KEY or the platform's RUNNER_HOST_*
+# variable is not configured (see ci/runner-setup.md).
 
 on:
   workflow_dispatch:
@@ -25,7 +27,7 @@ on:
       timeout_seconds:
         description: 'Maximum seconds to wait'
         required: false
-        default: '28800'
+        default: '21000'
 
 concurrency:
   group: build-webkit-${{ github.event.inputs.target }}
@@ -37,8 +39,8 @@ permissions:
 jobs:
   webkit:
     name: WebKit source build (${{ github.event.inputs.target }})
-    runs-on: [self-hosted, linux, webkit-ssh]
-    timeout-minutes: 540
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
     env:
       TARGET: ${{ github.event.inputs.target }}
       WEBKIT_REF: ${{ github.event.inputs.ref }}
@@ -49,20 +51,6 @@ jobs:
           ref: ${{ github.event.inputs.project_ref || 'main' }}
           sparse-checkout: ci
           sparse-checkout-cone-mode: false
-
-      - name: Configure SSH key
-        shell: bash
-        env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          [[ -n "${SSH_PRIVATE_KEY}" ]] || { echo "::error::Secret SSH_PRIVATE_KEY is not set"; exit 1; }
-          install -d -m 700 "${HOME}/.ssh"
-          printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
-          chmod 600 "${HOME}/.ssh/id_ci"
-          [[ -n "${SSH_KNOWN_HOSTS}" ]] && printf '%s\n' "${SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
-          echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
 
       - name: Resolve host and build command
         id: cfg
@@ -85,7 +73,6 @@ jobs:
           else
             echo "::error::Unknown target ${TARGET}"; exit 1
           fi
-          if [[ -z "${host}" ]]; then echo "::error::Runner host variable for ${platform} is not set"; exit 1; fi
           echo "host=${host}" >> "${GITHUB_OUTPUT}"
           echo "platform=${platform}" >> "${GITHUB_OUTPUT}"
           {
@@ -95,13 +82,50 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "REMOTE_USER=${SSH_USER}" >> "${GITHUB_ENV}"
 
+      - name: Check SSH configuration
+        id: config
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST: ${{ steps.cfg.outputs.host }}
+          PLATFORM: ${{ steps.cfg.outputs.platform }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SSH_PRIVATE_KEY}" || -z "${HOST}" ]]; then
+            if [[ -z "${SSH_PRIVATE_KEY}" ]]; then missing="secret SSH_PRIVATE_KEY"; else missing="RUNNER_HOST_${PLATFORM^^}"; fi
+            echo "::notice::WebKit source build skipped: ${missing} is not set. See ci/runner-setup.md."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Configure SSH key
+        if: steps.config.outputs.skip != 'true'
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "${HOME}/.ssh"
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ci"
+          chmod 600 "${HOME}/.ssh/id_ci"
+          if [[ -n "${SSH_KNOWN_HOSTS}" ]]; then
+            printf '%s\n' "${SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+            chmod 644 "${HOME}/.ssh/known_hosts"
+          else
+            : > "${HOME}/.ssh/known_hosts"
+          fi
+          echo "REMOTE_SSH_KEY=${HOME}/.ssh/id_ci" >> "${GITHUB_ENV}"
+
       - name: Start screen build / poll
+        if: steps.config.outputs.skip != 'true'
         shell: bash
         env:
           RUNNER_HOST: ${{ steps.cfg.outputs.host }}
           PLATFORM: ${{ steps.cfg.outputs.platform }}
           BUILD_CMD: ${{ steps.cfg.outputs.build_cmd }}
-          TIMEOUT: ${{ github.event.inputs.timeout_seconds || '28800' }}
+          TIMEOUT: ${{ github.event.inputs.timeout_seconds || '21000' }}
         run: |
           set -euo pipefail
           chmod +x ci/scripts/*.sh
@@ -110,12 +134,16 @@ jobs:
           rid="$(printf '%s\n' "${info}" | sed -n 's/^run_id=//p')"
           wd="$(printf '%s\n' "${info}" | sed -n 's/^workdir=//p')"
           mkdir -p "artifacts/${PLATFORM}"
+          set +e
           ci/scripts/poll-build.sh "${RUNNER_HOST}" "${wd}" "${rid}" --timeout "${TIMEOUT}" \
             --local-log "artifacts/${PLATFORM}/${rid}.log"
+          code=$?
+          set -e
           ci/scripts/fetch-artifacts.sh "${RUNNER_HOST}" "${wd}" "${PLATFORM}" --run-id "${rid}" || true
+          exit "${code}"
 
       - name: Upload WebKit artifacts
-        if: always()
+        if: always() && steps.config.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: webkit-${{ github.event.inputs.target }}-${{ github.run_id }}

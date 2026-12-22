@@ -118,13 +118,15 @@ Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks coverin
 
 ## CI: SSH runners + `screen`
 
-Long builds (WebKit WinCairo from source, WPE/GTK from source, Android/iOS builds) exceed hosted-CI limits. The CI job only orchestrates over SSH:
+The `linux` job in `.github/workflows/build.yml` runs on a GitHub-hosted Ubuntu runner: it installs Qt 6 + WebKitGTK, builds, runs `core_tests`, packages the tar.gz and uploads it as an artifact. It needs no secrets or extra setup.
+
+Long builds (WebKit WinCairo from source, WPE/GTK from source, Android/iOS builds) exceed hosted-CI limits. Those jobs run on GitHub-hosted runners too, but only orchestrate over SSH to your own build hosts:
 
 1. `ci/scripts/remote-build.sh <host> <platform>` syncs the source and starts `screen -dmS webkit-build-<platform>-<run-id> ci/scripts/screen-run.sh ...`.
 2. `ci/scripts/poll-build.sh` streams the remote log and waits for the `.done` marker (exit code) written by `screen-run.sh`.
 3. `ci/scripts/fetch-artifacts.sh` copies artifacts back.
 
-`screen` is mandatory for every build step over 30 minutes. See `ci/runner-setup.md` (SSH keys, `authorized_keys`, `screen` install, toolchains, runner directories), `ci/README.md` and `.github/workflows/build.yml`.
+`screen` is mandatory for every build step over 30 minutes. A remote job is skipped with a notice when `SSH_PRIVATE_KEY` or the platform's `RUNNER_HOST_*` variable is not set. See `ci/runner-setup.md` (SSH keys, `authorized_keys`, `screen` install, toolchains, runner directories), `ci/README.md` and `.github/workflows/build.yml`.
 
 ## Verification status
 
