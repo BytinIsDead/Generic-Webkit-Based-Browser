@@ -10,8 +10,11 @@ name: Build
 #   android - Ubuntu: Gradle + Android SDK, WPEView APK
 # macOS and iOS CI jobs are TEMPORARILY DISABLED. Their source code, local build scripts
 # (scripts/build-macos.sh, ci/platforms/macos.sh, ci/platforms/ios.sh) and docs stay in the repo.
-# The WinCairo build on Windows is the longest job; its WebKit build tree is cached
-# between runs so later builds are incremental.
+# The WinCairo build on Windows is the longest job; its WebKit checkout and Release build
+# tree are cached between runs. Each run restores the newest cached tree (the key includes the
+# resolved upstream WebKit commit, restore-keys fall back to the previous commit), pulls the
+# new upstream revision into that checkout with git and lets build-webkit rebuild incrementally.
+# The cache is also saved when the build fails, so a failed WebKit build resumes where it stopped.
 
 on:
   push:
@@ -186,6 +189,12 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
           echo "Upstream WebKit ${WEBKIT_REF} is ${sha}"
 
+      # Rolling incremental cache. Completed builds use "...-<sha>-done" and failed builds
+      # save their partial tree as "...-<sha>-wip-<run_id>" (one save per run). An exact
+      # hit means this WebKit commit already has a completed build; otherwise restore-keys
+      # restore the newest cached checkout/build tree (completed or partial, any commit)
+      # and ci/platforms/windows.sh pulls the new revision into it with git. The legacy
+      # "wincairo-v3-<os>-<sha>" keys still match the prefix.
       - name: Restore WebKit WinCairo cache
         id: webkit-cache
         uses: actions/cache/restore@v4
@@ -194,7 +203,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
           restore-keys: |
             wincairo-v3-${{ runner.os }}-
 
@@ -217,6 +226,7 @@ jobs:
           git config --global core.autocrlf input
 
       - name: Build WinCairo and WebKit Browser
+        id: wincairo_build
         shell: bash
         env:
           SRC: ${{ github.workspace }}
@@ -259,10 +269,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # Save the WebKit tree even when the browser build above fails, so the next run is
-      # incremental instead of a full WinCairo rebuild. Cache errors must not fail a green job.
-      - name: Save WebKit WinCairo cache
-        if: always() && steps.webkit-cache.outputs.cache-hit != 'true'
+      # Save the WebKit tree after a successful job under a "-done" key, so a retry that
+      # finishes a partially cached commit always persists its completed tree.
+      - name: Save WinCairo cache (completed)
+        if: success() && steps.webkit-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -270,7 +280,22 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+
+      # Also save a failed run's tree under a per-run "-wip" key: a failed WebKit compile
+      # still leaves a nearly complete build tree, and the next run restores the newest
+      # cache by prefix, pulls the upstream update with git and continues incrementally.
+      # Cache errors must not fail a green job.
+      - name: Save WinCairo cache (partial)
+        if: failure() && steps.wincairo_build.outcome == 'failure' && steps.webkit-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
 
   android:
     name: Android build (WPEView)

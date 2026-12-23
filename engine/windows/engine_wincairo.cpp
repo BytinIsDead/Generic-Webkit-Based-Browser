@@ -614,11 +614,15 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
         if (shared) {
             WKRetain(shared);
             dataStore_.adopt(shared);
-        } else {
-            dataStore_.adopt(WKWebsiteDataStoreGetDefaultDataStore());
         }
-    } else {
-        dataStore_.adopt(WKWebsiteDataStoreGetDefaultDataStore());
+    }
+    if (!dataStore_) {
+        // WKWebsiteDataStoreGetDefaultDataStore() returns a +0 reference; retain it for WkPtr.
+        WKWebsiteDataStoreRef defaultStore = WKWebsiteDataStoreGetDefaultDataStore();
+        if (defaultStore) {
+            WKRetain(defaultStore);
+            dataStore_.adopt(defaultStore);
+        }
     }
     if (options_.blockCrossSiteTracking && dataStore_)
         WKWebsiteDataStoreSetResourceLoadStatisticsEnabled(dataStore_.get(), true);

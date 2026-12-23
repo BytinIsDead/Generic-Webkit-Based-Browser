@@ -3,6 +3,11 @@
 # windows-2022 runners with Visual Studio 2022 + LLVM 20). It builds the WebKit Windows port (WinCairo) from the
 # upstream WebKit repository and then builds WebKit Browser against it.
 #
+# The WebKit checkout and WebKitBuild/Release are meant to be kept between runs (the CI
+# workflow caches them). Each run fetches the requested upstream revision into that checkout
+# with git and rebuilds incrementally; build-webkit is skipped when the checkout, flags and
+# local upstream patches are unchanged since the last successful build.
+#
 # Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE, BUILD_CMD.
 # Optional:
 #   WEBKIT_SRC        path to the WebKit checkout (default: ${WORKDIR}/webkit)
@@ -11,8 +16,8 @@
 #   WEBKIT_REPO_URL   upstream WebKit repository (default: https://github.com/WebKit/WebKit.git)
 #   WEBKIT_REF        upstream WebKit ref to build (default: main)
 #   WEBKIT_SHA        exact upstream commit to check out (optional; overrides WEBKIT_REF)
-#   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build
-#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release)
+#   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build without updating WebKit
+#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions)
 
 set -euo pipefail
 
@@ -74,30 +79,64 @@ winCairoIncludeDir() {
     return 1
 }
 
-# ---------------------------------------------------------------------------
-# Step 1: upstream WebKit Windows port (WinCairo), built from source.
-# Skipped automatically when a usable build is already present, or when
-# SKIP_WEBKIT_BUILD=1. This step can take hours.
-# ---------------------------------------------------------------------------
-if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
-    command -v git >/dev/null || { echo "git is required to fetch WebKit" >&2; exit 20; }
+# One-line compatibility fixes for the upstream WebKit checkout, applied after every
+# update. Each replacement only runs while the old upstream text is present, so it is safe
+# with newer upstream revisions (and skips itself once upstream has the fix).
+applyUpstreamPatches() {
+    local contentRuleList="${WEBKIT_SRC}/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp"
+    if [[ -f "${contentRuleList}" ]] && grep -qF 'WebKit::NetworkCache::Data(sourceJSON.span8())' "${contentRuleList}"; then
+        # Upstream WebKit main (Dec 2026) does not compile with ENABLE_CONTENT_EXTENSIONS on
+        # WinCairo: Data(std::span<const Latin1Character>) is an ambiguous conversion for the
+        # NetworkCache::Data constructors used with USE(CURL) under clang-cl. Pass the 8-bit
+        # span through asBytes() like the 16-bit branch next to it already does.
+        echo "[windows] applying upstream compile fix: APIContentRuleListStore.cpp (asBytes for span8)"
+        sed -i 's/WebKit::NetworkCache::Data(sourceJSON\.span8())/WebKit::NetworkCache::Data(asBytes(sourceJSON.span8()))/g' "${contentRuleList}"
+    fi
+}
+
+# Pull the requested upstream revision into the (possibly cached) checkout with git.
+# Fetch + reset --hard is used instead of "git pull --ff-only" because a depth-1 clone has
+# no connected history to fast-forward. reset --hard only rewrites files that changed
+# upstream, so ninja/make rebuild just those files on the next build-webkit run.
+updateWebKitCheckout() {
     if [[ ! -d "${WEBKIT_SRC}/.git" ]]; then
         echo "[windows] cloning upstream WebKit into ${WEBKIT_SRC} (shallow, this is large)"
         mkdir -p "$(dirname "${WEBKIT_SRC}")"
         git clone --depth 1 --branch "${WEBKIT_REF}" "${WEBKIT_REPO_URL}" "${WEBKIT_SRC}"
     fi
-    if [[ -n "${WEBKIT_SHA}" ]]; then
-        echo "[windows] checking out upstream WebKit commit ${WEBKIT_SHA}"
-        if ! git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_SHA}"; then
+    local current want
+    current="$(git -C "${WEBKIT_SRC}" rev-parse HEAD 2>/dev/null || true)"
+    want="${WEBKIT_SHA:-}"
+    if [[ -n "${want}" && "${current}" == "${want}" ]]; then
+        echo "[windows] upstream WebKit checkout is current (${current:0:12})"
+        return 0
+    fi
+    echo "[windows] pulling upstream WebKit updates (${current:0:12} -> ${want:-${WEBKIT_REF}})"
+    if [[ -n "${want}" ]]; then
+        if ! git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${want}"; then
             echo "[windows] commit fetch failed; fetching ${WEBKIT_REF}"
             git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
         fi
-        git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
     else
-        echo "[windows] updating existing upstream WebKit checkout"
         git -C "${WEBKIT_SRC}" fetch --depth 1 origin "${WEBKIT_REF}"
-        git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
     fi
+    git -C "${WEBKIT_SRC}" reset --hard FETCH_HEAD
+    echo "[windows] upstream WebKit is now $(git -C "${WEBKIT_SRC}" rev-parse --short HEAD)"
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: upstream WebKit Windows port (WinCairo), built from source.
+# The checkout and build tree are reusable between runs: update the checkout with git,
+# apply compatibility patches and let build-webkit rebuild incrementally. The build is
+# skipped when SKIP_WEBKIT_BUILD=1, or when WebKit2.dll exists and the marker matches
+# (same revision, flags and patches). A cold build can take hours.
+# ---------------------------------------------------------------------------
+if [[ "${SKIP_WEBKIT_BUILD:-0}" == "1" ]]; then
+    echo "[windows] SKIP_WEBKIT_BUILD=1: using existing WinCairo build in ${WEBKIT_BUILD_DIR}"
+else
+    command -v git >/dev/null || { echo "git is required to fetch WebKit" >&2; exit 20; }
+    updateWebKitCheckout
+    applyUpstreamPatches
 
     BUILD_ARGS="${WEBKIT_ARGS}"
     if [[ -z "${BUILD_ARGS}" ]]; then
@@ -106,6 +145,7 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
         # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner): they are not needed
         # for the browser, and BitVector.cpp in TestWebKitAPI does not compile with the
         # current Windows SDK, which defines "small" as a macro in rpcndr.h.
+        # ENABLE_CONTENT_EXTENSIONS compiles WebKit content blockers for the browser's ad blocker.
         TEST_ARGS="--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON"
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
             BUILD_ARGS="--wincairo --release ${TEST_ARGS}"
@@ -114,87 +154,99 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
         fi
     fi
 
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MINGW*|MSYS*|CYGWIN*)
-            # vcpkg is required by upstream build-webkit on Windows (VCPKG_ROOT).
-            VCPKG_DIR=""
-            for d in "${VCPKG_ROOT:-}" "${VCPKG_INSTALLATION_ROOT:-}" "/c/vcpkg" "C:/vcpkg"; do
-                [[ -n "$d" ]] || continue
-                if [[ -f "$d/scripts/buildsystems/vcpkg.cmake" ]] && { [[ -f "$d/vcpkg.exe" ]] || [[ -x "$d/vcpkg" ]]; }; then
-                    VCPKG_DIR="$d"
-                    break
-                fi
-            done
-            if [[ -z "${VCPKG_DIR}" ]]; then
-                echo "[windows] vcpkg not found; bootstrapping C:/vcpkg"
-                if [[ ! -d "C:/vcpkg/.git" ]]; then
-                    git clone --depth 1 https://github.com/microsoft/vcpkg.git C:/vcpkg
-                fi
-                (cd "C:/vcpkg" && cmd //c "bootstrap-vcpkg.bat -disableMetrics")
-                VCPKG_DIR="C:/vcpkg"
-            fi
-            export VCPKG_ROOT="${VCPKG_DIR}"
-            echo "[windows] VCPKG_ROOT=${VCPKG_ROOT}"
+    CONTENT_RULE_LIST="${WEBKIT_SRC}/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp"
+    PATCH_ID="none"
+    if [[ -f "${CONTENT_RULE_LIST}" ]]; then
+        PATCH_ID="$(cksum "${CONTENT_RULE_LIST}" 2>/dev/null | awk '{print $1 "-" $2}')"
+    fi
+    BUILD_ID="$(git -C "${WEBKIT_SRC}" rev-parse HEAD)|${BUILD_ARGS}|${PATCH_ID}"
+    BUILD_MARKER="${WEBKIT_BUILD_DIR}/.gwb-webkit-build-id"
 
-            # Load the MSVC environment (Windows SDK + MSVC headers/libs) for clang-cl.
-            VSW=""
-            for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
-                [[ -f "$cand" ]] && VSW="$cand" && break
-            done
-            if [[ -n "${VSW}" ]]; then
-                VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
-                if [[ -n "${VSPATH}" ]]; then
-                    VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
-                    VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
-                    VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
-                    if [[ -f "${VCVARS}" ]]; then
-                        echo "[windows] loading MSVC environment from ${VCVARS_W}"
-                        while IFS='=' read -r key val; do
-                            # cmd set includes names bash cannot export, e.g. ProgramFiles(x86).
-                            [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-                            export "${key}=${val}"
-                        done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
-                        # vcvars sets PATH as a Windows semicolon list, exported as "Path".
-                        # Convert it back to a POSIX PATH so bash can find commands; MSYS
-                        # converts it for native tools again.
-                        _win_path="${Path:-${PATH:-}}"
-                        PATH=""
-                        IFS=';' read -r -a _entries <<< "${_win_path}"
-                        for entry in "${_entries[@]}"; do
-                            [[ -n "${entry}" ]] || continue
-                            posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
-                            PATH="${PATH:+${PATH}:}${posix_entry}"
-                        done
-                        unset Path 2>/dev/null || true
-                        export PATH
-                    else
-                        echo "[windows] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
+    if [[ -n "$(winCairoDll || true)" && -f "${BUILD_MARKER}" && "$(cat "${BUILD_MARKER}" 2>/dev/null || true)" == "${BUILD_ID}" ]]; then
+        echo "[windows] WinCairo build is up to date (${BUILD_ID%%|*}); skipping build-webkit"
+    else
+        case "$(uname -s 2>/dev/null || echo unknown)" in
+            MINGW*|MSYS*|CYGWIN*)
+                # vcpkg is required by upstream build-webkit on Windows (VCPKG_ROOT).
+                VCPKG_DIR=""
+                for d in "${VCPKG_ROOT:-}" "${VCPKG_INSTALLATION_ROOT:-}" "/c/vcpkg" "C:/vcpkg"; do
+                    [[ -n "$d" ]] || continue
+                    if [[ -f "$d/scripts/buildsystems/vcpkg.cmake" ]] && { [[ -f "$d/vcpkg.exe" ]] || [[ -x "$d/vcpkg" ]]; }; then
+                        VCPKG_DIR="$d"
+                        break
+                    fi
+                done
+                if [[ -z "${VCPKG_DIR}" ]]; then
+                    echo "[windows] vcpkg not found; bootstrapping C:/vcpkg"
+                    if [[ ! -d "C:/vcpkg/.git" ]]; then
+                        git clone --depth 1 https://github.com/microsoft/vcpkg.git C:/vcpkg
+                    fi
+                    (cd "C:/vcpkg" && cmd //c "bootstrap-vcpkg.bat -disableMetrics")
+                    VCPKG_DIR="C:/vcpkg"
+                fi
+                export VCPKG_ROOT="${VCPKG_DIR}"
+                echo "[windows] VCPKG_ROOT=${VCPKG_ROOT}"
+
+                # Load the MSVC environment (Windows SDK + MSVC headers/libs) for clang-cl.
+                VSW=""
+                for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+                    [[ -f "$cand" ]] && VSW="$cand" && break
+                done
+                if [[ -n "${VSW}" ]]; then
+                    VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+                    if [[ -n "${VSPATH}" ]]; then
+                        VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
+                        VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
+                        VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
+                        if [[ -f "${VCVARS}" ]]; then
+                            echo "[windows] loading MSVC environment from ${VCVARS_W}"
+                            while IFS='=' read -r key val; do
+                                # cmd set includes names bash cannot export, e.g. ProgramFiles(x86).
+                                [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+                                export "${key}=${val}"
+                            done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                            # vcvars sets PATH as a Windows semicolon list, exported as "Path".
+                            # Convert it back to a POSIX PATH so bash can find commands; MSYS
+                            # converts it for native tools again.
+                            _win_path="${Path:-${PATH:-}}"
+                            PATH=""
+                            IFS=';' read -r -a _entries <<< "${_win_path}"
+                            for entry in "${_entries[@]}"; do
+                                [[ -n "${entry}" ]] || continue
+                                posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
+                                PATH="${PATH:+${PATH}:}${posix_entry}"
+                            done
+                            unset Path 2>/dev/null || true
+                            export PATH
+                        else
+                            echo "[windows] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
+                        fi
                     fi
                 fi
-            fi
 
-            # Upstream Windows docs put XAMPP's Perl and Apache first and LLVM (clang-cl) on PATH.
-            for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
-                [[ -d "$d" ]] && export PATH="$d:${PATH}"
-            done
-            export PATH
-            # Upstream WebKit dropped MSVC and requires clang-cl on Windows.
-            export CC=clang-cl
-            export CXX=clang-cl
-            echo "[windows] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
-            echo "[windows] clang-cl: $(command -v clang-cl || echo 'not found')"
-            if command -v clang-cl >/dev/null 2>&1; then
-                echo "[windows] clang-cl version: $(clang-cl --version 2>/dev/null | head -n 1 || true)"
-            fi
-            ;;
-    esac
+                # Upstream Windows docs put XAMPP's Perl and Apache first and LLVM (clang-cl) on PATH.
+                for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
+                    [[ -d "$d" ]] && export PATH="$d:${PATH}"
+                done
+                export PATH
+                # Upstream WebKit dropped MSVC and requires clang-cl on Windows.
+                export CC=clang-cl
+                export CXX=clang-cl
+                echo "[windows] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
+                echo "[windows] clang-cl: $(command -v clang-cl || echo 'not found')"
+                if command -v clang-cl >/dev/null 2>&1; then
+                    echo "[windows] clang-cl version: $(clang-cl --version 2>/dev/null | head -n 1 || true)"
+                fi
+                ;;
+        esac
 
-    echo "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- this can take hours"
-    (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
-    # The browser links against Qt's MSVC libraries; let CMake pick the default MSVC compiler.
-    unset CC CXX
-else
-    echo "[windows] using existing WinCairo build in ${WEBKIT_BUILD_DIR}"
+        echo "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- incremental when a previous build tree exists, a cold build can take hours"
+        (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
+        # The browser links against Qt's MSVC libraries; let CMake pick the default MSVC compiler.
+        unset CC CXX
+        mkdir -p "${WEBKIT_BUILD_DIR}" 2>/dev/null || true
+        printf '%s\n' "${BUILD_ID}" > "${BUILD_MARKER}" 2>/dev/null || true
+    fi
 fi
 
 WEBKIT_BIN_DIR="$(winCairoDll || true)"

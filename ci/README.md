@@ -77,8 +77,31 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `BUILD_TYPE` | `Release` (`Debug` on Android) | `ci/platforms/*` |
 | `BUILD_ARGS` | (unset) | `ci/platforms/*` (extra cmake/gradle/xcodebuild args) |
 | `JOBS` | CPU count | `ci/platforms/*` |
-| `SKIP_WEBKIT_BUILD` | `0` | `windows.sh`: reuse existing WinCairo build |
+| `SKIP_WEBKIT_BUILD` | `0` | `windows.sh`/`windows.ps1`: reuse existing WinCairo build without updating WebKit |
 | `WEBKIT_SRC`, `WEBKIT_BUILD_DIR`, `WEBKIT_LIBRARIES` | under `<workdir>` | Windows WinCairo build |
+| `WEBKIT_REF`, `WEBKIT_SHA` | `main`, (unset) | `windows.sh`/`windows.ps1`: upstream WebKit revision fetched into the checkout with git |
+
+## Incremental Windows builds and caching
+
+The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between runs:
+
+* `ci/platforms/windows.sh` (and `ci/platforms/windows.ps1`) fetches the requested upstream
+  revision into the existing checkout with `git fetch --depth 1` + `git reset --hard
+  FETCH_HEAD` (a depth-1 clone cannot use `git pull --ff-only`), applies the one-line
+  upstream compatibility fix for `ENABLE_CONTENT_EXTENSIONS` when needed, and runs
+  `build-webkit` only when the checkout, flags or patch state changed since the last
+  successful build. The marker is `WebKitBuild/Release/.gwb-webkit-build-id`.
+  `windows.ps1` defaults to the same build arguments as CI (`--release` with the API/layout
+  test tools off and `ENABLE_CONTENT_EXTENSIONS=ON`); set `WEBKIT_ARGS` to override them.
+* The Build workflow caches the checkout and Release tree with
+  `restore-keys: wincairo-v3-<os>-`. A successful job saves `wincairo-v3-<os>-<commit>-done`;
+  a failed job saves its partial tree as `wincairo-v3-<os>-<commit>-wip-<run_id>`, so the
+  next run restores the newest cache by prefix, updates it with git and rebuilds
+  incrementally from the files already compiled. A retry that completes a partially cached
+  commit saves the finished tree as `-done`, so its progress is persisted.
+* The standalone `build-webkit-runners.yml` workflow uses its own cache prefix
+  (`wincairo-plain-v3-...`) because it builds WinCairo without content extensions; it
+  must not replace the content-extension-enabled cache used by the browser build.
 | `QT_PREFIX` | auto-detected (`brew --prefix qt`) | `macos.sh` |
 | `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
 | `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |

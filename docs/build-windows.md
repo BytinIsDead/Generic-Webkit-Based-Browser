@@ -51,13 +51,33 @@ set CC=clang-cl
 set CXX=clang-cl
 
 REM Configure and build the current upstream Windows port (WinCairo) in Release mode.
-perl Tools\Scripts\build-webkit --release
+perl Tools\Scripts\build-webkit --release ^
+  --cmakeargs=-DENABLE_API_TESTS=OFF ^
+  --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ^
+  --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON
 ```
 
-CI adds `--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF` to skip
-WebKit's own test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them,
-and `Tools/TestWebKitAPI/Tests/WTF/BitVector.cpp` does not compile with the current Windows SDK
+CI passes the same three CMake arguments:
+
+* `--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF` skip WebKit's own
+test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them, and
+`Tools/TestWebKitAPI/Tests/WTF/BitVector.cpp` does not compile with the current Windows SDK
 (10.0.26100), where `rpcndr.h` defines `small` as a macro.
+* `--cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON` compiles the WebKit content-extension engine so
+  `WKUserContentExtensionStoreCompile` and `WKUserContentControllerAddUserContentFilter` work
+  and the browser's uBlock Origin / EasyList rules block requests natively. Without it the
+  WebKit build has no content filters and only the CSS fallback applies.
+
+**Upstream compile fix (automatic in CI):** current upstream `main` (December 2026) does not
+compile `Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp` with
+`ENABLE_CONTENT_EXTENSIONS=ON` on WinCairo (`error: ambiguous conversion for functional-style
+cast from 'std::span<const Latin1Character>' to 'WebKit::NetworkCache::Data'`). The 8-bit
+branch passes the span directly to `NetworkCache::Data`; wrapping it in `asBytes()` (as the
+16-bit branch next to it does) fixes the compile. `ci/platforms/windows.sh` and
+`ci/platforms/windows.ps1` apply this one-line replacement after every git update when the old
+text is present, and skip it by themselves once upstream has the fix. For a manual build,
+change `WebKit::NetworkCache::Data(sourceJSON.span8())` to
+`WebKit::NetworkCache::Data(asBytes(sourceJSON.span8()))` if that error appears.
 
 Notes:
 
@@ -72,7 +92,19 @@ Notes:
 * `Tools/Scripts/build-webkit` must run with Perl (`perl Tools/Scripts/build-webkit ...` on
   Windows without a `.bat` association).
 * Use `--clean` only when needed (it roughly doubles the build time). Incremental rebuilds are
-  much faster.
+  much faster: keep the WebKit checkout and `WebKitBuild\Release` between runs. To update,
+  fetch the new upstream revision with git (`git fetch --depth 1 origin main` then
+  `git reset --hard FETCH_HEAD`) and run `build-webkit` again; ninja/Visual Studio rebuild
+  only the files that changed. `ci/platforms/windows.sh` does this automatically with
+  `WEBKIT_SHA`/`WEBKIT_REF`, records the built revision, flags and patches in
+  `WebKitBuild\Release\.gwb-webkit-build-id`, and skips `build-webkit` when nothing changed.
+  `ci/platforms/windows.ps1` defaults to the same build arguments as CI (`--release`, API and
+  layout test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`); set `WEBKIT_ARGS` to override them.
+  The GitHub Actions Build workflow keeps this checkout and build tree in a rolling cache
+  (`wincairo-v3-…`): a successful build saves `…-<upstream commit>-done`, a failed build
+  saves `…-<upstream commit>-wip-<run id>`, and restore picks the newest entry by prefix.
+  When upstream moved, the cached checkout is updated with git and `build-webkit` rebuilds
+  incrementally; a retry that completes a partial cache saves the finished `-done` entry.
 * Long builds must not run in a session that can drop. On a build host, start it inside a detached
   `screen` session and poll for a completion marker:
 
@@ -208,7 +240,5 @@ The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo 
 with `ENABLE_CONTENT_EXTENSIONS=ON`, compiles and links `engine/windows/engine_wincairo.cpp`
 against the WinCairo C API, deploys Qt with `windeployqt` and uploads
 `webkit-browser-windows-<run-id>.zip`. The content-extension compile and the cookie import
-have not been run interactively on Windows in this sandbox; the cache key was bumped to
-`wincairo-v3-…` so the first CI run rebuilds WebKit with content extensions enabled. That job passed in CI run
-51259081474. The browser has not been started interactively on Windows in this sandbox; run it
-on a Windows machine and report any issues.
+have not been run interactively on Windows in this sandbox; run the browser on a Windows
+machine and report any issues.
