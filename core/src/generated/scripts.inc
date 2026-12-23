@@ -7,12 +7,23 @@
 namespace browser {
 namespace scripts {
 
+namespace detail {
+// Joins raw-string chunks into one string. MSVC rejects string literals over
+// 16,380 bytes (error C2026), so tools/embed_scripts.py emits short chunks.
+inline std::string joinChunks(const char* const* chunks, const std::size_t* lengths, std::size_t count, std::size_t totalBytes)
+{
+    std::string text;
+    text.reserve(totalBytes);
+    for (std::size_t i = 0; i < count; ++i)
+        text.append(chunks[i], lengths[i]);
+    return text;
+}
+} // namespace detail
+
 // Manifest V2 chrome.* runtime shim.
 inline const std::string& shimJs()
 {
-    static const std::string source = []() {
-        // Split into short literals: MSVC rejects string literals over 16,380 bytes (C2026).
-        static const char* const chunks[] = {
+    static const char* const chunks[] = {
             R"WBJS0_0(// WebKit Browser Manifest V2 runtime shim.
 // Injected into extension content scripts and extension pages (background, popup, options).
 // Native side: browser::ExtensionRuntime (core/src/extension_runtime.cpp).
@@ -743,23 +754,18 @@ var __safariExtBootImpl = (function () {
   return bootContext;
 })();
 )WBJS0_3",
-        };
-        static const std::size_t lengths[] = { 8000, 8000, 8000, 7633 };
-        std::string text;
-        text.reserve(31633);
-        for (std::size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i)
-            text.append(chunks[i], lengths[i]);
-        return text;
-    }();
+    };
+    static const std::size_t lengths[] = { 8000, 8000, 8000, 7633 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 31633);
     return source;
 }
 
 // Find on Page library.
 inline const std::string& findJs()
 {
-    static const std::string source = []() {
-        // Split into short literals: MSVC rejects string literals over 16,380 bytes (C2026).
-        static const char* const chunks[] = {
+    static const char* const chunks[] = {
             R"WBJS1_0(// Find on Page with match highlighting (CSS Custom Highlight API).
 // Installed once per page load: window.__safariFind(query, forward, matchCase) -> JSON string
 //                                        window.__safariFindClear() -> JSON string
@@ -879,23 +885,18 @@ inline const std::string& findJs()
   };
 })();
 )WBJS1_0",
-        };
-        static const std::size_t lengths[] = { 4332 };
-        std::string text;
-        text.reserve(4332);
-        for (std::size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i)
-            text.append(chunks[i], lengths[i]);
-        return text;
-    }();
+    };
+    static const std::size_t lengths[] = { 4332 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 4332);
     return source;
 }
 
 // Reader mode extractor and overlay.
 inline const std::string& readerJs()
 {
-    static const std::string source = []() {
-        // Split into short literals: MSVC rejects string literals over 16,380 bytes (C2026).
-        static const char* const chunks[] = {
+    static const char* const chunks[] = {
             R"WBJS2_0(// Reader mode: extracts the main article and shows it in a clean overlay.
 // window.__safariReader.check() -> JSON {available, title, excerpt, textLength}
 // window.__safariReader.open(theme, fontSizePercent) -> JSON
@@ -1190,23 +1191,18 @@ inline const std::string& readerJs()
   };
 })();
 )WBJS2_1",
-        };
-        static const std::size_t lengths[] = { 8000, 6098 };
-        std::string text;
-        text.reserve(14098);
-        for (std::size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i)
-            text.append(chunks[i], lengths[i]);
-        return text;
-    }();
+    };
+    static const std::size_t lengths[] = { 8000, 6098 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 14098);
     return source;
 }
 
 // Form AutoFill helpers.
 inline const std::string& autofillJs()
 {
-    static const std::string source = []() {
-        // Split into short literals: MSVC rejects string literals over 16,380 bytes (C2026).
-        static const char* const chunks[] = {
+    static const char* const chunks[] = {
             R"WBJS3_0(// Basic form AutoFill: fills identity fields heuristically and captures typed values.
 // window.__safariAutofill.fill(profile) -> JSON {count, fields}
 // window.__safariAutofill.capture() -> JSON profile-like object
@@ -1328,23 +1324,18 @@ inline const std::string& autofillJs()
   window.__safariAutofill = { fill: fill, capture: capture };
 })();
 )WBJS3_0",
-        };
-        static const std::size_t lengths[] = { 5601 };
-        std::string text;
-        text.reserve(5601);
-        for (std::size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i)
-            text.append(chunks[i], lengths[i]);
-        return text;
-    }();
+    };
+    static const std::size_t lengths[] = { 5601 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 5601);
     return source;
 }
 
 // Favicon discovery.
 inline const std::string& faviconJs()
 {
-    static const std::string source = []() {
-        // Split into short literals: MSVC rejects string literals over 16,380 bytes (C2026).
-        static const char* const chunks[] = {
+    static const char* const chunks[] = {
             R"WBJS4_0(// Discovers favicon candidates for the current page.
 // Returns a JSON string: {"icons":["https://...", ...]}
 (function () {
@@ -1379,14 +1370,11 @@ inline const std::string& faviconJs()
   JSON.stringify({ icons: icons.slice(0, 6) });
 })();
 )WBJS4_0",
-        };
-        static const std::size_t lengths[] = { 1501 };
-        std::string text;
-        text.reserve(1501);
-        for (std::size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i)
-            text.append(chunks[i], lengths[i]);
-        return text;
-    }();
+    };
+    static const std::size_t lengths[] = { 1501 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 1501);
     return source;
 }
 
