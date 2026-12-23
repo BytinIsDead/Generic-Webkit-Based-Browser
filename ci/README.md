@@ -1,7 +1,8 @@
 # CI: GitHub-hosted builds (plus optional SSH + `screen` hosts)
 
-`.github/workflows/build.yml` now builds the Linux, macOS, Windows, Android and iOS targets
-directly on GitHub-hosted runners. No SSH key, host variable or self-hosted runner is needed.
+`.github/workflows/build.yml` now builds the active Linux, Windows and Android targets
+directly on GitHub-hosted runners (the macOS and iOS jobs are temporarily disabled). No SSH
+key, host variable or self-hosted runner is needed.
 `.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets
 (`windows-wincairo`, `android-wpe`) on GitHub-hosted runners as well.
 

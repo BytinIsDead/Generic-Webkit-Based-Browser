@@ -146,7 +146,8 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
                     if [[ -f "${VCVARS}" ]]; then
                         echo "[windows] loading MSVC environment from ${VCVARS_W}"
                         while IFS='=' read -r key val; do
-                            [[ -n "${key}" ]] || continue
+                            # cmd set includes names bash cannot export, e.g. ProgramFiles(x86).
+                            [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
                             export "${key}=${val}"
                         done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
                         # vcvars sets PATH as a Windows semicolon list, exported as "Path".
