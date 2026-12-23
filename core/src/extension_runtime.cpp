@@ -4,6 +4,7 @@
 #include "browser/util.hpp"
 
 #include <algorithm>
+#include <filesystem>
 
 namespace browser {
 
@@ -21,6 +22,161 @@ std::vector<std::string> jsonStrings(const Json& value)
         }
     }
     return result;
+}
+
+constexpr std::size_t kMaxRequestBytes = 4ull * 1024 * 1024;
+constexpr std::size_t kMaxLocalStorageBytes = 5ull * 1024 * 1024;
+constexpr std::size_t kMaxSyncStorageBytes = 102400;
+constexpr std::size_t kMaxSyncItemBytes = 8192;
+constexpr std::size_t kMaxSyncItems = 512;
+constexpr std::size_t kMaxPendingMessages = 512;
+constexpr std::size_t kMaxBlockingFilters = 1024;
+
+std::size_t serializedSize(const Json& value)
+{
+    return value.dump(-1).size();
+}
+
+struct MatchPatternParts {
+    std::string scheme;
+    std::string host;
+    std::string path;
+    bool valid = false;
+};
+
+MatchPatternParts parsePatternParts(const std::string& pattern)
+{
+    MatchPatternParts parts;
+    if (pattern == "<all_urls>") {
+        parts.scheme = "*";
+        parts.host = "*";
+        parts.path = "/*";
+        parts.valid = true;
+        return parts;
+    }
+    std::size_t sep = pattern.find("://");
+    if (sep == std::string::npos)
+        return parts;
+    parts.scheme = util::toLower(pattern.substr(0, sep));
+    std::string rest = pattern.substr(sep + 3);
+    std::size_t slash = rest.find('/');
+    if (slash == std::string::npos)
+        return parts;
+    parts.host = util::toLower(rest.substr(0, slash));
+    parts.path = rest.substr(slash);
+    parts.valid = true;
+    return parts;
+}
+
+bool permissionPatternCovers(const std::string& permission, const std::string& filterPattern)
+{
+    if (permission == "<all_urls>")
+        return true;
+    MatchPatternParts filter = parsePatternParts(filterPattern);
+    MatchPatternParts grant = parsePatternParts(permission);
+    if (!filter.valid || !grant.valid)
+        return false;
+    if (filter.scheme == "*") {
+        if (grant.scheme != "*")
+            return false;
+    } else if (grant.scheme != "*" && grant.scheme != filter.scheme) {
+        return false;
+    }
+    if (filter.scheme == "file")
+        return true;
+    if (filter.host == "*") {
+        if (grant.host != "*")
+            return false;
+    } else if (filter.host.size() > 2 && filter.host[0] == '*' && filter.host[1] == '.') {
+        std::string suffix = filter.host.substr(1);
+        if (grant.host != "*" && grant.host != filter.host && grant.host != suffix.substr(1))
+            return false;
+    } else {
+        bool exact = grant.host == filter.host;
+        bool wildcard = grant.host.size() > 2 && grant.host[0] == '*' && grant.host[1] == '.' && util::endsWith(filter.host, grant.host.substr(1));
+        if (grant.host != "*" && !exact && !wildcard)
+            return false;
+    }
+    return true;
+}
+
+bool manifestCoversFilter(const ExtensionManifest& manifest, const std::string& filterPattern)
+{
+    for (const auto& permission : manifest.permissions) {
+        if (permissionPatternCovers(permission, filterPattern))
+            return true;
+    }
+    for (const auto& permission : manifest.hostPermissions) {
+        if (permissionPatternCovers(permission, filterPattern))
+            return true;
+    }
+    return false;
+}
+
+bool isBroadFilterPattern(const std::string& pattern)
+{
+    if (pattern == "<all_urls>")
+        return true;
+    MatchPatternParts parts = parsePatternParts(pattern);
+    if (!parts.valid)
+        return false;
+    if (parts.scheme == "file" && parts.host.empty())
+        return true;
+    return parts.host == "*" && (parts.scheme == "*" || parts.scheme == "http" || parts.scheme == "https");
+}
+
+bool isAllowedTabUrl(const std::string& url, const std::string& extensionId)
+{
+    if (url.empty())
+        return true;
+    std::string scheme = util::toLower(schemeFromUrl(url));
+    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "safari-start" || scheme == "mailto")
+        return true;
+    if (scheme == "safari-ext") {
+        ParsedUrl parsed = parseUrl(url);
+        return parsed.valid && parsed.host == extensionId;
+    }
+    return false;
+}
+
+bool readExtensionFileSafe(const ExtensionManifest& manifest, const std::string& rel, std::string& out)
+{
+    std::string safe = ExtensionManifest::safeRelativePath(rel);
+    if (safe.empty() || manifest.directory.empty())
+        return false;
+    std::error_code ec;
+    std::filesystem::path root = std::filesystem::weakly_canonical(std::filesystem::path(manifest.directory), ec);
+    if (ec)
+        root = std::filesystem::path(manifest.directory).lexically_normal();
+    std::filesystem::path file = std::filesystem::weakly_canonical(root / std::filesystem::path(safe), ec);
+    if (ec)
+        return false;
+    auto rootIt = root.begin();
+    auto fileIt = file.begin();
+    for (; rootIt != root.end(); ++rootIt, ++fileIt) {
+        if (fileIt == file.end() || *rootIt != *fileIt)
+            return false;
+    }
+    if (fileIt == file.end())
+        return false;
+    if (!std::filesystem::is_regular_file(file, ec) || ec || std::filesystem::file_size(file, ec) > 32ull * 1024 * 1024 || ec)
+        return false;
+    return util::readFile(file.string(), out);
+}
+
+// Chromium hides the url/title/favicon of tabs the extension cannot access.
+Json tabWithPermissions(const Json& tab, const ExtensionManifest& manifest)
+{
+    Json copy = tab;
+    if (!manifest.hasPermission("tabs")) {
+        std::string url = tab.getString("url");
+        if (url.empty() || !manifest.hasHostPermission(url)) {
+            copy.erase("url");
+            copy.erase("title");
+            copy.erase("favIconUrl");
+        }
+    }
+    return copy;
 }
 
 std::string colorToString(const Json& value)
@@ -107,8 +263,12 @@ void ExtensionRuntime::loadState()
     Json root = Json::parse(text);
     if (!root.isObject())
         return;
-    if (root.at("storage").isObject())
+    if (root.at("storage").isObject()) {
         storage_ = root.at("storage");
+        // Session storage is memory-only and is never restored from disk.
+        for (auto& member : storage_.members())
+            member.second.erase("session");
+    }
     const Json& actions = root.at("action");
     if (actions.isObject()) {
         for (const auto& member : actions.members()) {
@@ -135,7 +295,10 @@ void ExtensionRuntime::save() const
     if (stateFile_.empty())
         return;
     Json root = Json::object();
-    root["storage"] = storage_;
+    Json persistedStorage = storage_;
+    for (auto& member : persistedStorage.members())
+        member.second.erase("session");
+    root["storage"] = std::move(persistedStorage);
     Json actions = Json::object();
     for (const auto& pair : actions_) {
         Json node = Json::object();
@@ -154,14 +317,18 @@ void ExtensionRuntime::save() const
     util::writeFileAtomic(stateFile_, root.dump(1));
 }
 
-void ExtensionRuntime::registerContext(const std::string& extensionId, const std::string& contextId, int tabId, const std::string& kind, const std::string& url)
+std::string ExtensionRuntime::registerContext(const std::string& extensionId, const std::string& contextId, int tabId, const std::string& kind, const std::string& url, const std::string& token)
 {
     for (auto& context : contexts_) {
         if (context.extensionId == extensionId && context.contextId == contextId) {
             context.tabId = tabId;
             context.kind = kind;
             context.url = url;
-            return;
+            if (!token.empty())
+                context.token = token;
+            if (context.token.empty())
+                context.token = util::randomHex(16);
+            return context.token;
         }
     }
     Context context;
@@ -169,6 +336,7 @@ void ExtensionRuntime::registerContext(const std::string& extensionId, const std
     context.contextId = contextId;
     context.kind = kind;
     context.url = url;
+    context.token = token.empty() ? util::randomHex(16) : token;
     context.tabId = tabId;
     contexts_.push_back(context);
 
@@ -194,6 +362,16 @@ void ExtensionRuntime::registerContext(const std::string& extensionId, const std
             enqueueEvent(extensionId, contextId, "runtime.onStartup", startupDetails);
         }
     }
+    return context.token;
+}
+
+std::string ExtensionRuntime::contextToken(const std::string& extensionId, const std::string& contextId) const
+{
+    for (const auto& context : contexts_) {
+        if (context.extensionId == extensionId && context.contextId == contextId)
+            return context.token;
+    }
+    return std::string();
 }
 
 void ExtensionRuntime::unregisterContext(const std::string& extensionId, const std::string& contextId)
@@ -204,7 +382,6 @@ void ExtensionRuntime::unregisterContext(const std::string& extensionId, const s
 void ExtensionRuntime::unregisterTab(int tabId)
 {
     contexts_.erase(std::remove_if(contexts_.begin(), contexts_.end(), [&](const Context& c) { return c.tabId == tabId && c.kind == "content"; }), contexts_.end());
-    blocking_.clear(); // filters are re-registered when extension background pages reload
 }
 
 bool ExtensionRuntime::isRegistered(const std::string& extensionId, const std::string& contextId) const
@@ -342,6 +519,10 @@ Json ExtensionRuntime::filterTabs(const Json& tabs, const Json& queryInfo) const
             continue;
         if (queryInfo.contains("windowId") && tab.getInt("windowId") != queryInfo.getInt("windowId"))
             continue;
+        if (queryInfo.getBool("currentWindow", false) || queryInfo.getBool("lastFocusedWindow", false)) {
+            if (tab.getInt("windowId", 1) != 1)
+                continue;
+        }
         if (queryInfo.contains("index") && tab.getInt("index") != queryInfo.getInt("index"))
             continue;
         if (queryInfo.contains("title")) {
@@ -374,6 +555,36 @@ Json ExtensionRuntime::filterTabs(const Json& tabs, const Json& queryInfo) const
 
 std::string ExtensionRuntime::handleRequest(const std::string& extensionId, const std::string& contextId, const std::string& requestJson, long long nowMs)
 {
+    return handleRequestInternal(extensionId, contextId, requestJson, nowMs);
+}
+
+std::string ExtensionRuntime::handleRequestWithToken(const std::string& extensionId, const std::string& contextId, const std::string& token, const std::string& requestJson, long long nowMs)
+{
+    int requestId = 0;
+    {
+        std::string parseError;
+        Json request = Json::parse(requestJson, &parseError);
+        if (parseError.empty() && request.isObject())
+            requestId = static_cast<int>(request.getInt("id", 0));
+    }
+    const Context* target = nullptr;
+    for (const auto& context : contexts_) {
+        if (context.extensionId == extensionId && context.contextId == contextId) {
+            target = &context;
+            break;
+        }
+    }
+    if (!target)
+        return responseError(requestId, "Unknown extension context: " + contextId);
+    if (token.empty() || target->token.empty() || token != target->token)
+        return responseError(requestId, "Invalid extension context token");
+    return handleRequestInternal(extensionId, contextId, requestJson, nowMs);
+}
+
+std::string ExtensionRuntime::handleRequestInternal(const std::string& extensionId, const std::string& contextId, const std::string& requestJson, long long nowMs)
+{
+    if (requestJson.size() > kMaxRequestBytes)
+        return responseError(0, "Extension request is too large");
     std::string parseError;
     Json request = Json::parse(requestJson, &parseError);
     if (!parseError.empty() || !request.isObject())
@@ -404,9 +615,15 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
 
     // ---- messaging -----------------------------------------------------------
     if (method == "runtime.sendMessage") {
+        if (pending_.size() >= kMaxPendingMessages)
+            return responseError(id, "Too many pending extension messages");
         Json targets = Json::array();
         for (const auto& context : contexts_) {
             if (context.extensionId != extensionId)
+                continue;
+            // runtime.sendMessage reaches extension pages (background/popup), never content
+            // scripts of other tabs; tabs.sendMessage is the content-script channel.
+            if (context.kind == "content")
                 continue;
             if (context.contextId == contextId)
                 continue;
@@ -418,6 +635,7 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
         Pending pending;
         pending.extensionId = extensionId;
         pending.contextId = contextId;
+        pending.kind = "runtime";
         pending.requestId = id;
         pending.createdAt = nowMs;
         pending_[messageId] = pending;
@@ -435,6 +653,11 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
         auto it = pending_.find(messageId);
         if (it == pending_.end())
             return std::string();
+        if (it->second.extensionId != extensionId)
+            return responseError(id, "Not allowed to answer this message");
+        // Only the context kind that can receive that message kind may answer it.
+        if ((it->second.kind == "tabs") != (sender.kind == "content"))
+            return responseError(id, "Not allowed to answer this message");
         Pending pending = it->second;
         pending_.erase(it);
         Json message = Json::object();
@@ -450,9 +673,16 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
     }
 
     // ---- storage ---------------------------------------------------------------
-    if (method == "storage.local.get" || method == "storage.sync.get" || method == "storage.local.set" || method == "storage.sync.set" || method == "storage.local.remove" || method == "storage.sync.remove" || method == "storage.local.clear" || method == "storage.sync.clear") {
-        std::string area = method.find(".sync.") != std::string::npos ? "sync" : "local";
-        std::string op = method.substr(method.rfind('.') + 1);
+    if (method.rfind("storage.", 0) == 0) {
+        std::vector<std::string> bits = util::split(method, '.');
+        if (bits.size() != 3)
+            return responseError(id, "Unsupported chrome API: " + method);
+        std::string area = bits[1];
+        std::string op = bits[2];
+        if (area != "local" && area != "sync" && area != "session")
+            return responseError(id, "Unknown storage area: " + area);
+        if (!manifest.hasPermission("storage"))
+            return responseError(id, "The \"storage\" permission is required to use storage");
         Json& extStorage = storage_[extensionId];
         if (!extStorage.isObject())
             extStorage = Json::object();
@@ -461,19 +691,54 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
         Json& areaNode = extStorage[area];
         if (op == "get")
             return responseOk(id, storageGetArea(extensionId, area, params.at("keys")));
+        if (op == "getBytesInUse") {
+            const Json& keys = params.at("keys");
+            auto bytesFor = [&](const std::string& key) -> std::size_t {
+                if (!areaNode.contains(key))
+                    return 0;
+                return key.size() + serializedSize(areaNode.at(key));
+            };
+            std::size_t total = 0;
+            if (keys.isString()) {
+                total = bytesFor(keys.asString());
+            } else if (keys.isArray()) {
+                for (const Json& key : keys.items()) {
+                    if (key.isString())
+                        total += bytesFor(key.asString());
+                }
+            } else {
+                for (const auto& member : areaNode.members())
+                    total += member.first.size() + serializedSize(member.second);
+            }
+            return responseOk(id, static_cast<long long>(total));
+        }
         Json changes = Json::object();
         if (op == "set") {
             const Json& items = params.at("items");
-            if (items.isObject()) {
-                for (const auto& member : items.members()) {
-                    Json change = Json::object();
-                    if (areaNode.contains(member.first))
-                        change["oldValue"] = areaNode.at(member.first);
-                    change["newValue"] = member.second;
-                    changes[member.first] = std::move(change);
-                    areaNode.set(member.first, member.second);
-                }
+            if (!items.isObject())
+                return responseError(id, "storage.set needs an object of items");
+            Json candidate = areaNode;
+            for (const auto& member : items.members()) {
+                if (member.first.empty() || member.first == "__proto__" || member.first == "constructor" || member.first == "prototype")
+                    return responseError(id, "Invalid storage key: " + member.first);
+                if (area == "sync" && serializedSize(member.second) > kMaxSyncItemBytes)
+                    return responseError(id, "QUOTA_BYTES_PER_ITEM quota exceeded");
+                Json change = Json::object();
+                if (areaNode.contains(member.first))
+                    change["oldValue"] = areaNode.at(member.first);
+                change["newValue"] = member.second;
+                changes[member.first] = std::move(change);
+                candidate.set(member.first, member.second);
             }
+            if (area == "sync") {
+                if (candidate.members().size() > kMaxSyncItems)
+                    return responseError(id, "MAX_ITEMS quota exceeded");
+                if (serializedSize(candidate) > kMaxSyncStorageBytes)
+                    return responseError(id, "QUOTA_BYTES quota exceeded");
+            } else if (area == "local" && !manifest.hasPermission("unlimitedStorage") && serializedSize(candidate) > kMaxLocalStorageBytes) {
+                return responseError(id, "QUOTA_BYTES quota exceeded");
+            }
+            areaNode = std::move(candidate);
         } else if (op == "remove") {
             for (const auto& key : jsonStrings(params.at("keys"))) {
                 if (areaNode.contains(key)) {
@@ -490,8 +755,11 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
                 changes[member.first] = std::move(change);
             }
             areaNode = Json::object();
+        } else {
+            return responseError(id, "Unsupported storage method: " + op);
         }
-        save();
+        if (area != "session")
+            save();
         if (changes.size() > 0) {
             Json eventData = Json::object();
             eventData["changes"] = changes;
@@ -549,30 +817,67 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
     }
 
     // ---- tabs / windows ------------------------------------------------------------
-    if (method == "tabs.query" || method == "tabs.get" || method == "tabs.create" || method == "tabs.update" || method == "tabs.remove" || method == "tabs.reload" || method == "tabs.executeScript" || method == "tabs.insertCSS" || method == "windows.create") {
+    if (method == "tabs.query" || method == "tabs.get" || method == "tabs.create" || method == "tabs.update" || method == "tabs.remove" || method == "tabs.reload" || method == "tabs.executeScript" || method == "tabs.insertCSS" || method == "tabs.removeCSS" || method == "windows.create" || method == "windows.get" || method == "windows.update" || method == "windows.getAll") {
         if (!hostCall_)
             return responseError(id, "The browser does not provide the tabs API on this platform");
         if (method == "tabs.query") {
             Json tabs = hostCall_("tabs.query", params.at("queryInfo"), extensionId);
-            return responseOk(id, filterTabs(tabs, params.at("queryInfo")));
+            Json filtered = filterTabs(tabs, params.at("queryInfo"));
+            Json visible = Json::array();
+            for (const Json& tab : filtered.items())
+                visible.push(tabWithPermissions(tab, manifest));
+            return responseOk(id, visible);
         }
         if (method == "tabs.get") {
             int tabId = static_cast<int>(params.getInt("tabId", -1));
             Json tab = hostCall_("tabs.get", params, extensionId);
             if (!tab.isObject() || tab.isNull())
                 return responseError(id, "No tab with id: " + std::to_string(tabId));
-            return responseOk(id, tab);
+            return responseOk(id, tabWithPermissions(tab, manifest));
         }
         if (method == "tabs.create" || method == "windows.create") {
             Json props = method == "tabs.create" ? params.at("props") : (params.at("props").isObject() ? params.at("props") : params);
             if (!props.isObject())
                 props = Json::object();
+            std::string targetUrl = props.getString("url");
+            if (!targetUrl.empty() && !isAllowedTabUrl(targetUrl, extensionId))
+                return responseError(id, "The extension cannot navigate to this URL: " + targetUrl);
             Json tab = hostCall_(method, props, extensionId);
             if (!tab.isObject())
                 return responseError(id, "The browser could not create a tab");
-            return responseOk(id, tab);
+            return responseOk(id, method == "tabs.create" ? tabWithPermissions(tab, manifest) : tab);
         }
-        if (method == "tabs.update" || method == "tabs.reload" || method == "tabs.remove" || method == "tabs.insertCSS") {
+        if (method == "tabs.update") {
+            Json props = params.at("props").isObject() ? params.at("props") : Json::object();
+            std::string targetUrl = props.getString("url");
+            if (!targetUrl.empty() && !isAllowedTabUrl(targetUrl, extensionId))
+                return responseError(id, "The extension cannot navigate to this URL: " + targetUrl);
+            Json result = hostCall_(method, params, extensionId);
+            return responseOk(id, result.isObject() && !result.isNull() ? tabWithPermissions(result, manifest) : Json());
+        }
+        if (method == "tabs.reload" || method == "tabs.remove") {
+            Json result = hostCall_(method, params, extensionId);
+            return responseOk(id, result.isNull() ? Json() : result);
+        }
+        if (method == "windows.get" || method == "windows.update" || method == "windows.getAll") {
+            Json result = hostCall_(method, params, extensionId);
+            if (result.isNull()) {
+                if (method == "windows.getAll")
+                    return responseOk(id, Json::array());
+                return responseError(id, "No window with the requested id");
+            }
+            return responseOk(id, result);
+        }
+        int tabId = static_cast<int>(params.getInt("tabId", -1));
+        if (tabId < 0)
+            return responseError(id, "No tab with id: " + std::to_string(tabId));
+        Json tabQuery = Json::object();
+        tabQuery["tabId"] = tabId;
+        Json tab = hostCall_("tabs.get", tabQuery, extensionId);
+        std::string tabUrl = tab.isObject() ? tab.getString("url") : std::string();
+        if (tabUrl.empty() || !manifest.hasHostPermission(tabUrl))
+            return responseError(id, "Cannot access the page: the extension does not have host permission for it");
+        if (method == "tabs.insertCSS" || method == "tabs.removeCSS") {
             Json result = hostCall_(method, params, extensionId);
             return responseOk(id, result.isNull() ? Json() : result);
         }
@@ -581,17 +886,15 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
             if (!details.isObject())
                 details = Json::object();
             std::string code = details.getString("code");
-            if (code.empty() && details.getString("file").size() > 0) {
-                std::string rel = ExtensionManifest::safeRelativePath(details.getString("file"));
-                if (rel.empty())
-                    return responseError(id, "Invalid script file path");
-                if (!util::readFile(util::pathJoin(manifest.directory, rel), code))
-                    return responseError(id, "Script file not found: " + rel);
+            if (code.empty() && !details.getString("file").empty()) {
+                std::string rel = details.getString("file");
+                if (!readExtensionFileSafe(manifest, rel, code))
+                    return responseError(id, "Script file not found or not allowed: " + rel);
             }
             if (code.empty())
                 return responseError(id, "tabs.executeScript needs code or file");
             Json args = Json::object();
-            args["tabId"] = params.getInt("tabId", -1);
+            args["tabId"] = tabId;
             args["code"] = code;
             args["runAt"] = details.getString("runAt", "document_idle");
             hostCall_("tabs.executeScript", args, extensionId);
@@ -603,6 +906,8 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
     }
 
     if (method == "tabs.sendMessage") {
+        if (pending_.size() >= kMaxPendingMessages)
+            return responseError(id, "Too many pending extension messages");
         int tabId = static_cast<int>(params.getInt("tabId", -1));
         Json targets = Json::array();
         for (const auto& context : contexts_) {
@@ -616,6 +921,7 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
         Pending pending;
         pending.extensionId = extensionId;
         pending.contextId = contextId;
+        pending.kind = "tabs";
         pending.requestId = id;
         pending.createdAt = nowMs;
         pending_[messageId] = pending;
@@ -630,12 +936,33 @@ std::string ExtensionRuntime::handleRequest(const std::string& extensionId, cons
 
     // ---- webRequest blocking -------------------------------------------------------
     if (method == "webRequest.addBlockingListener") {
+        if (sender.kind == "content")
+            return responseError(id, "webRequest listeners must be registered from an extension page");
         if (!manifest.hasPermission("webRequest") || !manifest.hasPermission("webRequestBlocking"))
             return responseError(id, "The webRequestBlocking permission is required for blocking listeners");
         Json filter = params.at("filter");
+        if (!filter.isObject())
+            return responseError(id, "webRequest listeners need a filter object");
         BlockingFilter rule;
         rule.urls = jsonStrings(filter.at("urls"));
         rule.types = jsonStrings(filter.at("types"));
+        if (rule.urls.empty())
+            return responseError(id, "webRequest listeners need at least one URL pattern");
+        std::size_t existingPatterns = 0;
+        for (const auto& existing : blocking_[extensionId])
+            existingPatterns += existing.urls.size();
+        if (blocking_[extensionId].size() >= kMaxBlockingFilters || existingPatterns + rule.urls.size() > 4096)
+            return responseError(id, "Too many webRequest filters");
+        for (const auto& pattern : rule.urls) {
+            if (!isValidMatchPattern(pattern))
+                return responseError(id, "Invalid webRequest URL pattern: " + pattern);
+            // The runtime applies filters declaratively. A filter that matches every URL would
+            // block all browsing because the extension listener cannot veto it here.
+            if (isBroadFilterPattern(pattern))
+                return responseError(id, "Blocking every URL is not allowed for declarative webRequest filters: " + pattern);
+            if (!manifestCoversFilter(manifest, pattern))
+                return responseError(id, "The extension does not have host permission for webRequest filter: " + pattern);
+        }
         blocking_[extensionId].push_back(std::move(rule));
         return responseOk(id, Json());
     }
@@ -736,7 +1063,10 @@ bool ExtensionRuntime::shouldBlockUrl(const std::string& url, const std::string&
     if (!isBlockableScheme(url))
         return false;
     for (const auto& pair : blocking_) {
-        if (!store_.isEnabled(pair.first))
+        const ExtensionManifest* manifest = store_.enabledManifest(pair.first);
+        if (!manifest)
+            continue;
+        if (!manifest->hasHostPermission(url))
             continue;
         for (const auto& filter : pair.second) {
             if (!filter.urls.empty() && !matchesAnyPattern(filter.urls, url))

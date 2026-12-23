@@ -637,7 +637,7 @@ static void testExtensions()
     std::string popupUrl = "safari-ext://" + tint.id + "/popup.html";
     extpages::SchemeReply raw = extpages::serveSchemeRequest(store2, popupUrl, false, "webkit", 3);
     CHECK(raw.found);
-    CHECK_EQ(raw.mime, std::string("text/html"));
+    CHECK(raw.mime.rfind("text/html", 0) == 0);
     CHECK(raw.body.find("<script src=\"popup.js\">") != std::string::npos);
     CHECK(raw.body.find("__safariExtBoot") == std::string::npos);
     extpages::SchemeReply inlined = extpages::serveSchemeRequest(store2, popupUrl, true, "prompt", 3);
@@ -930,6 +930,264 @@ static void testExtensionRuntime()
     CHECK(!got.getBool("ok"));
 }
 
+static void testExtensionSecurity()
+{
+    // Root-relative paths (used by real Manifest V2 extensions such as uBlock Origin) are
+    // resolved relative to the extension root; traversal, schemes and drive letters are refused.
+    CHECK_EQ(ExtensionManifest::safeRelativePath("/js/vapi.js"), std::string("js/vapi.js"));
+    CHECK_EQ(ExtensionManifest::safeRelativePath("//js/./vapi.js"), std::string("js/vapi.js"));
+    CHECK(ExtensionManifest::safeRelativePath("../x.js").empty());
+    CHECK(ExtensionManifest::safeRelativePath("js/../../x.js").empty());
+    CHECK(ExtensionManifest::safeRelativePath("C:/x.js").empty());
+    CHECK(ExtensionManifest::safeRelativePath("http://x/y.js").empty());
+    CHECK(ExtensionManifest::safeRelativePath("js/ok.js").size() > 0);
+    CHECK(ExtensionManifest::safeRelativePath("js\\ok.js").size() > 0);
+
+    // A trimmed-down extension shaped like uBlock Origin 1.78: root-relative content scripts,
+    // background page with module scripts, options_ui, CSP, web_accessible_resources, and the
+    // MV2 permissions uBO declares.
+    std::string src = tempPath("ubo-mini-src");
+    util::ensureDir(util::pathJoin(src, "js/scriptlets"));
+    util::ensureDir(util::pathJoin(src, "web_accessible_resources"));
+    util::writeFileAtomic(util::pathJoin(src, "background.html"), "<!doctype html><html><head><title>bg</title></head><body><script src=\"/js/start.js\"></script></body></html>");
+    util::writeFileAtomic(util::pathJoin(src, "popup.html"), "<!doctype html><html><head><title>popup</title></head><body><script src=\"/js/popup.js\"></script></body></html>");
+    util::writeFileAtomic(util::pathJoin(src, "dashboard.html"), "<!doctype html><html><head><title>dashboard</title></head><body></body></html>");
+    util::writeFileAtomic(util::pathJoin(src, "js/vapi.js"), "self.vAPI = self.vAPI || {};");
+    util::writeFileAtomic(util::pathJoin(src, "js/vapi-client.js"), "self.vAPI.messaging = {};");
+    util::writeFileAtomic(util::pathJoin(src, "js/contentscript.js"), "self.vAPI.contentscript = true;");
+    util::writeFileAtomic(util::pathJoin(src, "js/scriptlets/subscriber.js"), "self.vAPI.subscriber = true;");
+    util::writeFileAtomic(util::pathJoin(src, "js/start.js"), "export const ready = true;");
+    util::writeFileAtomic(util::pathJoin(src, "web_accessible_resources/scriptlet.js"), "export default 1;");
+    util::writeFileAtomic(util::pathJoin(src, "manifest.json"),
+        "{"
+        "\"manifest_version\":2,"
+        "\"name\":\"uBO Mini\","
+        "\"version\":\"1.78.0\","
+        "\"description\":\"uBlock Origin shaped test extension\","
+        "\"background\":{\"page\":\"background.html\"},"
+        "\"browser_action\":{\"default_title\":\"Mini\",\"default_popup\":\"popup.html\"},"
+        "\"options_ui\":{\"page\":\"dashboard.html\",\"open_in_tab\":true},"
+        "\"content_security_policy\":\"script-src 'self'; object-src 'self'\","
+        "\"web_accessible_resources\":[\"/web_accessible_resources/*\"],"
+        "\"permissions\":[\"alarms\",\"contextMenus\",\"privacy\",\"storage\",\"tabs\",\"unlimitedStorage\",\"webNavigation\",\"webRequest\",\"webRequestBlocking\",\"<all_urls>\"],"
+        "\"content_scripts\":["
+        "{\"matches\":[\"http://*/*\",\"https://*/*\"],\"js\":[\"/js/vapi.js\",\"/js/vapi-client.js\",\"/js/contentscript.js\"],\"run_at\":\"document_start\",\"all_frames\":true},"
+        "{\"matches\":[\"https://example.com/*\"],\"js\":[\"js/scriptlets/subscriber.js\"],\"run_at\":\"document_idle\"}"
+        "]"
+        "}");
+    std::string error;
+    ExtensionManifest shaped = loadExtensionFromDirectory(src, &error);
+    CHECK(shaped.valid);
+    if (!shaped.valid)
+        std::fprintf(stderr, "ubo-mini error: %s\n", error.c_str());
+    CHECK_EQ(shaped.backgroundPage, std::string("background.html"));
+    CHECK_EQ(shaped.optionsPage, std::string("dashboard.html"));
+    CHECK_EQ(shaped.webAccessibleResources.size(), std::size_t(1));
+    if (!shaped.webAccessibleResources.empty())
+        CHECK_EQ(shaped.webAccessibleResources.front(), std::string("web_accessible_resources/*"));
+    CHECK(shaped.hasHostPermission("https://example.com/page"));
+    CHECK(shaped.hasHostPermission("http://plain.example/"));
+    CHECK(shaped.isWebAccessibleResource("/web_accessible_resources/scriptlet.js"));
+    CHECK(!shaped.isWebAccessibleResource("/js/start.js"));
+    CHECK_EQ(shaped.contentScripts.front().js.front(), std::string("js/vapi.js"));
+    CHECK_EQ(shaped.contentSecurityPolicy, std::string("script-src 'self'; object-src 'self'"));
+    CHECK(!loadExtensionFromDirectory(src, &error).contentScripts.empty());
+
+    std::string extDir = tempPath("exts-sec");
+    util::ensureDir(extDir);
+    ExtensionStore store(extDir, util::pathJoin(extDir, "state.json"));
+    store.loadAll();
+    CHECK(store.installFromDirectory(src, &error));
+    const ExtensionRecord* record = store.find(shaped.id);
+    CHECK(record != nullptr);
+    if (record)
+        CHECK(record->enabled);
+    const ExtensionManifest& m = record->manifest;
+
+    // CSP: unsafe directives are replaced by the strict MV2 policy; safe directives are kept.
+    ExtensionManifest cspManifest = m;
+    cspManifest.contentSecurityPolicy = "script-src 'self' 'unsafe-eval'; object-src 'self'";
+    CHECK(extpages::contentSecurityPolicyFor(cspManifest).find("unsafe-eval") == std::string::npos);
+    CHECK(extpages::contentSecurityPolicyFor(cspManifest).find("script-src 'self'; object-src 'self'") != std::string::npos);
+    cspManifest.contentSecurityPolicy = "script-src 'self'; object-src 'self'; connect-src 'self'";
+    CHECK(extpages::contentSecurityPolicyFor(cspManifest).find("connect-src 'self'") != std::string::npos);
+    cspManifest.contentSecurityPolicy = "default-src 'self'";
+    std::string effective = extpages::contentSecurityPolicyFor(cspManifest);
+    CHECK(effective.find("script-src 'self'") != std::string::npos);
+    CHECK(effective.find("object-src 'self'") != std::string::npos);
+    cspManifest.contentSecurityPolicy = "script-src 'self' https://cdn.example/x.js; object-src 'self'";
+    CHECK(extpages::contentSecurityPolicyFor(cspManifest).find("cdn.example") == std::string::npos);
+    CHECK(extpages::contentSecurityPolicyFor(cspManifest).find("script-src 'self'; object-src 'self'") != std::string::npos);
+
+    // Raw extension pages get the CSP meta tag and root-relative scripts stay inside the extension.
+    auto popupRaw = extpages::serveSchemeRequest(store, "safari-ext://" + m.id + "/popup.html", false, "webkit", 3);
+    CHECK(popupRaw.found);
+    CHECK(popupRaw.body.find("Content-Security-Policy") != std::string::npos);
+    CHECK(popupRaw.body.find("object-src") != std::string::npos);
+    auto inlinedPopup = extpages::serveSchemeRequest(store, "safari-ext://" + m.id + "/popup.html", true, "prompt", 3);
+    CHECK(inlinedPopup.found);
+    auto bgRaw = extpages::serveSchemeRequest(store, "safari-ext://" + m.id + "/background.html", false, "webkit", -1);
+    CHECK(bgRaw.found);
+    CHECK(bgRaw.body.find("Content-Security-Policy") != std::string::npos);
+
+    // Content script plan: injected bundle carries a random per-context token.
+    auto plan = extpages::contentScriptInjections(store, "https://example.com/page", 3, "document_start", "webkit");
+    CHECK_EQ(plan.size(), std::size_t(1));
+    if (!plan.empty()) {
+        CHECK_EQ(plan.front().contextId, extpages::contextIdForContent(3, m.id, "document_start"));
+        CHECK_EQ(plan.front().token.size(), std::size_t(32));
+        CHECK(plan.front().js.find("\"token\":\"") != std::string::npos);
+        CHECK(plan.front().js.find("self.vAPI.contentscript") != std::string::npos);
+        CHECK(plan.front().js.size() > std::size_t(2000));
+    }
+    auto secondPlan = extpages::contentScriptInjections(store, "https://example.com/page", 3, "document_start", "webkit");
+    if (!plan.empty() && !secondPlan.empty())
+        CHECK(plan.front().token != secondPlan.front().token);
+
+    // Runtime with security checks.
+    std::string runtimePath = util::pathJoin(extDir, "runtime-state.json");
+    ExtensionRuntime runtime(store, runtimePath);
+    std::vector<std::string> ops;
+    Json tab = Json::parse("{\"id\":1,\"index\":0,\"windowId\":1,\"active\":true,\"url\":\"https://example.com/\",\"title\":\"Example\",\"status\":\"complete\"}");
+    Json fakeTabs = Json::array();
+    fakeTabs.push(tab);
+    runtime.setHostCall([&](const std::string& op, const Json& args, const std::string&) -> Json {
+        ops.push_back(op);
+        if (op == "tabs.query")
+            return fakeTabs;
+        if (op == "tabs.get")
+            return tab;
+        if (op == "tabs.create" || op == "windows.create") {
+            Json copy = tab;
+            copy["url"] = args.getString("url", "");
+            return copy;
+        }
+        if (op == "windows.getAll") {
+            Json list = Json::array();
+            Json win = Json::object();
+            win["id"] = 1;
+            list.push(win);
+            return list;
+        }
+        if (op == "windows.get" || op == "windows.update") {
+            Json win = Json::object();
+            win["id"] = 1;
+            win["focused"] = true;
+            return win;
+        }
+        return Json(nullptr);
+    });
+    auto callFor = [&](const std::string& extensionId, const std::string& ctx, const std::string& token, const std::string& method, const Json& params) {
+        Json req = Json::object();
+        req["id"] = 1;
+        req["method"] = method;
+        req["params"] = params;
+        return Json::parse(runtime.handleRequestWithToken(extensionId, ctx, token, req.dump(-1), 1000));
+    };
+    runtime.registerContext(m.id, "bg", -1, "background", "safari-ext://" + m.id + "/background.html", "tok-ubo");
+    runtime.takeOutbound();
+    auto bgCall = [&](const std::string& method, const Json& params) { return callFor(m.id, "bg", "tok-ubo", method, params); };
+    CHECK_EQ(runtime.contextToken(m.id, "bg"), std::string("tok-ubo"));
+    Json r = callFor(m.id, "bg", "wrong-token", "runtime._hello", Json::object());
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("token") != std::string::npos);
+    r = callFor(m.id, "bg", "", "runtime._hello", Json::object());
+    CHECK(!r.getBool("ok"));
+    CHECK(bgCall("runtime._hello", Json::object()).getBool("ok"));
+
+    // Storage: sync quotas, reserved keys, getBytesInUse, session area (not persisted).
+    r = bgCall("storage.sync.set", Json::parse("{\"items\":{\"big\":\"" + std::string(9000, 'x') + "\"}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("QUOTA_BYTES_PER_ITEM") != std::string::npos);
+    CHECK(bgCall("storage.sync.set", Json::parse("{\"items\":{\"theme\":\"dark\"}}")).getBool("ok"));
+    r = bgCall("storage.sync.getBytesInUse", Json::parse("{\"keys\":\"theme\"}"));
+    CHECK(r.getBool("ok"));
+    CHECK(r.at("result").asInt() > 0);
+    r = bgCall("storage.local.set", Json::parse("{\"items\":{\"__proto__\":{\"polluted\":true}}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("Invalid storage key") != std::string::npos);
+    CHECK(bgCall("storage.session.set", Json::parse("{\"items\":{\"ephemeral\":42}}")).getBool("ok"));
+    r = bgCall("storage.session.get", Json::parse("{\"keys\":\"ephemeral\"}"));
+    CHECK(r.getBool("ok"));
+    CHECK_EQ(r.at("result").getInt("ephemeral", 0), 42);
+    r = bgCall("storage.local.set", Json::parse("{\"items\":{\"remembered\":\"yes\"}}"));
+    CHECK(r.getBool("ok"));
+    runtime.save();
+    ExtensionRuntime reloaded(store, runtimePath);
+    CHECK(!reloaded.getStorage(m.id, "session").contains("ephemeral"));
+    CHECK_EQ(reloaded.getStorage(m.id, "local").getString("remembered"), std::string("yes"));
+
+    // Declarative webRequest filters: broad filters are refused; specific, host-permitted ones work.
+    r = bgCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"http://*/*\"]}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("every URL") != std::string::npos);
+    r = bgCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"<all_urls>\"]}}"));
+    CHECK(!r.getBool("ok"));
+    r = bgCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"https://ads.example/*\"],\"types\":[\"main_frame\"]}}"));
+    CHECK(r.getBool("ok"));
+    CHECK(runtime.shouldBlockUrl("https://ads.example/ad.js", "https://example.com/", "document"));
+    CHECK(!runtime.shouldBlockUrl("https://good.example/", "https://example.com/", "document"));
+
+    // Tab navigation schemes and API host checks.
+    r = bgCall("tabs.create", Json::parse("{\"props\":{\"url\":\"javascript:alert(1)\"}}"));
+    CHECK(!r.getBool("ok"));
+    r = bgCall("tabs.create", Json::parse("{\"props\":{\"url\":\"data:text/html,<b>x</b>\"}}"));
+    CHECK(!r.getBool("ok"));
+    r = bgCall("tabs.create", Json::parse("{\"props\":{\"url\":\"file:///etc/passwd\"}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(bgCall("tabs.create", Json::parse("{\"props\":{\"url\":\"https://new.example/\"}}")).getBool("ok"));
+    r = bgCall("tabs.update", Json::parse("{\"tabId\":1,\"props\":{\"url\":\"file:///tmp/x\"}}"));
+    CHECK(!r.getBool("ok"));
+    ops.clear();
+    r = bgCall("tabs.executeScript", Json::parse("{\"tabId\":1,\"details\":{\"code\":\"1+1\"}}"));
+    CHECK(r.getBool("ok"));
+    CHECK(r.at("result").isArray());
+    CHECK(bgCall("tabs.insertCSS", Json::parse("{\"tabId\":1,\"details\":{\"code\":\"body{color:red}\"}}")).getBool("ok"));
+    CHECK(bgCall("tabs.removeCSS", Json::parse("{\"tabId\":1,\"details\":{\"code\":\"body{color:red}\"}}")).getBool("ok"));
+    auto sawOp = [&](const std::string& name) { return std::find(ops.begin(), ops.end(), name) != ops.end(); };
+    CHECK(sawOp("tabs.executeScript"));
+    CHECK(sawOp("tabs.insertCSS"));
+    CHECK(sawOp("tabs.removeCSS"));
+    r = bgCall("windows.get", Json::parse("{\"windowId\":1}"));
+    CHECK(r.getBool("ok"));
+    CHECK_EQ(r.at("result").getInt("id", 0), 1);
+    r = bgCall("windows.getAll", Json::object());
+    CHECK(r.getBool("ok"));
+    CHECK_EQ(r.at("result").size(), std::size_t(1));
+    CHECK(bgCall("windows.update", Json::parse("{\"windowId\":1,\"props\":{\"focused\":true}}")).getBool("ok"));
+
+    // Extension without permissions: no storage, no tabs URL/title, no script injection, no blocking.
+    std::string src2 = tempPath("noperm-src");
+    util::ensureDir(src2);
+    util::writeFileAtomic(util::pathJoin(src2, "bg.js"), "self.noPerm = true;");
+    util::writeFileAtomic(util::pathJoin(src2, "manifest.json"),
+        "{\"manifest_version\":2,\"name\":\"No Perm\",\"version\":\"1.0\",\"background\":{\"scripts\":[\"bg.js\"]}}");
+    ExtensionManifest noPerm = loadExtensionFromDirectory(src2, &error);
+    CHECK(noPerm.valid);
+    CHECK(store.installFromDirectory(src2, &error));
+    runtime.registerContext(noPerm.id, "bg", -1, "background", "safari-ext://" + noPerm.id + "/_generated_background_page.html", "tok-np");
+    runtime.takeOutbound();
+    auto npCall = [&](const std::string& method, const Json& params) { return callFor(noPerm.id, "bg", "tok-np", method, params); };
+    r = npCall("storage.local.get", Json::parse("{\"keys\":null}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("storage") != std::string::npos);
+    r = npCall("tabs.query", Json::parse("{\"queryInfo\":{}}"));
+    CHECK(r.getBool("ok"));
+    CHECK_EQ(r.at("result").size(), std::size_t(1));
+    if (r.at("result").isArray() && r.at("result").size() > 0) {
+        const Json& visible = r.at("result").at(std::size_t(0));
+        CHECK_EQ(visible.getInt("id", 0), 1);
+        CHECK(!visible.contains("url"));
+        CHECK(!visible.contains("title"));
+    }
+    r = npCall("tabs.executeScript", Json::parse("{\"tabId\":1,\"details\":{\"code\":\"1+1\"}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("host permission") != std::string::npos);
+    r = npCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"https://example.com/*\"]}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("webRequestBlocking") != std::string::npos);
+}
+
 static void testStartPageAndScripts()
 {
     page_scripts::StartPageData data;
@@ -996,6 +1254,7 @@ int main()
     testContentBlocker();
     testExtensions();
     testExtensionRuntime();
+    testExtensionSecurity();
     testStartPageAndScripts();
 
     std::filesystem::remove_all(gTempRoot, ec);

@@ -5,22 +5,51 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 
 namespace browser {
 namespace extpages {
 
 namespace {
 
+bool pathWithinDirectory(const std::filesystem::path& root, const std::filesystem::path& file)
+{
+    auto rootIt = root.begin();
+    auto fileIt = file.begin();
+    for (; rootIt != root.end(); ++rootIt, ++fileIt) {
+        if (fileIt == file.end() || *rootIt != *fileIt)
+            return false;
+    }
+    return fileIt != file.end();
+}
+
 std::string readExtFile(const ExtensionManifest& manifest, const std::string& rel, bool* ok = nullptr)
 {
+    if (ok)
+        *ok = false;
     std::string safe = ExtensionManifest::safeRelativePath(rel);
-    if (safe.empty()) {
-        if (ok)
-            *ok = false;
+    if (safe.empty() || manifest.directory.empty())
         return std::string();
+    std::error_code ec;
+    std::filesystem::path root = std::filesystem::weakly_canonical(std::filesystem::path(manifest.directory), ec);
+    if (ec)
+        root = std::filesystem::path(manifest.directory).lexically_normal();
+    std::filesystem::path file = std::filesystem::weakly_canonical(root / std::filesystem::path(safe), ec);
+    if (ec || !pathWithinDirectory(root, file))
+        return std::string(); // symbolic links and paths outside the extension are refused
+    if (!std::filesystem::is_regular_file(file, ec) || ec) {
+        // Fall back to the unresolved path when the canonical form is unavailable.
+        if (!util::fileExists(util::pathJoin(manifest.directory, safe)))
+            return std::string();
+    } else {
+        std::uintmax_t size = std::filesystem::file_size(file, ec);
+        if (ec || size > 32ull * 1024 * 1024)
+            return std::string();
     }
     std::string text;
     bool found = util::readFile(util::pathJoin(manifest.directory, safe), text);
+    if (found && text.size() > 32ull * 1024 * 1024)
+        return std::string();
     if (ok)
         *ok = found;
     return found ? text : std::string();
@@ -246,9 +275,29 @@ std::string injectBootstrap(const std::string& html, const std::string& bootstra
     return tag + html;
 }
 
+std::string injectIntoHead(const std::string& html, const std::string& tag)
+{
+    std::string lower = util::toLower(html);
+    std::size_t head = findTag(lower, "head");
+    if (head != std::string::npos) {
+        std::size_t end = lower.find('>', head);
+        if (end != std::string::npos)
+            return html.substr(0, end + 1) + tag + html.substr(end + 1);
+    }
+    return tag + html;
+}
+
+std::string cspMetaTag(const ExtensionManifest& manifest)
+{
+    return "<meta http-equiv=\"Content-Security-Policy\" content=\"" + util::htmlEscape(contentSecurityPolicyFor(manifest)) + "\">";
+}
+
 std::string backgroundPageHtml(const ExtensionManifest& manifest, bool inlineScripts, const std::string& bootstrap)
 {
-    std::string html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + util::htmlEscape(manifest.name) + " (background)</title></head><body>";
+    std::string html = "<!doctype html><html><head><meta charset=\"utf-8\">";
+    if (!inlineScripts)
+        html += cspMetaTag(manifest);
+    html += "<title>" + util::htmlEscape(manifest.name) + " (background)</title></head><body>";
     if (inlineScripts) {
         html += "<script>" + bootstrap + "</script>";
         for (const auto& script : manifest.backgroundScripts) {
@@ -281,6 +330,66 @@ Json resolvedManifest(const ExtensionManifest& manifest)
 }
 } // namespace
 
+std::string contentSecurityPolicyFor(const ExtensionManifest& manifest)
+{
+    const std::string fallback = "script-src 'self'; object-src 'self'";
+    std::string policy = util::trim(manifest.contentSecurityPolicy);
+    if (policy.empty())
+        return fallback;
+    // Manifest V2 extension pages may not load remote code, inline scripts or eval.
+    static const char* forbidden[] = { "'unsafe-inline'", "'unsafe-eval'", "wasm-unsafe-eval", "http:", "https:", "data:", "blob:", "filesystem:", "*" };
+    std::string lower = util::toLower(policy);
+    for (const char* token : forbidden) {
+        if (lower.find(token) != std::string::npos)
+            return fallback;
+    }
+    std::string result;
+    bool hasScript = false;
+    bool hasObject = false;
+    for (const auto& rawDirective : util::split(policy, ';')) {
+        std::string directive = util::trim(rawDirective);
+        if (directive.empty())
+            continue;
+        std::vector<std::string> parts;
+        for (const auto& part : util::split(directive, ' ')) {
+            std::string trimmed = util::trim(part);
+            if (!trimmed.empty())
+                parts.push_back(util::toLower(trimmed));
+        }
+        if (parts.empty())
+            continue;
+        const std::string& name = parts.front();
+        bool controlled = name == "script-src" || name == "object-src" || name == "default-src" || name == "worker-src";
+        if (controlled) {
+            bool safe = true;
+            for (std::size_t i = 1; i < parts.size(); ++i) {
+                if (parts[i] != "'self'" && parts[i] != "'none'")
+                    safe = false;
+            }
+            if (!safe)
+                return fallback;
+        }
+        if (name == "script-src")
+            hasScript = true;
+        if (name == "object-src")
+            hasObject = true;
+        if (!result.empty())
+            result += "; ";
+        result += util::join(parts, " ");
+    }
+    if (!hasScript) {
+        if (!result.empty())
+            result += "; ";
+        result += "script-src 'self'";
+    }
+    if (!hasObject) {
+        if (!result.empty())
+            result += "; ";
+        result += "object-src 'self'";
+    }
+    return result.empty() ? fallback : result;
+}
+
 std::string manifestJson(const ExtensionManifest& manifest)
 {
     return resolvedManifest(manifest).dump(-1);
@@ -291,11 +400,12 @@ std::string messagesJson(const ExtensionManifest& manifest)
     return manifest.messages.isObject() ? manifest.messages.dump(-1) : std::string("{}");
 }
 
-std::string bootstrapJs(const ExtensionManifest& manifest, const std::string& contextId, const std::string& contextType, int tabId, const std::string& pageUrl, const std::string& transport)
+std::string bootstrapJs(const ExtensionManifest& manifest, const std::string& contextId, const std::string& contextType, int tabId, const std::string& pageUrl, const std::string& transport, const std::string& token)
 {
     Json boot = Json::object();
     boot["extId"] = manifest.id;
     boot["contextId"] = contextId;
+    boot["token"] = token;
     boot["contextType"] = contextType;
     boot["tabId"] = tabId;
     boot["url"] = pageUrl;
@@ -355,9 +465,11 @@ std::vector<Injection> contentScriptInjections(const ExtensionStore& store, cons
         if (!hasJs && !hasCss)
             continue;
         std::string contextId = contextIdForContent(tabId, manifest.id, runAt);
+        std::string token = util::randomHex(16);
         Json boot = Json::object();
         boot["extId"] = manifest.id;
         boot["contextId"] = contextId;
+        boot["token"] = token;
         boot["contextType"] = "content";
         boot["tabId"] = tabId;
         boot["url"] = pageUrl;
@@ -373,16 +485,37 @@ std::vector<Injection> contentScriptInjections(const ExtensionStore& store, cons
         js += "(function(){\n";
         js += scripts::shimJs();
         js += "\nvar chrome = window.__safariExtBoot(" + boot.dump(-1) + ");\nvar browser = chrome;\n";
-        js += "(function(){\n";
         if (hasCss) {
             js += "(function(){var s=document.createElement('style');s.setAttribute('data-safari-ext'," + util::jsString(manifest.id) + ");s.textContent=" + util::jsString(cssBundle) + ";(document.head||document.documentElement).appendChild(s);})();\n";
         }
-        if (hasJs)
+        if (hasJs) {
+            // Give the extension its own chrome/browser names without writing them onto the page's
+            // window object. Window methods are bound to the real window so DOM brand checks pass.
+            js += "var __safariExtExtra = {};\n";
+            js += "var __safariExtGlobal = new Proxy(window, {\n";
+            js += "  get: function(t, p) {\n";
+            js += "    if (p === 'chrome' || p === 'browser') return chrome;\n";
+            js += "    if (p === 'window' || p === 'self' || p === 'globalThis') return __safariExtGlobal;\n";
+            js += "    if (Object.prototype.hasOwnProperty.call(__safariExtExtra, p)) return __safariExtExtra[p];\n";
+            js += "    var v = Reflect.get(t, p, t);\n";
+            js += "    return typeof v === 'function' ? v.bind(t) : v;\n";
+            js += "  },\n";
+            js += "  set: function(t, p, v) {\n";
+            js += "    if (p === 'chrome' || p === 'browser') return true;\n";
+            js += "    if (Object.prototype.hasOwnProperty.call(t, p)) { try { return Reflect.set(t, p, v, t); } catch (e) {} }\n";
+            js += "    __safariExtExtra[p] = v; return true;\n";
+            js += "  },\n";
+            js += "  has: function(t, p) { return Object.prototype.hasOwnProperty.call(__safariExtExtra, p) || (p in t); }\n";
+            js += "});\n";
+            js += "(function(self, globalThis, window, chrome, browser){\n";
             js += "try {\n" + jsBundle + "\n} catch (e) { console.error('[safari-ext] content script error in " + manifest.id + ":', e); }\n";
-        js += "}).call(window);\n})();";
+            js += "}).call(__safariExtGlobal, __safariExtGlobal, __safariExtGlobal, __safariExtGlobal, chrome, browser);\n";
+        }
+        js += "})();";
         Injection injection;
         injection.extensionId = manifest.id;
         injection.contextId = contextId;
+        injection.token = std::move(token);
         injection.runAt = runAt;
         injection.js = std::move(js);
         injections.push_back(std::move(injection));
@@ -438,13 +571,15 @@ SchemeReply serveSchemeRequest(const ExtensionStore& store, const std::string& u
     std::string extension = util::extensionOf(rel);
     reply.found = true;
     if (extension == "html" || extension == "htm") {
-        reply.mime = "text/html";
+        reply.mime = "text/html; charset=utf-8";
         std::string bootstrap = bootstrapJs(*manifest, "page", "page", tabId, url, transport);
         if (inlineResources) {
             std::string inlined = inlineHtmlResources(*manifest, content, rel);
             reply.body = injectBootstrap(inlined, bootstrap);
         } else {
-            reply.body = content;
+            // Raw extension pages get the effective CSP; the bootstrap arrives as a document-start
+            // user script and is not subject to the page policy on the desktop engines.
+            reply.body = injectIntoHead(content, cspMetaTag(*manifest));
         }
         return reply;
     }

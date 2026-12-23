@@ -47,14 +47,20 @@ data class ExtensionManifest(
 }
 
 object ManifestParser {
-    /** Chrome-compatible relative path guard ("../", absolute paths and drive letters are rejected). */
+    /** Chrome-compatible relative path guard. Leading "/" means the extension root; traversal,
+     *  schemes, drive letters and control characters are rejected. */
     fun safeRelativePath(path: String): String {
         var p = path.trim().replace('\\', '/')
+        if (p.isEmpty() || p.any { it.code < 0x20 || it.code == 0x7f }) return ""
+        p = p.trimStart('/')
         if (p.isEmpty()) return ""
-        if (p.startsWith("/")) return ""
-        if (p.length > 1 && p[1] == ':') return ""
-        if (p.split('/').any { it == ".." }) return ""
-        return p
+        val parts = mutableListOf<String>()
+        for (part in p.split('/')) {
+            if (part.isEmpty() || part == ".") continue
+            if (part == ".." || part.contains(':')) return ""
+            parts.add(part)
+        }
+        return parts.joinToString("/")
     }
 
     fun fnv1aHex(value: String): String {
@@ -198,7 +204,10 @@ object ManifestParser {
             val icon = bestIconFrom(action.opt("default_icon"))
             if (icon.isNotEmpty()) icons["action"] = icon
         }
-        val optionsPage = safeRelativePath(str(root, "options_page"))
+        var optionsPage = safeRelativePath(str(root, "options_page"))
+        if (optionsPage.isEmpty()) {
+            root.optJSONObject("options_ui")?.let { optionsPage = safeRelativePath(str(it, "page")) }
+        }
 
         val contentScripts = mutableListOf<ContentScriptRule>()
         root.optJSONArray("content_scripts")?.let { arr ->

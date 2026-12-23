@@ -346,10 +346,10 @@ void MainWindow::buildChrome()
     // ---- Tab strip ----
     auto* tabRow = new QWidget(chrome_);
     tabRow->setObjectName("tabBarRow");
-    tabRow->setFixedHeight(38);
+    tabRow->setFixedHeight(30);
     auto* tabRowLayout = new QHBoxLayout(tabRow);
-    tabRowLayout->setContentsMargins(6, 0, 6, 0);
-    tabRowLayout->setSpacing(2);
+    tabRowLayout->setContentsMargins(8, 0, 8, 0);
+    tabRowLayout->setSpacing(4);
     tabBar_ = new QTabBar(tabRow);
     tabBar_->setExpanding(false);
     tabBar_->setDrawBase(false);
@@ -362,6 +362,8 @@ void MainWindow::buildChrome()
     tabBar_->setContextMenuPolicy(Qt::CustomContextMenu);
     tabNewButton_ = makeToolButton(IconKind::Plus, iconColor, QStringLiteral("New Tab (right-click for Private Tab)"), false, 16);
     tabNewButton_->setObjectName(QStringLiteral("tabNewButton"));
+    tabNewButton_->setFixedSize(24, 22);
+    tabNewButton_->setIconSize(QSize(14, 14));
     tabRowLayout->addWidget(tabBar_, 1);
     tabRowLayout->addWidget(tabNewButton_);
     chromeLayout->addWidget(tabRow);
@@ -405,27 +407,34 @@ void MainWindow::buildChrome()
     auto* toolbar = new QWidget(chrome_);
     toolbar->setObjectName("toolbar");
     auto* toolbarLayout = new QHBoxLayout(toolbar);
-    toolbarLayout->setContentsMargins(10, 6, 10, 6);
-    toolbarLayout->setSpacing(3);
+    toolbarLayout->setContentsMargins(8, 4, 8, 5);
+    toolbarLayout->setSpacing(4);
 
-    sidebarButton_ = makeToolButton(IconKind::Sidebar, muted, QStringLiteral("Show/Hide Sidebar"), true);
-    backButton_ = makeToolButton(IconKind::Back, iconColor, QStringLiteral("Back"));
-    forwardButton_ = makeToolButton(IconKind::Forward, iconColor, QStringLiteral("Forward"));
+    sidebarButton_ = makeToolButton(IconKind::Sidebar, muted, QStringLiteral("Show/Hide Sidebar"), true, 16);
+    sidebarButton_->setObjectName(QStringLiteral("sidebarButton"));
+    sidebarButton_->setFixedSize(24, 24);
+    backButton_ = makeToolButton(IconKind::Back, iconColor, QStringLiteral("Back"), false, 16);
+    forwardButton_ = makeToolButton(IconKind::Forward, iconColor, QStringLiteral("Forward"), false, 16);
+    // Safari's conjoined glossy back/forward capsule.
+    backButton_->setObjectName(QStringLiteral("backButton"));
+    forwardButton_->setObjectName(QStringLiteral("forwardButton"));
+    backButton_->setFixedSize(29, 24);
+    forwardButton_->setFixedSize(29, 24);
     backButton_->setEnabled(false);
     forwardButton_->setEnabled(false);
 
     addressFrame_ = new QFrame(toolbar);
     addressFrame_->setObjectName("addressFrame");
     addressFrame_->setProperty("focused", false);
-    addressFrame_->setFixedHeight(32);
+    addressFrame_->setFixedHeight(26);
     addressFrame_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     addressFrame_->setMinimumWidth(220);
     auto* addressLayout = new QHBoxLayout(addressFrame_);
-    addressLayout->setContentsMargins(7, 1, 3, 1);
+    addressLayout->setContentsMargins(5, 1, 3, 1);
     addressLayout->setSpacing(2);
     securityIcon_ = new QLabel(addressFrame_);
     securityIcon_->setObjectName("addressIcon");
-    securityIcon_->setFixedSize(18, 18);
+    securityIcon_->setFixedSize(16, 16);
     securityIcon_->setAlignment(Qt::AlignCenter);
     addressEdit_ = new QLineEdit(addressFrame_);
     addressEdit_->setObjectName("addressEdit");
@@ -433,19 +442,27 @@ void MainWindow::buildChrome()
     addressEdit_->setPlaceholderText(QStringLiteral("Search or enter website name"));
     addressEdit_->setClearButtonEnabled(false);
     addressEdit_->installEventFilter(this);
-    popupButton_ = makeToolButton(IconKind::Warning, QColor(0xe0, 0x8a, 0x00), QStringLiteral("Pop-up blocked — click to show the blocked window in a new tab"), false, 15);
+    popupButton_ = makeToolButton(IconKind::Warning, QColor(0xe0, 0x8a, 0x00), QStringLiteral("Pop-up blocked — click to show the blocked window in a new tab"), false, 14);
     popupButton_->setVisible(false);
-    readerButton_ = makeToolButton(IconKind::Reader, iconColor, QStringLiteral("Show Reader"), true, 18);
+    readerButton_ = makeToolButton(IconKind::Reader, iconColor, QStringLiteral("Show Reader"), true, 16);
     readerButton_->setVisible(false);
     addressLayout->addWidget(securityIcon_);
     addressLayout->addWidget(addressEdit_, 1);
     addressLayout->addWidget(popupButton_);
     addressLayout->addWidget(readerButton_);
 
-    reloadButton_ = makeToolButton(IconKind::Reload, iconColor, QStringLiteral("Reload this page"));
-    shareButton_ = makeToolButton(IconKind::Share, iconColor, QStringLiteral("Share"));
-    downloadsButton_ = makeToolButton(IconKind::Download, iconColor, QStringLiteral("Show Downloads"));
-    newTabButton_ = makeToolButton(IconKind::Plus, iconColor, QStringLiteral("New Tab"));
+    reloadButton_ = makeToolButton(IconKind::Reload, iconColor, QStringLiteral("Reload this page"), false, 15);
+    shareButton_ = makeToolButton(IconKind::Share, muted, QStringLiteral("Share"), false, 15);
+    downloadsButton_ = makeToolButton(IconKind::Download, muted, QStringLiteral("Show Downloads"), false, 15);
+    newTabButton_ = makeToolButton(IconKind::Plus, iconColor, QStringLiteral("New Tab"), false, 15);
+    reloadButton_->setObjectName(QStringLiteral("reloadButton"));
+    shareButton_->setObjectName(QStringLiteral("shareButton"));
+    downloadsButton_->setObjectName(QStringLiteral("downloadsButton"));
+    newTabButton_->setObjectName(QStringLiteral("newTabButton"));
+    reloadButton_->setFixedSize(27, 24);
+    shareButton_->setFixedSize(23, 24);
+    downloadsButton_->setFixedSize(23, 24);
+    newTabButton_->setFixedSize(27, 24);
 
     extensionButtonsLayout_ = new QHBoxLayout;
     extensionButtonsLayout_->setContentsMargins(0, 0, 0, 0);
@@ -530,10 +547,10 @@ void MainWindow::buildChrome()
     // ---- Bookmarks bar ----
     bookmarksBar_ = new QWidget(chrome_);
     bookmarksBar_->setObjectName("bookmarksBar");
-    bookmarksBar_->setFixedHeight(32);
+    bookmarksBar_->setFixedHeight(25);
     bookmarksBarLayout_ = new QHBoxLayout(bookmarksBar_);
-    bookmarksBarLayout_->setContentsMargins(10, 3, 10, 3);
-    bookmarksBarLayout_->setSpacing(2);
+    bookmarksBarLayout_->setContentsMargins(10, 2, 10, 2);
+    bookmarksBarLayout_->setSpacing(1);
     chromeLayout->addWidget(bookmarksBar_);
 
     // ---- Content ----
@@ -1644,7 +1661,7 @@ void MainWindow::onTabLoadFinished(Tab& tab, bool ok, const std::string& error)
     }
     if (ctx_.extensionRuntime) {
         Json info = tabJson(tab);
-        ctx_.extensionRuntime->tabEvent("updated", tab.id, Json::object(), info);
+        ctx_.extensionRuntime->tabEvent("tabs.onUpdated", tab.id, Json::object(), info);
         if (!tab.privateMode)
             ctx_.extensionRuntime->save();
     }
@@ -2421,7 +2438,8 @@ void MainWindow::showAbout()
     QMessageBox::about(this, QStringLiteral("About WebKit Browser"),
         QStringLiteral("<b>WebKit Browser</b> 1.0<br><br>"
                        "A Safari-style browser built only on WebKit — no Chromium, no Blink, no Qt WebEngine.<br><br>"
-                       "Rendering engine: %1<br>Platform: %2<br>Manifest V2 extensions: built-in chrome.* runtime%3")
+                       "Rendering engine: %1<br>Platform: %2<br>Manifest V2 extensions: built-in chrome.* runtime%3<br><br>"
+                       "Licensed under the Apple Public Source License 2.0 (APSL 2.0). See the LICENSE file.")
             .arg(engineName, QString::fromStdString(ctx_.platformName()), detail));
 }
 

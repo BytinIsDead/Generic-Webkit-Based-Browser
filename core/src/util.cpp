@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 namespace browser {
@@ -292,6 +293,20 @@ std::string sanitizeFilename(const std::string& name)
         out = "download";
     if (out.size() > 180)
         out.resize(180);
+    return out;
+}
+
+std::string randomHex(std::size_t bytes)
+{
+    std::random_device device;
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes * 2);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        unsigned value = device() & 0xffu;
+        out.push_back(digits[value >> 4]);
+        out.push_back(digits[value & 0x0fu]);
+    }
     return out;
 }
 

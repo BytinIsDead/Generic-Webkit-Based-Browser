@@ -114,6 +114,11 @@ std::string injectCssJs(const std::string& css, const std::string& attribute)
     return "(function(){var s=document.createElement('style');s.setAttribute('data-safari-style'," + jsString(attribute) + ");s.textContent=" + jsString(css) + ";(document.head||document.documentElement).appendChild(s);return 'ok';})()";
 }
 
+std::string removeCssJs(const std::string& css, const std::string& attribute)
+{
+    return "(function(){var a=" + jsString(attribute) + ";var c=" + jsString(css) + ";document.querySelectorAll('style[data-safari-style]').forEach(function(s){if(s.getAttribute('data-safari-style')!==a)return;if(!c||s.textContent===c)s.remove();});return 'ok';})()";
+}
+
 std::string startPageHtml(const StartPageData& data)
 {
     auto shortcut = [&](const std::string& action) -> std::string {

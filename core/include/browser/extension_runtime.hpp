@@ -51,8 +51,10 @@ public:
     ExtensionRuntime(ExtensionStore& store, std::string stateFile = std::string());
     void setHostCall(HostCall call);
 
-    // Contexts
-    void registerContext(const std::string& extensionId, const std::string& contextId, int tabId, const std::string& kind, const std::string& url);
+    // Contexts. registerContext returns the capability token required by handleRequestWithToken;
+    // callers may pass their own token (for example the token embedded in a content script).
+    std::string registerContext(const std::string& extensionId, const std::string& contextId, int tabId, const std::string& kind, const std::string& url, const std::string& token = std::string());
+    std::string contextToken(const std::string& extensionId, const std::string& contextId) const;
     void unregisterContext(const std::string& extensionId, const std::string& contextId);
     void unregisterTab(int tabId);
     bool isRegistered(const std::string& extensionId, const std::string& contextId) const;
@@ -60,7 +62,10 @@ public:
 
     // JavaScript -> native. Returns the JSON response, or "" when the response will be
     // delivered later through takeOutbound() (runtime.sendMessage / tabs.sendMessage).
+    // handleRequest is for trusted native callers; handleRequestWithToken verifies the
+    // per-context capability token sent by the page-side shim.
     std::string handleRequest(const std::string& extensionId, const std::string& contextId, const std::string& requestJson, long long nowMs = 0);
+    std::string handleRequestWithToken(const std::string& extensionId, const std::string& contextId, const std::string& token, const std::string& requestJson, long long nowMs = 0);
     std::vector<ExtensionOutbound> takeOutbound();
 
     // Host events relayed to extension contexts.
@@ -86,11 +91,13 @@ private:
         std::string contextId;
         std::string kind;
         std::string url;
+        std::string token; // unguessable capability token
         int tabId = -1;
     };
     struct Pending {
         std::string extensionId;
         std::string contextId; // requester
+        std::string kind;      // "runtime" or "tabs" (which kind of context may answer)
         int requestId = 0;
         long long createdAt = 0;
     };
@@ -99,6 +106,7 @@ private:
         std::vector<std::string> types;
     };
 
+    std::string handleRequestInternal(const std::string& extensionId, const std::string& contextId, const std::string& requestJson, long long nowMs);
     void loadState();
     void enqueueEvent(const std::string& extensionId, const std::string& contextId, const std::string& event, const Json& data);
     void enqueueEventToExtension(const std::string& extensionId, const std::string& event, const Json& data, const std::string& exceptContextId = std::string());

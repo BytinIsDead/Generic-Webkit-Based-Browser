@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 
 namespace browser {
 
@@ -75,6 +76,103 @@ bool globMatch(const std::string& pattern, std::size_t p, const std::string& tex
     return t == text.size();
 }
 
+std::filesystem::path canonicalPath(const std::string& path)
+{
+    std::error_code ec;
+    std::filesystem::path result = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+    return ec ? std::filesystem::path(path).lexically_normal() : result;
+}
+
+bool isPathWithin(const std::filesystem::path& root, const std::filesystem::path& candidate)
+{
+    auto rootIt = root.begin();
+    auto candidateIt = candidate.begin();
+    for (; rootIt != root.end(); ++rootIt, ++candidateIt) {
+        if (candidateIt == candidate.end() || *rootIt != *candidateIt)
+            return false;
+    }
+    return candidateIt != candidate.end();
+}
+
+// Copies an unpacked extension without following symbolic links and with hard size limits.
+bool copyExtensionTree(const std::filesystem::path& source, const std::filesystem::path& target, std::string* error)
+{
+    constexpr std::uintmax_t kMaxExtensionBytes = 128ull * 1024 * 1024;
+    constexpr std::size_t kMaxExtensionFiles = 4096;
+    std::error_code ec;
+    std::filesystem::create_directories(target, ec);
+    if (ec) {
+        if (error)
+            *error = "Cannot create extension directory: " + ec.message();
+        return false;
+    }
+    std::uintmax_t totalBytes = 0;
+    std::size_t fileCount = 0;
+    std::filesystem::recursive_directory_iterator it(source, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::filesystem::directory_entry& entry = *it;
+        std::error_code statusError;
+        std::filesystem::file_status status = entry.symlink_status(statusError);
+        if (statusError || std::filesystem::is_symlink(status)) {
+            if (error)
+                *error = "Extensions cannot contain symbolic links: " + entry.path().filename().generic_string();
+            return false;
+        }
+        std::filesystem::path relative = std::filesystem::relative(entry.path(), source, statusError);
+        if (statusError || relative.empty() || *relative.begin() == ".." || relative.is_absolute()) {
+            if (error)
+                *error = "Extension contains an invalid path";
+            return false;
+        }
+        std::filesystem::path destination = target / relative;
+        if (std::filesystem::is_directory(status)) {
+            std::filesystem::create_directories(destination, statusError);
+            if (statusError) {
+                if (error)
+                    *error = "Cannot copy extension directory: " + statusError.message();
+                return false;
+            }
+            continue;
+        }
+        if (!std::filesystem::is_regular_file(status)) {
+            if (error)
+                *error = "Extensions can only contain regular files and directories";
+            return false;
+        }
+        if (++fileCount > kMaxExtensionFiles) {
+            if (error)
+                *error = "Extension contains too many files";
+            return false;
+        }
+        std::uintmax_t size = std::filesystem::file_size(entry.path(), statusError);
+        if (statusError) {
+            if (error)
+                *error = "Cannot read extension file size: " + statusError.message();
+            return false;
+        }
+        totalBytes += size;
+        if (totalBytes > kMaxExtensionBytes) {
+            if (error)
+                *error = "Extension is larger than the 128 MiB limit";
+            return false;
+        }
+        std::filesystem::create_directories(destination.parent_path(), statusError);
+        std::filesystem::copy_file(entry.path(), destination, std::filesystem::copy_options::overwrite_existing, statusError);
+        if (statusError) {
+            if (error)
+                *error = "Cannot copy extension files: " + statusError.message();
+            return false;
+        }
+    }
+    if (ec) {
+        if (error)
+            *error = "Cannot read extension files: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
 std::string bestIconFrom(const Json& value)
 {
     if (value.isString())
@@ -131,21 +229,63 @@ std::string ExtensionManifest::iconPath() const
     return icons.begin()->second;
 }
 
+bool ExtensionManifest::hasHostPermission(const std::string& url) const
+{
+    auto covers = [&](const std::vector<std::string>& list) {
+        for (const auto& pattern : list) {
+            if (pattern == "<all_urls>")
+                return true;
+            if (pattern.find("://") != std::string::npos && isValidMatchPattern(pattern) && matchPattern(pattern, url))
+                return true;
+        }
+        return false;
+    };
+    return covers(permissions) || covers(hostPermissions);
+}
+
+bool ExtensionManifest::isWebAccessibleResource(const std::string& path) const
+{
+    std::string rel = safeRelativePath(path);
+    if (rel.empty())
+        return false;
+    for (const auto& pattern : webAccessibleResources) {
+        if (globMatch(pattern, 0, rel, 0))
+            return true;
+    }
+    return false;
+}
+
 std::string ExtensionManifest::safeRelativePath(const std::string& path)
 {
     std::string p = util::trim(path);
     if (p.empty())
         return std::string();
     p = util::replaceAll(p, "\\", "/");
-    if (p.front() == '/')
-        return std::string();
-    if (p.size() > 1 && p[1] == ':')
-        return std::string();
-    for (const auto& part : util::split(p, '/')) {
-        if (part == "..")
+    for (unsigned char c : p) {
+        if (c < 0x20 || c == 0x7f)
             return std::string();
     }
-    return p;
+    // Chromium treats a leading "/" in manifest and page paths as the extension root.
+    std::size_t start = 0;
+    while (start < p.size() && p[start] == '/')
+        ++start;
+    p = p.substr(start);
+    if (p.empty())
+        return std::string();
+    std::vector<std::string> parts;
+    for (const auto& part : util::split(p, '/')) {
+        if (part.empty() || part == ".")
+            continue;
+        if (part == "..")
+            return std::string();
+        // Reject drive letters, NTFS streams and URL schemes in file paths.
+        if (part.find(':') != std::string::npos)
+            return std::string();
+        parts.push_back(part);
+    }
+    if (parts.empty())
+        return std::string();
+    return util::join(parts, "/");
 }
 
 bool validateMatchPattern(const std::string& pattern, bool* matchesAllSchemes)
@@ -314,6 +454,28 @@ ExtensionManifest parseExtensionManifest(const std::string& manifestText, const 
     m.permissions = stringArray(root.at("permissions"));
     m.optionalPermissions = stringArray(root.at("optional_permissions"));
     m.hostPermissions = stringArray(root.at("host_permissions"));
+    auto validateHostPatterns = [&](const std::vector<std::string>& list, const char* what) -> std::string {
+        for (const auto& pattern : list) {
+            if (pattern == "<all_urls>" || pattern.find("://") == std::string::npos)
+                continue;
+            if (!isValidMatchPattern(pattern))
+                return std::string("invalid ") + what + " pattern: " + pattern;
+        }
+        return std::string();
+    };
+    for (const auto& list : { std::cref(m.permissions), std::cref(m.optionalPermissions), std::cref(m.hostPermissions) }) {
+        std::string patternError = validateHostPatterns(list.get(), "host permission");
+        if (!patternError.empty())
+            return fail(patternError);
+    }
+    m.contentSecurityPolicy = root.getString("content_security_policy");
+    m.incognito = root.getString("incognito");
+    for (const auto& raw : stringArray(root.at("web_accessible_resources"))) {
+        std::string rel = ExtensionManifest::safeRelativePath(raw);
+        if (rel.empty())
+            return fail("web_accessible_resources path is not allowed: " + raw);
+        m.webAccessibleResources.push_back(rel);
+    }
     m.defaultTitle = resolveMessagePlaceholders(root.getString("default_title"), m.messages);
 
     const Json& icons = root.at("icons");
@@ -334,8 +496,13 @@ ExtensionManifest parseExtensionManifest(const std::string& manifestText, const 
                 return fail("background script path is not allowed: " + script);
             m.backgroundScripts.push_back(rel);
         }
-        std::string page = ExtensionManifest::safeRelativePath(background.getString("page"));
-        m.backgroundPage = page;
+        std::string rawPage = background.getString("page");
+        if (!rawPage.empty()) {
+            std::string page = ExtensionManifest::safeRelativePath(rawPage);
+            if (page.empty())
+                return fail("background page path is not allowed: " + rawPage);
+            m.backgroundPage = page;
+        }
         if (m.backgroundScripts.empty() && !m.backgroundPage.empty()) {
             // A background page is loaded as-is; its scripts run from its own HTML.
         }
@@ -344,8 +511,13 @@ ExtensionManifest parseExtensionManifest(const std::string& manifestText, const 
     // browser_action / page_action.
     const Json& action = root.at("browser_action").isObject() ? root.at("browser_action") : root.at("page_action");
     if (action.isObject()) {
-        std::string popup = ExtensionManifest::safeRelativePath(action.getString("default_popup"));
-        m.popup = popup;
+        std::string rawPopup = action.getString("default_popup");
+        if (!rawPopup.empty()) {
+            std::string popup = ExtensionManifest::safeRelativePath(rawPopup);
+            if (popup.empty())
+                return fail("browser action popup path is not allowed: " + rawPopup);
+            m.popup = popup;
+        }
         std::string title = resolveMessagePlaceholders(action.getString("default_title"), m.messages);
         if (!title.empty())
             m.defaultTitle = title;
@@ -353,7 +525,15 @@ ExtensionManifest parseExtensionManifest(const std::string& manifestText, const 
         if (!icon.empty())
             m.icons["action"] = icon;
     }
-    m.optionsPage = ExtensionManifest::safeRelativePath(root.getString("options_page"));
+    std::string rawOptions = root.getString("options_page");
+    const Json& optionsUi = root.at("options_ui");
+    if (rawOptions.empty() && optionsUi.isObject())
+        rawOptions = optionsUi.getString("page");
+    if (!rawOptions.empty()) {
+        m.optionsPage = ExtensionManifest::safeRelativePath(rawOptions);
+        if (m.optionsPage.empty())
+            return fail("options page path is not allowed: " + rawOptions);
+    }
 
     // Content scripts.
     const Json& scripts = root.at("content_scripts");
@@ -472,7 +652,9 @@ void ExtensionStore::loadAll()
     if (!extensionsDir_.empty() && std::filesystem::is_directory(extensionsDir_, ec)) {
         std::vector<std::filesystem::path> dirs;
         for (const auto& entry : std::filesystem::directory_iterator(extensionsDir_, ec)) {
-            if (entry.is_directory(ec))
+            std::error_code statusError;
+            std::filesystem::file_status status = entry.symlink_status(statusError);
+            if (!statusError && std::filesystem::is_directory(status))
                 dirs.push_back(entry.path());
         }
         std::sort(dirs.begin(), dirs.end());
@@ -578,15 +760,23 @@ bool ExtensionStore::installFromDirectory(const std::string& sourceDirectory, st
     while (cleanSource.size() > 1 && cleanSource.back() == '/')
         cleanSource.pop_back();
     std::string targetName = util::sanitizeFilename(util::baseName(cleanSource));
+    if (targetName.empty() || targetName == "." || targetName == "..")
+        targetName = util::sanitizeFilename(extensionIdForDirectory(sourceDirectory));
     std::string targetDir = util::pathJoin(extensionsDir_, targetName);
-    std::error_code ec;
-    std::filesystem::remove_all(targetDir, ec);
-    std::filesystem::copy(std::filesystem::path(sourceDirectory), std::filesystem::path(targetDir),
-        std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
+    std::filesystem::path canonicalRoot = canonicalPath(extensionsDir_);
+    std::filesystem::path canonicalTarget = canonicalPath(targetDir);
+    std::filesystem::path canonicalSource = canonicalPath(sourceDirectory);
+    if (canonicalTarget.parent_path() != canonicalRoot) {
         if (error)
-            *error = "Cannot copy extension files: " + ec.message();
+            *error = "Invalid extension install target";
         return false;
+    }
+    // Reinstalling the already-installed directory: keep the files and just reload the record.
+    if (canonicalSource != canonicalTarget) {
+        std::error_code ec;
+        std::filesystem::remove_all(targetDir, ec);
+        if (!copyExtensionTree(std::filesystem::path(sourceDirectory), std::filesystem::path(targetDir), error))
+            return false;
     }
     ExtensionManifest installed = loadExtensionFromDirectory(targetDir, &validationError);
     if (!installed.valid) {
@@ -608,8 +798,13 @@ bool ExtensionStore::uninstall(const std::string& id)
 {
     for (auto it = records_.begin(); it != records_.end(); ++it) {
         if (it->manifest.id == id) {
-            std::error_code ec;
-            std::filesystem::remove_all(it->manifest.directory, ec);
+            // Only delete directories that are really inside the extensions directory.
+            std::filesystem::path root = canonicalPath(extensionsDir_);
+            std::filesystem::path directory = canonicalPath(it->manifest.directory);
+            if (!root.empty() && isPathWithin(root, directory)) {
+                std::error_code ec;
+                std::filesystem::remove_all(it->manifest.directory, ec);
+            }
             records_.erase(it);
             saveState();
             return true;

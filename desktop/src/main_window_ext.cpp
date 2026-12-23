@@ -335,11 +335,12 @@ void MainWindow::startExtensionHosts()
         if (!engine)
             continue;
         setupExtensionEngineCallbacks(engine.get(), manifest.id, "bg");
-        engine->setDocumentStartScript(extpages::bootstrapJs(manifest, "bg", "background", -1, bgUrl, "webkit"));
+        std::string token = util::randomHex(16);
         if (ctx_.extensionRuntime) {
-            ctx_.extensionRuntime->registerContext(manifest.id, "bg", -1, "background", bgUrl);
+            ctx_.extensionRuntime->registerContext(manifest.id, "bg", -1, "background", bgUrl, token);
             extensionContextEngines_[manifest.id + "|bg"] = engine.get();
         }
+        engine->setDocumentStartScript(extpages::bootstrapJs(manifest, "bg", "background", -1, bgUrl, "webkit", token));
         BackgroundHost host;
         host.extId = manifest.id;
         host.engine = std::move(engine);
@@ -408,14 +409,22 @@ std::string MainWindow::handleExtensionMessage(const std::string& message)
 {
     if (!ctx_.extensionRuntime || !ctx_.settings.enableExtensions)
         return std::string();
+    if (message.size() > 4ull * 1024 * 1024)
+        return std::string();
     Json envelope = Json::parse(message);
+    if (!envelope.isObject())
+        return std::string();
     std::string extId = envelope.getString("ext");
     std::string ctxId = envelope.getString("ctx");
+    std::string token = envelope.getString("token");
     if (extId.empty() || ctxId.empty())
         return std::string();
-    // The page sends {ext, ctx, req}; the runtime takes the inner request {id, method, params}.
+    // The page sends {ext, ctx, token, req}; the runtime takes the inner request
+    // {id, method, params} and verifies the per-context capability token.
     Json request = envelope.contains("req") ? envelope.at("req") : envelope;
-    std::string reply = ctx_.extensionRuntime->handleRequest(extId, ctxId, request.dump(), util::nowMillis());
+    if (!request.isObject())
+        return std::string();
+    std::string reply = ctx_.extensionRuntime->handleRequestWithToken(extId, ctxId, token, request.dump(), util::nowMillis());
     if (!reply.empty()) {
         // Direct answers come back as {id, ok, result|error}; the WebKit transport delivers
         // responses to the page as {pendingId, ok, result|error} (see resources/js/shim.js).
@@ -476,7 +485,7 @@ void MainWindow::injectContentScripts(Tab& tab)
     for (const char* stage : stages) {
         std::vector<extpages::Injection> plan = extpages::contentScriptInjections(*ctx_.extensions, tab.url, tab.id, stage, "webkit");
         for (const auto& injection : plan) {
-            ctx_.extensionRuntime->registerContext(injection.extensionId, injection.contextId, tab.id, "content", tab.url);
+            ctx_.extensionRuntime->registerContext(injection.extensionId, injection.contextId, tab.id, "content", tab.url, injection.token);
             std::string key = injection.extensionId + "|" + injection.contextId;
             extensionContextEngines_[key] = engine;
             tab.extContextKeys.push_back(key);
@@ -637,11 +646,12 @@ void MainWindow::openActionPopup(const std::string& extId, const std::string& po
         return;
     }
     setupExtensionEngineCallbacks(engine, extId, "page");
-    engine->setDocumentStartScript(extpages::bootstrapJs(*manifest, "page", "page", tabId, popupUrl, "webkit"));
+    std::string token = util::randomHex(16);
     if (ctx_.extensionRuntime) {
-        ctx_.extensionRuntime->registerContext(extId, "page", tabId, "page", popupUrl);
+        ctx_.extensionRuntime->registerContext(extId, "page", tabId, "page", popupUrl, token);
         extensionContextEngines_[extId + "|page"] = engine;
     }
+    engine->setDocumentStartScript(extpages::bootstrapJs(*manifest, "page", "page", tabId, popupUrl, "webkit", token));
 
     const int popupWidth = 360;
     const int popupHeight = 440;
@@ -812,6 +822,35 @@ Json MainWindow::extensionHostCall(const std::string& operation, const Json& arg
         if (tab && !code.empty())
             tab->host->engine()->evaluateJavaScript(page_scripts::injectCssJs(code, "safari-ext-css"), nullptr);
         return Json(nullptr);
+    }
+    if (operation == "tabs.removeCSS") {
+        Tab* tab = tabById(static_cast<int>(args.getInt("tabId", -1)));
+        std::string code;
+        Json details = args.at("details");
+        if (details.isObject())
+            code = details.getString("code", "");
+        if (tab && tab->host && tab->host->engine())
+            tab->host->engine()->evaluateJavaScript(page_scripts::removeCssJs(code, "safari-ext-css"), nullptr);
+        return Json(nullptr);
+    }
+    if (operation == "windows.get" || operation == "windows.update" || operation == "windows.getAll") {
+        Json windowObj = Json::object();
+        windowObj.set("id", 1);
+        windowObj.set("focused", true);
+        windowObj.set("state", "normal");
+        windowObj.set("type", "normal");
+        windowObj.set("incognito", false);
+        windowObj.set("alwaysOnTop", false);
+        Json windowTabs = Json::array();
+        for (const auto& tabPtr : tabs_)
+            windowTabs.push(tabJson(*tabPtr));
+        windowObj.set("tabs", windowTabs);
+        if (operation == "windows.getAll") {
+            Json all = Json::array();
+            all.push(windowObj);
+            return all;
+        }
+        return windowObj;
     }
     return Json(nullptr);
 }

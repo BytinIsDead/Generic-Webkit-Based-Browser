@@ -37,6 +37,8 @@ std::string extensionOf(const std::string& path);
 std::string getEnv(const std::string& name);
 std::string sanitizeFilename(const std::string& name);
 std::string fnv1aHex(const std::string& value);
+// Cryptographically seeded random bytes as lowercase hex (used for extension capability tokens).
+std::string randomHex(std::size_t bytes);
 std::string formatBytes(long long bytes);
 std::string mimeTypeForExtension(const std::string& extension);
 std::string normalizeWhitespace(const std::string& value);

@@ -44,6 +44,8 @@ std::vector<std::string> parseFaviconCandidates(const std::string& jsonText);
 
 // Injects a style sheet with the given CSS (used for content-blocker CSS rules and content script CSS).
 std::string injectCssJs(const std::string& css, const std::string& attribute = "safari-injected-style");
+// Removes styles with the given attribute. When css is non-empty, only the matching style is removed.
+std::string removeCssJs(const std::string& css = std::string(), const std::string& attribute = "safari-injected-style");
 
 // Built-in start page (Top Sites grid, favorites, private banner).
 struct StartPageData {

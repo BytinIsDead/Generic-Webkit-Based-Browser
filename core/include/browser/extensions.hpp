@@ -38,6 +38,9 @@ struct ExtensionManifest {
     std::vector<std::string> permissions;
     std::vector<std::string> optionalPermissions;
     std::vector<std::string> hostPermissions;
+    std::vector<std::string> webAccessibleResources; // normalized extension-relative globs
+    std::string contentSecurityPolicy;                // manifest content_security_policy (MV2 string)
+    std::string incognito;
     std::vector<std::string> backgroundScripts;
     std::string backgroundPage;
     std::vector<ContentScript> contentScripts;
@@ -45,6 +48,11 @@ struct ExtensionManifest {
     Json messages; // merged _locales messages
 
     bool hasPermission(const std::string& permission) const;
+    // True when the extension was granted a host permission pattern (MV2 "permissions" /
+    // host_permissions) that matches the URL.
+    bool hasHostPermission(const std::string& url) const;
+    // True when the extension exposes the path to web pages through web_accessible_resources.
+    bool isWebAccessibleResource(const std::string& path) const;
     bool hasBackground() const { return !backgroundPage.empty() || !backgroundScripts.empty(); }
     // Best icon path ("48" preferred), or "" when none is declared.
     std::string iconPath() const;
