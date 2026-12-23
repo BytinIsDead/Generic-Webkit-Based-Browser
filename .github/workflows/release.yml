@@ -1,0 +1,93 @@
+name: Release
+
+# Publishes a GitHub Release with the Linux tar.gz, Windows zip and Android APK produced by
+# a successful Build workflow run for a push to main. Running as a separate workflow keeps
+# release uploads out of the Build workflow's cancel-in-progress concurrency group.
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: GitHub Release
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: webkit-browser-linux-${{ github.event.workflow_run.id }}
+          path: release-assets/linux
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: webkit-browser-windows-${{ github.event.workflow_run.id }}
+          path: release-assets/windows
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: webkit-browser-android-${{ github.event.workflow_run.id }}
+          path: release-assets/android
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: gwb-build-${{ github.event.workflow_run.run_number }}
+          RELEASE_TITLE: GWB build ${{ github.event.workflow_run.run_number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          while IFS= read -r -d '' file; do
+            cp "$file" release-files/
+          done < <(find release-assets -type f -print0)
+          if [ -f release-files/app-debug.apk ]; then
+            mv release-files/app-debug.apk release-files/webkit-browser-android-debug.apk
+          fi
+          ls -lh release-files
+          [ -n "$(ls -A release-files)" ] || { echo "No release assets found" >&2; exit 1; }
+          short_sha="${RUN_SHA::7}"
+          cat > release-notes.md <<EOF
+          Automated GWB release from a green push to \`${RUN_BRANCH}\`.
+
+          - Commit: [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${RUN_SHA})
+          - Workflow run: [#${RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID})
+          - Built from: \`${RUN_BRANCH}\`
+
+          ## Downloads
+
+          - **Linux** — \`webkit-browser-linux-*.tar.gz\` (Qt 6 + WebKitGTK desktop browser)
+          - **Windows** — \`webkit-browser-windows-*.zip\` (WinCairo + Qt 6 desktop browser)
+          - **Android** — \`webkit-browser-android-debug.apk\` (debug APK, WPEView)
+
+          The release assets are the same artifacts uploaded by this build run. Core tests passed in its Linux job before this release was created.
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-files/* --clobber
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+          else
+            gh release create "$RELEASE_TAG" release-files/* --target "$RUN_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+          fi

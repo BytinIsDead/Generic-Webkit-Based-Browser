@@ -8,8 +8,9 @@ name: Build
 #             ships Visual Studio 2026, whose MSVC STL 14.52 requires Clang 22 or newer,
 #             while the runner's LLVM is Clang 20 (error STL1000).
 #   android - Ubuntu: Gradle + Android SDK, WPEView APK
-#   release - after a green push to main, publishes a GitHub Release with the Linux tar.gz,
-#             Windows zip and Android APK from that run (GITHUB_TOKEN with contents: write).
+# Publishing a GitHub Release with those artifacts is done by release.yml, triggered when
+# this workflow completes successfully for a push to main (separate concurrency group, so a
+# new push cannot cancel an in-flight release upload).
 # macOS and iOS CI jobs are TEMPORARILY DISABLED. Their source code, local build scripts
 # (scripts/build-macos.sh, ci/platforms/macos.sh, ci/platforms/ios.sh) and docs stay in the repo.
 # The WinCairo build on Windows is the longest job; its WebKit checkout and Release build
@@ -366,83 +367,3 @@ jobs:
           path: android-build.log
           if-no-files-found: ignore
           retention-days: 7
-
-  release:
-    name: GitHub Release
-    needs: [select, linux, windows, android]
-    # Publish a release for every green push to main. Pull requests and partial manual runs
-    # do not create releases.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.select.outputs.run_linux == 'true' && needs.select.outputs.run_windows == 'true' && needs.select.outputs.run_android == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    # Separate concurrency group from the build runs: a new push must not cancel an
-    # in-flight release upload. New pushes queue a pending release without cancelling it.
-    concurrency:
-      group: release-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.select.outputs.ref }}
-          fetch-depth: 0
-
-      - name: Download Linux package
-        uses: actions/download-artifact@v4
-        with:
-          name: webkit-browser-linux-${{ github.run_id }}
-          path: release-assets/linux
-
-      - name: Download Windows package
-        uses: actions/download-artifact@v4
-        with:
-          name: webkit-browser-windows-${{ github.run_id }}
-          path: release-assets/windows
-
-      - name: Download Android APK
-        uses: actions/download-artifact@v4
-        with:
-          name: webkit-browser-android-${{ github.run_id }}
-          path: release-assets/android
-
-      - name: Create or update GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: gwb-build-${{ github.run_number }}
-          RELEASE_TITLE: GWB build ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          mkdir -p release-files
-          while IFS= read -r -d '' file; do
-            cp "$file" release-files/
-          done < <(find release-assets -type f -print0)
-          if [ -f release-files/app-debug.apk ]; then
-            mv release-files/app-debug.apk release-files/webkit-browser-android-debug.apk
-          fi
-          ls -lh release-files
-          [ -n "$(ls -A release-files)" ] || { echo "No release assets found" >&2; exit 1; }
-          short_sha="${GITHUB_SHA::7}"
-          cat > release-notes.md <<EOF
-          Automated GWB release from a green push to \`main\`.
-
-          - Commit: [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
-          - Workflow run: [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
-          - Built from: \`${GITHUB_REF_NAME}\`
-
-          ## Downloads
-
-          - **Linux** — \`webkit-browser-linux-*.tar.gz\` (Qt 6 + WebKitGTK desktop browser)
-          - **Windows** — \`webkit-browser-windows-*.zip\` (WinCairo + Qt 6 desktop browser)
-          - **Android** — \`webkit-browser-android-debug.apk\` (debug APK, WPEView)
-
-          The release assets are the same artifacts uploaded by this workflow run. Core tests passed in the Linux job before the release was created.
-          EOF
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-files/* --clobber
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
-          else
-            gh release create "$RELEASE_TAG" release-files/* --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
-          fi
