@@ -158,10 +158,14 @@ jobs:
             echo "[webkit] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
             echo "[webkit] clang-cl: $(command -v clang-cl || echo 'not found')"
             cd "${WEBKIT_SRC}"
+            # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner); they are not needed
+            # and TestWebKitAPI BitVector.cpp fails with the current Windows SDK (small macro).
             if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
-              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release
+              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release \
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF
             else
-              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release
+              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release \
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF
             fi
           ) 2>&1 | tee webkit-build.log
           code=${PIPESTATUS[0]}

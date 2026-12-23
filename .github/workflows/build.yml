@@ -186,8 +186,9 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
           echo "Upstream WebKit ${WEBKIT_REF} is ${sha}"
 
-      - name: Cache WebKit WinCairo source and build
-        uses: actions/cache@v4
+      - name: Restore WebKit WinCairo cache
+        id: webkit-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             C:\webkit-src
@@ -237,6 +238,19 @@ jobs:
             bash ci/annotate-log.sh windows-build.log 40
             exit "${code}"
           fi
+
+      # Save the WebKit tree even when the browser build below fails, so the next run is
+      # incremental instead of a full WinCairo rebuild. Cache errors must not fail a green job.
+      - name: Save WebKit WinCairo cache
+        if: always() && steps.webkit-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
 
       - name: Upload Windows package
         if: always()

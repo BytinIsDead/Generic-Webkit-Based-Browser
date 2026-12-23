@@ -103,10 +103,14 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
     if [[ -z "${BUILD_ARGS}" ]]; then
         # Current upstream build-webkit selects the Windows port automatically on Windows
         # (--wincairo was removed; --win is the port flag). --release builds Release.
+        # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner): they are not needed
+        # for the browser, and BitVector.cpp in TestWebKitAPI does not compile with the
+        # current Windows SDK, which defines "small" as a macro in rpcndr.h.
+        TEST_ARGS="--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF"
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
-            BUILD_ARGS="--wincairo --release"
+            BUILD_ARGS="--wincairo --release ${TEST_ARGS}"
         else
-            BUILD_ARGS="--release"
+            BUILD_ARGS="--release ${TEST_ARGS}"
         fi
     fi
 

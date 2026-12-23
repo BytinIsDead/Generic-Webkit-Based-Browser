@@ -54,6 +54,11 @@ REM Configure and build the current upstream Windows port (WinCairo) in Release 
 perl Tools\Scripts\build-webkit --release
 ```
 
+CI adds `--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF` to skip
+WebKit's own test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them,
+and `Tools/TestWebKitAPI/Tests/WTF/BitVector.cpp` does not compile with the current Windows SDK
+(10.0.26100), where `rpcndr.h` defines `small` as a macro.
+
 Notes:
 
 * **Clang and STL versions must match.** Visual Studio 2026 (MSVC STL 14.5x) requires Clang 22 or
