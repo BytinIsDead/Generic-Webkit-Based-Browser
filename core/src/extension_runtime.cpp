@@ -4,6 +4,7 @@
 #include "browser/util.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 
 namespace browser {

@@ -239,19 +239,8 @@ jobs:
             exit "${code}"
           fi
 
-      # Save the WebKit tree even when the browser build below fails, so the next run is
-      # incremental instead of a full WinCairo rebuild. Cache errors must not fail a green job.
-      - name: Save WebKit WinCairo cache
-        if: always() && steps.webkit-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            C:\webkit-src
-            !C:\webkit-src\WebKitBuild
-            C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
-
+      # Upload the package and the failure log before the cache save below: saving the
+      # multi-gigabyte WebKit tree can take over ten minutes and must not delay them.
       - name: Upload Windows package
         if: always()
         uses: actions/upload-artifact@v4
@@ -269,6 +258,19 @@ jobs:
           path: windows-build.log
           if-no-files-found: ignore
           retention-days: 7
+
+      # Save the WebKit tree even when the browser build above fails, so the next run is
+      # incremental instead of a full WinCairo rebuild. Cache errors must not fail a green job.
+      - name: Save WebKit WinCairo cache
+        if: always() && steps.webkit-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
 
   android:
     name: Android build (WPEView)
