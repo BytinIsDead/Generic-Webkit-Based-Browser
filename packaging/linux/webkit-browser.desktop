@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=WebKit Browser
+Name=GWB
 GenericName=Web Browser
-Comment=A fast, Safari-style web browser built on WebKit
+Comment=GWB — Generic WebKit Browser, an old-Safari-style web browser built on WebKit
 Comment[de]=Ein schneller, Safari-ähnlicher Webbrowser auf WebKit-Basis
 Comment[fr]=Un navigateur Web rapide de style Safari construit sur WebKit
 Exec=webkit-browser %U
@@ -13,4 +13,4 @@ Categories=Network;WebBrowser;
 MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/about;
 StartupNotify=true
 StartupWMClass=webkit-browser
-Keywords=web;browser;internet;webkit;safari;
+Keywords=web;browser;internet;webkit;safari;gwb;

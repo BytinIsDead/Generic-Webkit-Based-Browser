@@ -194,9 +194,9 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
           restore-keys: |
-            wincairo-v2-${{ runner.os }}-
+            wincairo-v3-${{ runner.os }}-
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -270,7 +270,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v2-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
 
   android:
     name: Android build (WPEView)

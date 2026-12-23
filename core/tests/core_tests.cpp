@@ -1,7 +1,9 @@
 // Self-contained tests for the shared browser core. No test framework is required.
 // Build: g++ -std=c++17 -Icore/include core/src/*.cpp core/tests/core_tests.cpp -o core_tests
+#include "browser/adblock.hpp"
 #include "browser/autofill.hpp"
 #include "browser/bookmarks.hpp"
+#include "browser/cookies.hpp"
 #include "browser/content_blocker.hpp"
 #include "browser/downloads.hpp"
 #include "browser/extension_pages.hpp"
@@ -1269,6 +1271,324 @@ static void testStartPageAndScripts()
     CHECK_EQ(icons.size(), std::size_t(1));
 }
 
+static bool validWebkitDomains(const Json& value, bool requireStar)
+{
+    if (!value.isArray() || value.size() == 0)
+        return false;
+    for (const auto& item : value.items()) {
+        if (!item.isString())
+            return false;
+        std::string domain = item.asString();
+        if (domain.empty() || domain.size() > 254)
+            return false;
+        if (requireStar) {
+            if (domain[0] != '*')
+                return false;
+            domain.erase(0, 1);
+        }
+        if (domain.empty())
+            return false;
+        bool valid = true;
+        for (char c : domain) {
+            bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+            valid = valid && ok;
+        }
+        if (!valid)
+            return false;
+    }
+    return true;
+}
+
+static void checkWebkitRules(const Json& rules, bool requireStarDomains)
+{
+    static const char* allowedActions[] = { "block", "ignore-previous-rules", "css-display-none" };
+    static const char* allowedTypes[] = { "document", "image", "style-sheet", "script", "font", "raw", "svg-document", "media" };
+    for (const auto& rule : rules.items()) {
+        CHECK(rule.isObject());
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        CHECK(trigger.isObject());
+        CHECK(action.isObject());
+        std::string urlFilter = trigger.getString("url-filter");
+        CHECK(!urlFilter.empty());
+        CHECK(urlFilter.size() <= 900);
+        CHECK(urlFilter.find('|') == std::string::npos);
+        CHECK(urlFilter.find("{{") == std::string::npos);
+        bool asciiOnly = true;
+        for (unsigned char c : urlFilter)
+            asciiOnly = asciiOnly && c >= 0x20 && c <= 0x7e;
+        CHECK(asciiOnly);
+        bool hasIf = trigger.contains("if-domain");
+        bool hasUnless = trigger.contains("unless-domain");
+        CHECK(!(hasIf && hasUnless));
+        if (hasIf)
+            CHECK(validWebkitDomains(trigger.at("if-domain"), requireStarDomains));
+        if (hasUnless)
+            CHECK(validWebkitDomains(trigger.at("unless-domain"), requireStarDomains));
+        if (trigger.contains("resource-type")) {
+            const Json& types = trigger.at("resource-type");
+            CHECK(types.isArray() && types.size() > 0);
+            for (const auto& item : types.items()) {
+                bool known = false;
+                for (const char* allowed : allowedTypes)
+                    known = known || item.asString() == allowed;
+                CHECK(known);
+            }
+        }
+        if (trigger.contains("load-type")) {
+            const Json& types = trigger.at("load-type");
+            CHECK(types.isArray() && types.size() > 0);
+            for (const auto& item : types.items())
+                CHECK(item.asString() == "first-party" || item.asString() == "third-party");
+        }
+        std::string actionType = action.getString("type");
+        bool knownAction = false;
+        for (const char* allowed : allowedActions)
+            knownAction = knownAction || actionType == allowed;
+        CHECK(knownAction);
+        if (actionType == "css-display-none") {
+            std::string selector = action.getString("selector");
+            CHECK(!selector.empty() && selector.size() <= 1024);
+            CHECK(selector.find("{") == std::string::npos);
+        }
+    }
+}
+
+static void testAdblock()
+{
+    AdblockCompiler compiler;
+    compiler.addFilterList(
+        "[Adblock Plus 2.0]\n"
+        "! comment\n"
+        "||ads.example.com^$third-party,script\n"
+        "||tracker.test^$xmlhttprequest,domain=news.test|~ok.news.test\n"
+        "@@||ads.example.com/allowed.js$script\n"
+        "example.com##.ad-banner\n"
+        "~quiet.example.com##.promo, .sponsored\n"
+        "##+js(set-constant, foo, true)\n"
+        "example.com#@#.ad-banner\n"
+        "example.com#?#div:has-text(Ad)\n"
+        "/regex-[0-9]+/\n"
+        "||cdn.test^$redirect=noopjs\n"
+        "||pop.test^$popup\n"
+        "||Multi.Example.COM^$domain=News.Example.com\n"
+        "||wild.test/ads/*^$image\n"
+        "###\n"
+        "# hosts style comment\n"
+        "\n");
+    AdblockStats stats;
+    std::string json = compiler.compileToJson(&stats);
+    std::string error;
+    Json parsed = Json::parse(json, &error);
+    CHECK(error.empty());
+    CHECK(parsed.isArray());
+    CHECK_EQ(stats.lists, std::size_t(1));
+    CHECK_EQ(parsed.size(), stats.totalRules());
+    CHECK_EQ(stats.networkRules, std::size_t(4));
+    CHECK_EQ(stats.exceptionRules, std::size_t(2));
+    CHECK_EQ(stats.cosmeticRules, std::size_t(2));
+    CHECK(stats.skipped >= 5);
+    checkWebkitRules(parsed, true);
+
+    bool sawScriptBlock = false;
+    bool sawCancel = false;
+    bool sawDomainBlock = false;
+    bool sawWildcardImage = false;
+    bool sawAllow = false;
+    bool sawCosmeticIf = false;
+    bool sawCosmeticUnless = false;
+    for (const auto& rule : parsed.items()) {
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        std::string type = action.getString("type");
+        std::string urlFilter = trigger.getString("url-filter");
+        if (type == "block" && urlFilter == "^[a-z][a-z0-9+.-]*://([^/]*\\.)?ads\\.example\\.com[^a-zA-Z0-9_.%-]") {
+            sawScriptBlock = true;
+            CHECK(trigger.contains("resource-type"));
+            CHECK_EQ(trigger.at("resource-type").at(std::size_t(0)).asString(), std::string("script"));
+            CHECK_EQ(trigger.at("load-type").at(std::size_t(0)).asString(), std::string("third-party"));
+        }
+        if (type == "ignore-previous-rules" && urlFilter.find("allowed\\.js") != std::string::npos)
+            sawAllow = true;
+        if (type == "ignore-previous-rules" && trigger.contains("if-domain") && trigger.at("if-domain").at(std::size_t(0)).asString() == "*ok.news.test")
+            sawCancel = true;
+        if (type == "block" && trigger.contains("if-domain")) {
+            const std::string& domain = trigger.at("if-domain").at(std::size_t(0)).asString().empty() ? std::string() : trigger.at("if-domain").at(std::size_t(0)).asString();
+            if (domain == "*news.example.com") {
+                sawDomainBlock = true;
+                CHECK_EQ(trigger.at("if-domain").size(), std::size_t(1));
+            }
+        }
+        if (type == "block" && trigger.contains("resource-type") && trigger.at("resource-type").at(std::size_t(0)).asString() == "image" && urlFilter.find("wild\\.test") != std::string::npos)
+            sawWildcardImage = true;
+        if (type == "css-display-none") {
+            std::string selector = action.getString("selector");
+            if (selector == ".ad-banner") {
+                sawCosmeticIf = true;
+                CHECK_EQ(urlFilter, std::string(".*"));
+                CHECK(trigger.contains("if-domain"));
+                CHECK_EQ(trigger.at("if-domain").at(std::size_t(0)).asString(), std::string("*example.com"));
+            }
+            if (selector == ".promo, .sponsored") {
+                sawCosmeticUnless = true;
+                CHECK(trigger.contains("unless-domain"));
+                CHECK_EQ(trigger.at("unless-domain").at(std::size_t(0)).asString(), std::string("*quiet.example.com"));
+            }
+        }
+    }
+    CHECK(sawScriptBlock);
+    CHECK(sawAllow);
+    CHECK(sawCancel);
+    CHECK(sawDomainBlock);
+    CHECK(sawWildcardImage);
+    CHECK(sawCosmeticIf);
+    CHECK(sawCosmeticUnless);
+
+    CHECK_EQ(mergeContentBlockerJson("[]", "[]"), std::string("[]"));
+    CHECK_EQ(mergeContentBlockerJson("", ""), std::string("[]"));
+    CHECK_EQ(mergeContentBlockerJson("[{\"a\":1}]", ""), std::string("[{\"a\":1}]"));
+    CHECK_EQ(mergeContentBlockerJson("[{\"a\":1}]", "[{\"b\":2}]"), std::string("[{\"a\":1},{\"b\":2}]"));
+
+    CHECK(discoverFilterLists("", {}).empty());
+    CHECK_EQ(filterListsSignature({}), util::fnv1aHex("")); // stable digest of the empty input
+
+    // Real uBlock Origin package (gitignored build helper, present in the development workspace).
+    const std::string uboDir = "build/ubo-release/ext/uBlock0.chromium";
+    if (util::fileExists(util::pathJoin(uboDir, "manifest.json"))) {
+        std::vector<std::string> files = discoverFilterLists("", { uboDir });
+        CHECK(files.size() >= 6);
+        AdblockCompileResult result = compileAdblockFilterFiles(files);
+        CHECK(result.ok);
+        CHECK(result.stats.lists >= 6);
+        CHECK(result.stats.networkRules >= 50000);
+        CHECK(result.stats.cosmeticRules >= 15000);
+        CHECK(result.stats.exceptionRules >= 1000);
+        CHECK(result.stats.totalRules() <= 149500);
+        CHECK_EQ(files[0].find("/assets/ublock/") != std::string::npos, true);
+        Json real = Json::parse(result.rulesJson, &error);
+        CHECK(error.empty());
+        CHECK(real.isArray());
+        if (real.isArray()) {
+            CHECK_EQ(real.size(), result.stats.totalRules());
+            CHECK(real.size() <= 149500);
+            checkWebkitRules(real, true);
+            bool sawYoutubeAds = false;
+            bool sawDoubleclick = false;
+            bool sawTaboola = false;
+            bool sawGoogleSyndication = false;
+            for (const auto& rule : real.items()) {
+                const std::string& urlFilter = rule.at("trigger").getString("url-filter");
+                sawYoutubeAds = sawYoutubeAds || urlFilter.find("youtube\\.com/api/stats/ads") != std::string::npos;
+                sawDoubleclick = sawDoubleclick || urlFilter.find("doubleclick\\.net") != std::string::npos;
+                sawTaboola = sawTaboola || urlFilter.find("taboola\\.com") != std::string::npos;
+                sawGoogleSyndication = sawGoogleSyndication || urlFilter.find("googlesyndication\\.com") != std::string::npos;
+            }
+            CHECK(sawYoutubeAds);
+            CHECK(sawDoubleclick);
+            CHECK(sawTaboola);
+            CHECK(sawGoogleSyndication);
+        }
+        std::string signatureA = filterListsSignature(files);
+        CHECK_EQ(signatureA.size(), std::size_t(16));
+        std::string signatureB = filterListsSignature(files);
+        CHECK_EQ(signatureA, signatureB);
+    }
+}
+
+static void testFirefoxCookies()
+{
+    FirefoxCookieImportResult main = readFirefoxCookiesFile("core/tests/fixtures/firefox-cookies.sqlite");
+    CHECK(main.ok);
+    if (!main.ok)
+        std::fprintf(stderr, "cookie fixture error: %s\n", main.error.c_str());
+    CHECK_EQ(main.cookies.size(), std::size_t(255));
+    auto findCookie = [](const std::vector<ImportedCookie>& list, const std::string& name) -> const ImportedCookie* {
+        for (const auto& cookie : list) {
+            if (cookie.name == name)
+                return &cookie;
+        }
+        return nullptr;
+    };
+    const ImportedCookie* sid = findCookie(main.cookies, "sid");
+    CHECK(sid != nullptr);
+    if (sid) {
+        CHECK_EQ(sid->value, std::string("abc123"));
+        CHECK_EQ(sid->domain, std::string("example.com"));
+        CHECK_EQ(sid->path, std::string("/"));
+        CHECK(sid->secure);
+        CHECK(sid->httpOnly);
+        CHECK_EQ(sid->sameSite, 1);
+        CHECK_EQ(sid->expiry, 4102444800LL);
+    }
+    const ImportedCookie* pref = findCookie(main.cookies, "pref");
+    CHECK(pref != nullptr);
+    if (pref) {
+        CHECK_EQ(pref->domain, std::string(".example.com"));
+        CHECK(!pref->secure);
+        CHECK(!pref->httpOnly);
+        CHECK_EQ(pref->sameSite, 2);
+    }
+    const ImportedCookie* session = findCookie(main.cookies, "session");
+    CHECK(session != nullptr);
+    if (session) {
+        CHECK_EQ(session->expiry, 0LL);
+        CHECK_EQ(session->path, std::string("/app"));
+        CHECK_EQ(session->domain, std::string(".session.test"));
+        CHECK_EQ(session->sameSite, 0);
+    }
+    const ImportedCookie* utf8 = findCookie(main.cookies, "utf8");
+    CHECK(utf8 != nullptr);
+    if (utf8)
+        CHECK_EQ(utf8->value, std::string("caf\xc3\xa9-\xe2\x98\x83"));
+    const ImportedCookie* big = findCookie(main.cookies, "big");
+    CHECK(big != nullptr);
+    if (big) {
+        CHECK_EQ(big->value.size(), std::size_t(5000));
+        CHECK_EQ(big->path, std::string("/deep"));
+    }
+    const ImportedCookie* bulk249 = findCookie(main.cookies, "bulk249");
+    CHECK(bulk249 != nullptr);
+    if (bulk249)
+        CHECK_EQ(bulk249->value, std::string("v249"));
+
+    FirefoxCookieImportResult missing = readFirefoxCookiesFile("core/tests/fixtures/no-such-cookies.sqlite");
+    CHECK(!missing.ok);
+    CHECK(!missing.error.empty());
+    std::string notDb = tempPath("not-a-db.sqlite");
+    util::writeFileAtomic(notDb, "this is not a sqlite database");
+    FirefoxCookieImportResult bad = readFirefoxCookiesFile(notDb);
+    CHECK(!bad.ok);
+    CHECK(!bad.error.empty());
+
+    // WAL: the committed frames hold the update and the extra row.
+    FirefoxCookieImportResult wal = readFirefoxCookiesFile("core/tests/fixtures/firefox-cookies-wal.sqlite");
+    CHECK(wal.ok);
+    CHECK_EQ(wal.cookies.size(), std::size_t(2));
+    const ImportedCookie* base = findCookie(wal.cookies, "base");
+    CHECK(base != nullptr);
+    if (base)
+        CHECK_EQ(base->value, std::string("updated"));
+    const ImportedCookie* walOnly = findCookie(wal.cookies, "walonly");
+    CHECK(walOnly != nullptr);
+    if (walOnly) {
+        CHECK_EQ(walOnly->value, std::string("fromwal"));
+        CHECK_EQ(walOnly->domain, std::string(".wal.test"));
+        CHECK(walOnly->secure);
+        CHECK(walOnly->httpOnly);
+        CHECK_EQ(walOnly->sameSite, 1);
+    }
+
+    // The same database without its -wal file only contains the checkpointed row.
+    std::string walBytes;
+    CHECK(util::readFile("core/tests/fixtures/firefox-cookies-wal.sqlite", walBytes));
+    std::string plainPath = tempPath("cookies.sqlite");
+    util::writeFileAtomic(plainPath, walBytes);
+    FirefoxCookieImportResult plain = readFirefoxCookiesFile(plainPath);
+    CHECK(plain.ok);
+    CHECK_EQ(plain.cookies.size(), std::size_t(1));
+    CHECK(findCookie(plain.cookies, "walonly") == nullptr);
+}
+
 int main()
 {
     gTempRoot = (std::filesystem::temp_directory_path() / "wb-core-tests").generic_string();
@@ -1288,6 +1608,8 @@ int main()
     testExtensionRuntime();
     testExtensionSecurity();
     testStartPageAndScripts();
+    testAdblock();
+    testFirefoxCookies();
 
     std::filesystem::remove_all(gTempRoot, ec);
     if (gFailures == 0) {

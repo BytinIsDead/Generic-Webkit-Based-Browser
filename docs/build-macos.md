@@ -115,8 +115,10 @@ The CMake build already produces an app bundle. For distribution:
   updates when the system appearance changes. `--theme light|dark` overrides the brightness
   for one run.
 * **Engine features.** `WKURLSchemeHandler` serves `safari-start://` (Top Sites start page) and
-  `safari-ext://` (extension pages). `WKContentRuleList` compiles `resources/content-blocker.json`
-  for native content blocking. `WKDownload` + `WKDownloadDelegate` handle downloads. JavaScript
+  `safari-ext://` (extension pages). `WKContentRuleList` compiles `resources/content-blocker.json` plus the uBlock
+  Origin / EasyList filter lists for native content blocking; the first navigation waits for the
+  async compile. File › Import Cookies from Firefox… adds cookies with
+  `WKHTTPCookieStore setCookie:`. `WKDownload` + `WKDownloadDelegate` handle downloads. JavaScript
   alerts/confirms/prompts are rendered as native `NSAlert` panels. Pop-ups are blocked by default
   unless the link was opened by a user gesture, with an address-bar override.
 * **Manifest V2 extensions.**

@@ -182,9 +182,19 @@ or search text as positional arguments (see `docs/build-linux.md`).
   `safari-ext://` URLs are resolved through the engine's `onSchemeRequest` callback and loaded
   with `WKPageLoadHTMLString` (generated pages) or as files for real extension resources. A page
   cannot fetch additional `safari-ext://` sub-resources on this port (noted in the engine source).
-* **Content blocker.** There is no public WinCairo rule-list compiler; `installContentBlocker`
-  returns `false` and the browser injects the content-blocker CSS generated from
-  `resources/content-blocker.json` instead.
+* **Content blocker.** The CI WebKit build enables `ENABLE_CONTENT_EXTENSIONS=ON`
+  (`ci/platforms/windows.sh`), so `installContentBlocker` compiles the combined rules
+  (`resources/content-blocker.json` plus the uBlock Origin / EasyList filter lists compiled by
+  `core/src/adblock.cpp`) with `WKUserContentExtensionStoreCompile` and adds the filter with
+  `WKUserContentControllerAddUserContentFilter`. The first navigation waits for the compile.
+  If the WebKit build has no content extensions the compile fails and the CSS fallback from
+  `resources/content-blocker.json` is still injected.
+* **Cookies and Firefox import.** All persistent engines share one `WKWebsiteDataStore` per
+  profile directory whose cookie storage is `<profile>/webkit-data/cookies.sqlite`. File › Import
+  Cookies from Firefox… writes the imported cookies into that SQLite database with QtSql
+  (WebKit curl CookieJarDB schema v2, expiry in milliseconds, session cookies stored as
+  `session = 1` and removed by WebKit when the database next opens). The Windows build links
+  `Qt6::Sql` for this.
 * **Manifest V2 extensions.** WinCairo has no `WKWebExtension`. The browser's own Manifest V2
   engine runs on Windows exactly as on Linux: manifest parsing in the shared core, `chrome.*`
   shim (`resources/js/shim.js`) over the `safariExt` script-message handler, background pages
@@ -194,8 +204,11 @@ or search text as positional arguments (see `docs/build-linux.md`).
 ## What is verified
 
 The shared C++ core, the Qt UI, and the CMake project are built and tested on Linux.
-The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from source,
-compiles and links `engine/windows/engine_wincairo.cpp` against the WinCairo C API, deploys Qt
-with `windeployqt` and uploads `webkit-browser-windows-<run-id>.zip`. That job passed in CI run
+The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from source
+with `ENABLE_CONTENT_EXTENSIONS=ON`, compiles and links `engine/windows/engine_wincairo.cpp`
+against the WinCairo C API, deploys Qt with `windeployqt` and uploads
+`webkit-browser-windows-<run-id>.zip`. The content-extension compile and the cookie import
+have not been run interactively on Windows in this sandbox; the cache key was bumped to
+`wincairo-v3-…` so the first CI run rebuilds WebKit with content extensions enabled. That job passed in CI run
 51259081474. The browser has not been started interactively on Windows in this sandbox; run it
 on a Windows machine and report any issues.

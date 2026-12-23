@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>WebKit Browser</string>
+    <string>GWB</string>
     <key>CFBundleExecutable</key>
     <string>@MACOSX_BUNDLE_EXECUTABLE_NAME@</string>
     <key>CFBundleIconFile</key>
@@ -29,7 +29,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>WebKit Browser. Built on WebKit.</string>
+    <string>GWB — Generic WebKit Browser. Built on WebKit.</string>
     <key>NSSupportsAutomaticTermination</key>
     <true/>
     <key>NSSupportsSuddenTermination</key>
@@ -45,7 +45,7 @@
     <array>
         <dict>
             <key>CFBundleURLName</key>
-            <string>WebKit Browser Web URLs</string>
+            <string>GWB Web URLs</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>CFBundleURLSchemes</key>
@@ -87,6 +87,6 @@
     </array>
 
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>WebKit Browser saves the files you download to your Downloads folder.</string>
+    <string>GWB saves the files you download to your Downloads folder.</string>
 </dict>
 </plist>

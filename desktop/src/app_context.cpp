@@ -157,6 +157,58 @@ void AppContext::reloadExtensions()
 {
     extensions->loadAll();
     extensionRuntime = std::make_unique<ExtensionRuntime>(*extensions, util::pathJoin(paths.dataDir, "extension-state.json"));
+    refreshAdblock();
+}
+
+void AppContext::refreshAdblock()
+{
+    std::vector<std::string> dirs;
+    if (extensions) {
+        for (const ExtensionRecord* record : extensions->list()) {
+            if (record && record->enabled && !record->manifest.directory.empty())
+                dirs.push_back(record->manifest.directory);
+        }
+    }
+    std::vector<std::string> files = discoverFilterLists(paths.dataDir, dirs);
+    std::string signature = filterListsSignature(files);
+    adblockLists = files;
+    if (signature == adblockSignature && !adblockRulesJson.empty())
+        return;
+
+    const std::string cachePath = util::pathJoin(paths.dataDir, "adblock-cache.json");
+    const std::string sigPath = util::pathJoin(paths.dataDir, "adblock-cache.sig");
+    std::string cachedSig;
+    std::string cachedJson;
+    if (util::readFile(sigPath, cachedSig) && util::trim(cachedSig) == signature
+        && util::readFile(cachePath, cachedJson) && cachedJson.size() > 1) {
+        adblockRulesJson = cachedJson;
+        adblockStats = AdblockStats();
+        adblockStats.lists = files.size();
+        adblockSignature = signature;
+        adblockCached = true;
+        return;
+    }
+
+    AdblockCompileResult result = compileAdblockFilterFiles(files);
+    adblockStats = result.stats;
+    adblockStats.lists = files.size();
+    adblockRulesJson = result.rulesJson.empty() ? std::string("[]") : result.rulesJson;
+    adblockSignature = signature;
+    adblockCached = false;
+    if (!files.empty()) {
+        util::writeFileAtomic(cachePath, adblockRulesJson);
+        util::writeFileAtomic(sigPath, signature);
+    }
+}
+
+std::string AppContext::combinedContentBlockerJson() const
+{
+    if (!settings.enableContentBlocker)
+        return std::string();
+    std::string base = blocker.rulesJson();
+    if (adblockRulesJson.empty() || adblockRulesJson == "[]")
+        return base;
+    return mergeContentBlockerJson(base, adblockRulesJson);
 }
 
 void AppContext::applyClearOnExit()

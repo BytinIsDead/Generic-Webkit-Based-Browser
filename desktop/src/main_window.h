@@ -125,6 +125,11 @@ private:
 
     // ---- address bar ----
     void onAddressEntered();
+    void onSearchEntered();
+    void updateSearchField();
+    void updateTabBarVisibility();
+    void updateStatusBar();
+    void importCookiesFromFirefox();
     void updateAddressDisplay();
     void updateSecurityIcon();
     void focusAddressBar();
@@ -218,6 +223,7 @@ private:
     // chrome widgets
     QWidget* chrome_ = nullptr;
     QTabBar* tabBar_ = nullptr;
+    QWidget* tabBarRow_ = nullptr;
     QToolButton* tabNewButton_ = nullptr;
     QToolButton* sidebarButton_ = nullptr;
     QToolButton* backButton_ = nullptr;
@@ -225,6 +231,9 @@ private:
     QFrame* addressFrame_ = nullptr;
     QLabel* securityIcon_ = nullptr;
     QLineEdit* addressEdit_ = nullptr;
+    QFrame* searchFrame_ = nullptr;
+    QLineEdit* searchEdit_ = nullptr;
+    QToolButton* searchButton_ = nullptr;
     QToolButton* popupButton_ = nullptr;
     QToolButton* readerButton_ = nullptr;
     QToolButton* reloadButton_ = nullptr;
@@ -275,6 +284,7 @@ private:
     std::string appliedUserAgent_;
     bool appliedJavaScript_ = true;
     bool appliedContentBlocker_ = false;
+    std::string appliedBlockerSignature_;
     std::string themeOverride_; // "light" | "dark" | "" (follow system)
 
     // dialogs

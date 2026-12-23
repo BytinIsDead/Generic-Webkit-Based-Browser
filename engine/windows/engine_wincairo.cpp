@@ -14,9 +14,14 @@
 //     loaded with WKPageLoadFile (file URL) and generated pages (start page, extension background
 //     pages, popups) with WKPageLoadHTMLString using the custom URL as base URL. Requests made by
 //     a page for other custom-scheme sub-resources therefore cannot be served on this port.
-//   * Content blocker: the WinCairo C API does not compile WebKit content-rule-list JSON. The engine
-//     reports installContentBlocker() == false and the host falls back to injecting the generated
-//     CSS (see MainWindow::applyContentBlockerToTabs).
+//   * Content blocker: when WebKit is built with ENABLE_CONTENT_EXTENSIONS (see ci/platforms/windows.sh)
+//     the engine compiles WebKit content blocker JSON with WKUserContentExtensionStoreCompile and
+//     installs the resulting filter on the WKUserContentController. The first navigation is held
+//     until the compile finishes. When the port has no content extension support the compile
+//     fails and the engine keeps working with the host's CSS fallback.
+//   * Cookies: all persistent engines share one WKWebsiteDataStore per profile directory whose
+//     cookie storage is <profile>/webkit-data/cookies.sqlite; the host writes imported Firefox
+//     cookies into that SQLite database (see MainWindow::importCookiesFromFirefox).
 //   * Key events: the WKView child HWND is subclassed (SetWindowSubclass) to turn WM_KEYDOWN into
 //     portable shortcut specs (browser::portableEventSpec(..., isMac = false)) plus UTF-8 text
 //     (ToUnicode) and to call callbacks_.onKeyEvent. Handled keys are swallowed together with the
@@ -67,7 +72,9 @@
 #include <WebKit/WKPageStateClient.h>
 #include <WebKit/WKPreferencesRef.h>
 #include <WebKit/WKWebsiteDataStoreRef.h>
+#include <WebKit/WKWebsiteDataStoreConfigurationRef.h>
 #include <WebKit/WKUserContentControllerRef.h>
+#include <WebKit/WKUserContentExtensionStoreRef.h>
 #include <WebKit/WKUserScriptRef.h>
 #include <WebKit/WKUserScriptInjectionTime.h>
 #include <WebKit/WKScriptMessageRef.h>
@@ -90,11 +97,13 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -140,6 +149,50 @@ public:
 private:
     T ptr_ = nullptr;
 };
+
+// One persistent website data store per profile directory, kept for the process lifetime. All
+// engines of a window share it so every web process uses the same network process and the same
+// cookie database (<profile>/webkit-data/cookies.sqlite).
+WKWebsiteDataStoreRef sharedPersistentDataStore(const std::string& profileDir)
+{
+    static std::mutex mutex;
+    static std::map<std::string, WKWebsiteDataStoreRef> stores;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto existing = stores.find(profileDir);
+    if (existing != stores.end())
+        return existing->second;
+
+    std::string base = browser::util::pathJoin(profileDir, "webkit-data");
+    browser::util::ensureDir(base);
+    WkPtr<WKWebsiteDataStoreConfigurationRef> configuration(WKWebsiteDataStoreConfigurationCreate());
+    if (!configuration)
+        return nullptr;
+    auto setDir = [&](const char* name, void (*setter)(WKWebsiteDataStoreConfigurationRef, WKStringRef)) {
+        std::string dir = browser::util::pathJoin(base, name);
+        browser::util::ensureDir(dir);
+        WkPtr<WKStringRef> value(WKStringCreateWithUTF8CString(dir.c_str()));
+        if (value)
+            setter(configuration.get(), value.get());
+    };
+    setDir("cache", WKWebsiteDataStoreConfigurationSetNetworkCacheDirectory);
+    setDir("localstorage", WKWebsiteDataStoreConfigurationSetLocalStorageDirectory);
+    setDir("indexeddb", WKWebsiteDataStoreConfigurationSetIndexedDBDatabaseDirectory);
+    setDir("websql", WKWebsiteDataStoreConfigurationSetWebSQLDatabaseDirectory);
+    setDir("cachestorage", WKWebsiteDataStoreConfigurationSetCacheStorageDirectory);
+    setDir("resourceloadstatistics", WKWebsiteDataStoreConfigurationSetResourceLoadStatisticsDirectory);
+    setDir("serviceworkers", WKWebsiteDataStoreConfigurationSetServiceWorkerRegistrationDirectory);
+    std::string cookieFile = browser::util::pathJoin(base, "cookies.sqlite");
+    {
+        WkPtr<WKStringRef> value(WKStringCreateWithUTF8CString(cookieFile.c_str()));
+        if (value)
+            WKWebsiteDataStoreConfigurationSetCookieStorageFile(configuration.get(), value.get());
+    }
+    WKWebsiteDataStoreRef store = WKWebsiteDataStoreCreateWithConfiguration(configuration.get());
+    if (!store)
+        return nullptr;
+    stores[profileDir] = store; // intentionally never released: shared for the process lifetime
+    return store;
+}
 
 std::string wkToStd(WKStringRef string)
 {
@@ -403,6 +456,11 @@ private:
     struct JsCallbackContext {
         std::function<void(const std::string&, const std::string&)> callback;
     };
+    struct ContentFilterCompileContext {
+        std::shared_ptr<std::atomic<bool>> alive;
+        WinCairoEngine* engine = nullptr;
+        uint64_t generation = 0;
+    };
 
     void createView();
     void destroyView();
@@ -410,6 +468,9 @@ private:
     bool tryLoadExtensionFile(const std::string& url, const std::string& scheme);
     void requestFavicon();
     std::string faviconCacheDir() const;
+    void flushPendingLoad();
+    void handleContentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, uint64_t generation);
+    static void contentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, void* context);
     LRESULT handleSubclassMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result);
 
     // ---- static client callbacks --------------------------------------------------------------
@@ -472,6 +533,7 @@ private:
     WkPtr<WKWebsiteDataStoreRef> dataStore_;
     WkPtr<WKPreferencesRef> preferences_;
     WkPtr<WKUserContentControllerRef> userContentController_;
+    WkPtr<WKUserContentExtensionStoreRef> contentFilterStore_;
     WkPtr<WKUserScriptRef> documentStartScript_;
     WkPtr<WKPageConfigurationRef> pageConfiguration_;
     WkPtr<WKViewRef> view_;
@@ -488,6 +550,15 @@ private:
     bool swallowNextChar_ = false;
     bool responsive_ = true;
     bool pendingResponsiveChange_ = false;
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    uint64_t contentFilterGeneration_ = 0;
+    bool contentFilterPending_ = false;
+    bool filterInstalled_ = false;
+    bool hasPendingUrl_ = false;
+    bool hasPendingHtml_ = false;
+    std::string pendingUrl_;
+    std::string pendingHtml_;
+    std::string pendingHtmlBase_;
     double zoom_ = 1.0;
 
     WKPageNavigationClientV3 navigationClient_ = {};
@@ -511,10 +582,21 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
         g_faviconFailedMessage = RegisterWindowMessageW(L"WebKitBrowserFaviconFailed");
     }
 
-    // Persistent profile by default; non-persistent for private browsing. The WinCairo C API has
-    // no call to point the default data store at a custom directory, so persistent data lives in
-    // WebKit's standard location for the user.
-    dataStore_.adopt(options_.privateMode ? WKWebsiteDataStoreCreateNonPersistentDataStore() : WKWebsiteDataStoreGetDefaultDataStore());
+    // Persistent profile: one shared data store per profile directory whose cookies live in
+    // <profile>/webkit-data/cookies.sqlite. Private browsing uses a non-persistent data store.
+    if (options_.privateMode) {
+        dataStore_.adopt(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    } else if (!options_.dataDirectory.empty()) {
+        WKWebsiteDataStoreRef shared = sharedPersistentDataStore(options_.dataDirectory);
+        if (shared) {
+            WKRetain(shared);
+            dataStore_.adopt(shared);
+        } else {
+            dataStore_.adopt(WKWebsiteDataStoreGetDefaultDataStore());
+        }
+    } else {
+        dataStore_.adopt(WKWebsiteDataStoreGetDefaultDataStore());
+    }
     if (options_.blockCrossSiteTracking && dataStore_)
         WKWebsiteDataStoreSetResourceLoadStatisticsEnabled(dataStore_.get(), true);
 
@@ -542,10 +624,12 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
 
 WinCairoEngine::~WinCairoEngine()
 {
+    alive_->store(false);
     destroyView();
     pendingFavicons_.clear();
     documentStartScript_.reset();
     pageConfiguration_.reset();
+    contentFilterStore_.reset();
     userContentController_.reset();
     preferences_.reset();
     dataStore_.reset();
@@ -696,6 +780,16 @@ void WinCairoEngine::loadUrl(const std::string& urlString)
 {
     if (!page_ || urlString.empty())
         return;
+    if (contentFilterPending_) {
+        // Hold the first navigation until the content filter is compiled so the first page load
+        // is already filtered.
+        pendingUrl_ = urlString;
+        hasPendingUrl_ = true;
+        hasPendingHtml_ = false;
+        pendingHtml_.clear();
+        pendingHtmlBase_.clear();
+        return;
+    }
     std::string scheme = browser::schemeFromUrl(urlString);
     if (scheme == "safari-start" || scheme == "safari-ext") {
         loadServedUrl(urlString, scheme);
@@ -801,6 +895,14 @@ void WinCairoEngine::loadHtml(const std::string& html, const std::string& baseUr
 {
     if (!page_)
         return;
+    if (contentFilterPending_) {
+        pendingHtml_ = html;
+        pendingHtmlBase_ = baseUrl;
+        hasPendingHtml_ = true;
+        hasPendingUrl_ = false;
+        pendingUrl_.clear();
+        return;
+    }
     WkPtr<WKStringRef> htmlString(WKStringCreateWithUTF8CString(html.c_str()));
     WkPtr<WKURLRef> base(baseUrl.empty() ? nullptr : WKURLCreateWithUTF8CString(baseUrl.c_str()));
     WKPageLoadHTMLString(page_, htmlString.get(), base.get());
@@ -820,6 +922,11 @@ void WinCairoEngine::reloadIgnoringCache()
 
 void WinCairoEngine::stopLoading()
 {
+    hasPendingUrl_ = false;
+    hasPendingHtml_ = false;
+    pendingUrl_.clear();
+    pendingHtml_.clear();
+    pendingHtmlBase_.clear();
     if (page_)
         WKPageStopLoading(page_);
 }
@@ -960,10 +1067,80 @@ void WinCairoEngine::setDocumentStartScript(const std::string& js)
 
 bool WinCairoEngine::installContentBlocker(const std::string& rulesJson)
 {
-    (void)rulesJson;
-    // The WinCairo C API exposes no content-rule-list compiler. The host detects false and injects
-    // the CSS generated from the same rules through evaluateJavaScript instead.
-    return false;
+    if (rulesJson.empty() || rulesJson == "[]" || !userContentController_)
+        return false;
+    if (!contentFilterStore_) {
+        std::string base = options_.dataDirectory.empty() ? browser::util::getEnv("TEMP") : options_.dataDirectory;
+        if (base.empty())
+            base = ".";
+        std::string storeDir = browser::util::pathJoin(base, "content-filters");
+        browser::util::ensureDir(storeDir);
+        WkPtr<WKStringRef> path(WKStringCreateWithUTF8CString(storeDir.c_str()));
+        if (!path)
+            return false;
+        contentFilterStore_.adopt(WKUserContentExtensionStoreCreate(path.get()));
+        if (!contentFilterStore_)
+            return false;
+    }
+    contentFilterPending_ = true;
+    uint64_t generation = ++contentFilterGeneration_;
+    WkPtr<WKStringRef> identifier(WKStringCreateWithUTF8CString("gwb-blocker"));
+    WkPtr<WKStringRef> source(WKStringCreateWithUTF8CString(rulesJson.c_str()));
+    if (!identifier || !source) {
+        contentFilterPending_ = false;
+        return false;
+    }
+    auto* context = new ContentFilterCompileContext { alive_, this, generation };
+    WKUserContentExtensionStoreCompile(contentFilterStore_.get(), identifier.get(), source.get(), context, &WinCairoEngine::contentFilterCompiled);
+    return true;
+}
+
+void WinCairoEngine::contentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, void* context)
+{
+    auto* compileContext = static_cast<ContentFilterCompileContext*>(context);
+    if (!compileContext)
+        return;
+    std::shared_ptr<std::atomic<bool>> alive = compileContext->alive;
+    WinCairoEngine* engine = compileContext->engine;
+    uint64_t generation = compileContext->generation;
+    delete compileContext;
+    if (!alive || !alive->load() || !engine)
+        return;
+    engine->handleContentFilterCompiled(filter, result, generation);
+}
+
+void WinCairoEngine::handleContentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, uint64_t generation)
+{
+    if (generation != contentFilterGeneration_)
+        return; // superseded by a newer compile
+    contentFilterPending_ = false;
+    if (filter && result == kWKUserContentExtensionStoreSuccess && userContentController_) {
+        WKUserContentControllerRemoveAllUserContentFilters(userContentController_.get());
+        WKUserContentControllerAddUserContentFilter(userContentController_.get(), filter);
+        filterInstalled_ = true;
+    } else if (std::getenv("WB_DEBUG")) {
+        std::fprintf(stderr, "[filter] WinCairo content filter compile failed (result=%u)\n", static_cast<unsigned>(result));
+    }
+    flushPendingLoad();
+}
+
+void WinCairoEngine::flushPendingLoad()
+{
+    if (contentFilterPending_)
+        return;
+    if (hasPendingUrl_) {
+        std::string url = pendingUrl_;
+        pendingUrl_.clear();
+        hasPendingUrl_ = false;
+        loadUrl(url);
+    } else if (hasPendingHtml_) {
+        std::string html = pendingHtml_;
+        std::string base = pendingHtmlBase_;
+        pendingHtml_.clear();
+        pendingHtmlBase_.clear();
+        hasPendingHtml_ = false;
+        loadHtml(html, base);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

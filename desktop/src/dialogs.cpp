@@ -807,7 +807,8 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     blockCrossSite_ = new QCheckBox(QStringLiteral("Prevent cross-site tracking"), group);
     blockCrossSite_->setChecked(ctx_.settings.blockCrossSiteTracking);
     blockCrossSite_->setToolTip(QStringLiteral("Uses WebKit's native tracking prevention (ITP) where the WebKit port exposes it. macOS and iOS apply WebKit's built-in tracking prevention."));
-    contentBlocker_ = new QCheckBox(QStringLiteral("Block ads and trackers (content blocker rules)"), group);
+    contentBlocker_ = new QCheckBox(QStringLiteral("Block ads and trackers (content blocker + filter lists)"), group);
+    contentBlocker_->setToolTip(QStringLiteral("Uses content-blocker.json plus native filter-list rules compiled from enabled extensions (uBlock Origin: EasyList, EasyPrivacy and uBO lists)."));
     contentBlocker_->setChecked(ctx_.settings.enableContentBlocker);
     enableJs_ = new QCheckBox(QStringLiteral("Enable JavaScript"), group);
     enableJs_->setChecked(ctx_.settings.enableJavaScript);
@@ -821,7 +822,8 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     layout->addWidget(group);
 
     auto* note = hintLabel(QStringLiteral("Pop-ups opened without a click are blocked. When a pop-up is blocked, an icon appears at the right of the smart search field; click it to show the blocked page in a new tab.\n\n"
-                                          "Content blocker rules come from content-blocker.json in the data folder (a sample ships with the browser). They are compiled into a native WebKit content filter and also checked for main-frame navigation."),
+                                          "Ad and tracker blocking combines content-blocker.json in the data folder with native filter-list rules compiled from enabled extensions that ship lists (uBlock Origin: EasyList, EasyPrivacy, uBO filters, quick fixes, unbreak, privacy and badware lists) and from <data folder>/filters/*.txt. Rules are compiled into one native WebKit content filter and also checked for main-frame navigation.\n\n"
+                                          "Use File > Import Cookies from Firefox… to copy the cookies of your Firefox profile (cookies.sqlite, including its -wal file while Firefox is running) into GWB so you stay signed in."),
         page);
     layout->addWidget(note);
     layout->addStretch(1);

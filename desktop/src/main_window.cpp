@@ -50,7 +50,7 @@ extern "C" void wbShowSharePicker(void* nsView, const char* url, const char* tit
 
 namespace {
 
-const char* kAppName = "WebKit Browser";
+const char* kAppName = "GWB";
 
 QColor iconColorFor(bool dark)
 {
@@ -101,6 +101,7 @@ MainWindow::MainWindow(AppContext& context, QWidget* parent)
     appliedUserAgent_ = ctx_.settings.userAgent;
     appliedJavaScript_ = ctx_.settings.enableJavaScript;
     appliedContentBlocker_ = ctx_.settings.enableContentBlocker;
+    appliedBlockerSignature_ = ctx_.adblockSignature;
 
     std::string themeEnv = util::getEnv("WEBKIT_BROWSER_THEME");
     if (themeEnv == "dark" || themeEnv == "light")
@@ -250,8 +251,11 @@ void MainWindow::buildActions()
     add("preferences", [this]() { showPreferences(); });
     add("share", [this]() { showShareMenu(); });
     add("home", [this]() { goHome(); });
+    add("importCookies", [this]() { importCookiesFromFirefox(); });
+    actions_["importCookies"]->setText(QStringLiteral("Import Cookies from Firefox…"));
+    actions_["importCookies"]->setToolTip(QStringLiteral("Copy the cookies from your Firefox profile into GWB so you stay signed in"));
 
-    quitAction_ = new QAction(QStringLiteral("Quit WebKit Browser"), this);
+    quitAction_ = new QAction(QStringLiteral("Quit GWB"), this);
     quitAction_->setShortcut(QKeySequence::Quit);
     connect(quitAction_, &QAction::triggered, this, [this]() { close(); });
 
@@ -273,6 +277,8 @@ void MainWindow::buildMenus()
     file->addAction(actions_["reopenTab"]);
     file->addSeparator();
     file->addAction(actions_["focusAddress"]);
+    file->addSeparator();
+    file->addAction(actions_["importCookies"]);
     file->addSeparator();
     file->addAction(quitAction_);
 
@@ -321,7 +327,7 @@ void MainWindow::buildMenus()
     connect(zoom, &QAction::triggered, this, [this]() { isMaximized() ? showNormal() : showMaximized(); });
 
     QMenu* help = bar->addMenu(QStringLiteral("&Help"));
-    QAction* about = help->addAction(QStringLiteral("About WebKit Browser"));
+    QAction* about = help->addAction(QStringLiteral("About GWB"));
     connect(about, &QAction::triggered, this, [this]() { showAbout(); });
 }
 
@@ -343,12 +349,13 @@ void MainWindow::buildChrome()
     const QColor iconColor = iconColorFor(darkMode_);
     const QColor muted = mutedIconColorFor(darkMode_);
 
-    // ---- Tab strip ----
+    // ---- Tab strip (hidden when only one tab is open) ----
     auto* tabRow = new QWidget(chrome_);
     tabRow->setObjectName("tabBarRow");
-    tabRow->setFixedHeight(30);
+    tabRow->setFixedHeight(25);
+    tabBarRow_ = tabRow;
     auto* tabRowLayout = new QHBoxLayout(tabRow);
-    tabRowLayout->setContentsMargins(8, 0, 8, 0);
+    tabRowLayout->setContentsMargins(8, 1, 8, 0);
     tabRowLayout->setSpacing(4);
     tabBar_ = new QTabBar(tabRow);
     tabBar_->setExpanding(false);
@@ -360,24 +367,15 @@ void MainWindow::buildChrome()
     tabBar_->setTabsClosable(false);
     tabBar_->setFocusPolicy(Qt::NoFocus);
     tabBar_->setContextMenuPolicy(Qt::CustomContextMenu);
-    tabNewButton_ = makeToolButton(IconKind::Plus, iconColor, QStringLiteral("New Tab (right-click for Private Tab)"), false, 16);
-    tabNewButton_->setObjectName(QStringLiteral("tabNewButton"));
-    tabNewButton_->setFixedSize(24, 22);
-    tabNewButton_->setIconSize(QSize(14, 14));
     tabRowLayout->addWidget(tabBar_, 1);
-    tabRowLayout->addWidget(tabNewButton_);
-    chromeLayout->addWidget(tabRow);
 
     connect(tabBar_, &QTabBar::currentChanged, this, [this](int index) { selectTab(index); });
-    connect(tabNewButton_, &QToolButton::clicked, this, [this]() { newTabAction(); });
-    auto showNewTabMenu = [this, tabRow]() {
+    auto showNewTabMenu = [this]() {
         QMenu menu;
         menu.addAction(actions_["newTab"]);
         menu.addAction(actions_["newPrivateTab"]);
-        menu.exec(tabNewButton_->mapToGlobal(QPoint(0, tabNewButton_->height() + 2)));
+        menu.exec(newTabButton_->mapToGlobal(QPoint(0, newTabButton_->height() + 2)));
     };
-    tabNewButton_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(tabNewButton_, &QWidget::customContextMenuRequested, this, [showNewTabMenu](const QPoint&) { showNewTabMenu(); });
     connect(tabBar_, &QWidget::customContextMenuRequested, this, [this, showNewTabMenu](const QPoint& pos) {
         int index = tabBar_->tabAt(pos);
         QMenu menu;
@@ -410,9 +408,10 @@ void MainWindow::buildChrome()
     toolbarLayout->setContentsMargins(8, 4, 8, 5);
     toolbarLayout->setSpacing(4);
 
-    sidebarButton_ = makeToolButton(IconKind::Sidebar, muted, QStringLiteral("Show/Hide Sidebar"), true, 16);
+    // The sidebar toggle is the open-book icon at the left of the bookmarks bar.
+    sidebarButton_ = makeToolButton(IconKind::Book, muted, QStringLiteral("Show/Hide Sidebar"), true, 16);
     sidebarButton_->setObjectName(QStringLiteral("sidebarButton"));
-    sidebarButton_->setFixedSize(24, 24);
+    sidebarButton_->setFixedSize(22, 22);
     backButton_ = makeToolButton(IconKind::Back, iconColor, QStringLiteral("Back"), false, 16);
     forwardButton_ = makeToolButton(IconKind::Forward, iconColor, QStringLiteral("Forward"), false, 16);
     // Safari's conjoined glossy back/forward capsule.
@@ -426,7 +425,7 @@ void MainWindow::buildChrome()
     addressFrame_ = new QFrame(toolbar);
     addressFrame_->setObjectName("addressFrame");
     addressFrame_->setProperty("focused", false);
-    addressFrame_->setFixedHeight(26);
+    addressFrame_->setFixedHeight(25);
     addressFrame_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     addressFrame_->setMinimumWidth(220);
     auto* addressLayout = new QHBoxLayout(addressFrame_);
@@ -464,19 +463,43 @@ void MainWindow::buildChrome()
     downloadsButton_->setFixedSize(23, 24);
     newTabButton_->setFixedSize(27, 24);
 
+    // Google-style search field to the right of the address field (old Safari layout).
+    searchFrame_ = new QFrame(toolbar);
+    searchFrame_->setObjectName(QStringLiteral("searchFrame"));
+    searchFrame_->setProperty("focused", false);
+    searchFrame_->setFixedHeight(25);
+    searchFrame_->setMinimumWidth(160);
+    searchFrame_->setMaximumWidth(240);
+    searchFrame_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    auto* searchLayout = new QHBoxLayout(searchFrame_);
+    searchLayout->setContentsMargins(5, 1, 6, 1);
+    searchLayout->setSpacing(3);
+    searchButton_ = makeToolButton(IconKind::Search, muted, QStringLiteral("Search the web"), false, 13);
+    searchButton_->setObjectName(QStringLiteral("searchButton"));
+    searchButton_->setFixedSize(18, 18);
+    searchEdit_ = new QLineEdit(searchFrame_);
+    searchEdit_->setObjectName(QStringLiteral("searchEdit"));
+    searchEdit_->setFrame(false);
+    searchEdit_->setPlaceholderText(QString::fromStdString(searchEngineName(ctx_.settings.searchEngine)));
+    searchEdit_->setClearButtonEnabled(false);
+    searchEdit_->setToolTip(QStringLiteral("Search the web with %1").arg(QString::fromStdString(searchEngineName(ctx_.settings.searchEngine))));
+    searchEdit_->installEventFilter(this);
+    searchLayout->addWidget(searchButton_);
+    searchLayout->addWidget(searchEdit_, 1);
+
     extensionButtonsLayout_ = new QHBoxLayout;
     extensionButtonsLayout_->setContentsMargins(0, 0, 0, 0);
     extensionButtonsLayout_->setSpacing(1);
 
-    toolbarLayout->addWidget(sidebarButton_);
     toolbarLayout->addWidget(backButton_);
     toolbarLayout->addWidget(forwardButton_);
-    toolbarLayout->addWidget(addressFrame_, 1);
     toolbarLayout->addWidget(reloadButton_);
+    toolbarLayout->addWidget(newTabButton_);
+    toolbarLayout->addWidget(addressFrame_, 1);
+    toolbarLayout->addWidget(searchFrame_);
     toolbarLayout->addLayout(extensionButtonsLayout_);
     toolbarLayout->addWidget(shareButton_);
     toolbarLayout->addWidget(downloadsButton_);
-    toolbarLayout->addWidget(newTabButton_);
     chromeLayout->addWidget(toolbar);
 
     connect(sidebarButton_, &QToolButton::clicked, this, [this]() { setSidebarVisible(sidebarButton_->isChecked()); });
@@ -502,6 +525,11 @@ void MainWindow::buildChrome()
     });
     connect(readerButton_, &QToolButton::clicked, this, [this]() { toggleReader(); });
     connect(addressEdit_, &QLineEdit::returnPressed, this, [this]() { onAddressEntered(); });
+    connect(searchEdit_, &QLineEdit::returnPressed, this, [this]() { onSearchEntered(); });
+    connect(searchButton_, &QToolButton::clicked, this, [this]() {
+        searchEdit_->setFocus(Qt::ShortcutFocusReason);
+        searchEdit_->selectAll();
+    });
 
     // ---- Thin progress bar ----
     progressBar_ = new QProgressBar(chrome_);
@@ -549,9 +577,12 @@ void MainWindow::buildChrome()
     bookmarksBar_->setObjectName("bookmarksBar");
     bookmarksBar_->setFixedHeight(25);
     bookmarksBarLayout_ = new QHBoxLayout(bookmarksBar_);
-    bookmarksBarLayout_->setContentsMargins(10, 2, 10, 2);
+    bookmarksBarLayout_->setContentsMargins(6, 1, 10, 1);
     bookmarksBarLayout_->setSpacing(1);
     chromeLayout->addWidget(bookmarksBar_);
+    // The tab strip sits below the bookmarks bar and only appears with two or more tabs.
+    chromeLayout->addWidget(tabBarRow_);
+    tabBarRow_->setVisible(false);
 
     // ---- Content ----
     auto* body = new QWidget(central);
@@ -754,7 +785,13 @@ void MainWindow::buildStatusBar()
     bar->addPermanentWidget(statusMessage_);
     statusTimer_ = new QTimer(this);
     statusTimer_->setSingleShot(true);
-    connect(statusTimer_, &QTimer::timeout, this, [this]() { statusMessage_->clear(); });
+    connect(statusTimer_, &QTimer::timeout, this, [this]() {
+        statusMessage_->clear();
+        updateStatusBar();
+    });
+    // Old Safari has no permanent status bar: it only appears while hovering a link or showing a
+    // short message.
+    bar->setVisible(false);
 }
 
 void MainWindow::applyTheme()
@@ -769,7 +806,8 @@ void MainWindow::applyTheme()
             button->setIconSize(QSize(size, size));
         }
     };
-    setIcon(sidebarButton_, IconKind::Sidebar, muted, 20);
+    setIcon(sidebarButton_, IconKind::Book, muted, 16);
+    setIcon(searchButton_, IconKind::Search, muted, 13);
     setIcon(backButton_, IconKind::Back, iconColor, 20);
     setIcon(forwardButton_, IconKind::Forward, iconColor, 20);
     setIcon(reloadButton_, IconKind::Reload, iconColor, 20);
@@ -878,6 +916,7 @@ Tab* MainWindow::createTab(const std::string& inputUrl, bool foreground, bool pr
     tabBar_->blockSignals(true);
     tabBar_->insertTab(barIndex, QString());
     tabBar_->blockSignals(false);
+    updateTabBarVisibility();
     updateTabUi(*raw);
 
     if (foreground) {
@@ -925,6 +964,7 @@ void MainWindow::closeTab(int index)
     tabBar_->removeTab(index);
     tabBar_->blockSignals(false);
     tabs_.erase(tabs_.begin() + index);
+    updateTabBarVisibility();
 
     if (tabs_.empty()) {
         activeIndex_ = -1;
@@ -1222,7 +1262,7 @@ EngineOptions MainWindow::engineOptionsFor(bool privateMode, bool extensionHost)
     options.blockPopups = extensionHost ? true : ctx_.settings.blockPopups;
     options.blockCrossSiteTracking = extensionHost ? false : ctx_.settings.blockCrossSiteTracking;
     options.dataDirectory = (extensionHost || !privateMode) ? ctx_.paths.profileDir : ctx_.paths.privateProfileDir;
-    options.contentBlockerJson = (!extensionHost && ctx_.settings.enableContentBlocker) ? ctx_.blocker.rulesJson() : "";
+    options.contentBlockerJson = (!extensionHost && ctx_.settings.enableContentBlocker) ? ctx_.combinedContentBlockerJson() : "";
     options.userAgent = ctx_.settings.userAgent;
     return options;
 }
@@ -1723,6 +1763,45 @@ void MainWindow::onAddressEntered()
         tab->host->setFocus();
 }
 
+void MainWindow::onSearchEntered()
+{
+    std::string query = util::trim(searchEdit_->text().toStdString());
+    if (query.empty())
+        return;
+    Tab* tab = activeTab();
+    if (!tab)
+        return;
+    navigateTab(*tab, searchUrl(ctx_.settings.searchEngine, query));
+    searchEdit_->clear();
+    if (tab->host)
+        tab->host->setFocus();
+}
+
+void MainWindow::updateSearchField()
+{
+    if (!searchEdit_)
+        return;
+    std::string engine = searchEngineName(ctx_.settings.searchEngine);
+    searchEdit_->setPlaceholderText(QString::fromStdString(engine));
+    searchEdit_->setToolTip(QStringLiteral("Search the web with %1").arg(QString::fromStdString(engine)));
+}
+
+void MainWindow::updateTabBarVisibility()
+{
+    if (tabBarRow_)
+        tabBarRow_->setVisible(tabs_.size() > 1);
+}
+
+void MainWindow::updateStatusBar()
+{
+    QStatusBar* bar = statusBar();
+    if (!bar)
+        return;
+    bool hasLink = statusLink_ && !statusLink_->text().isEmpty();
+    bool hasMessage = statusMessage_ && !statusMessage_->text().isEmpty();
+    bar->setVisible(hasLink || hasMessage);
+}
+
 void MainWindow::updateAddressDisplay()
 {
     Tab* tab = activeTab();
@@ -2130,9 +2209,14 @@ void MainWindow::refreshBookmarksBar()
     if (!bookmarksBarLayout_)
         return;
     while (QLayoutItem* item = bookmarksBarLayout_->takeAt(0)) {
-        if (QWidget* widget = item->widget())
+        QWidget* widget = item->widget();
+        if (widget && widget != sidebarButton_)
             delete widget;
         delete item;
+    }
+    if (sidebarButton_) {
+        bookmarksBarLayout_->addWidget(sidebarButton_);
+        sidebarButton_->show();
     }
     QFontMetrics fm(font());
     auto addBookmarkButton = [&](const Bookmark& bookmark) {
@@ -2328,6 +2412,8 @@ void MainWindow::showShareMenu()
 void MainWindow::applyPreferences()
 {
     ctx_.saveAll();
+    // Rescan installed extensions and refresh the native ad-block filter lists (cached).
+    ctx_.reloadExtensions();
     if (themeOverride_.empty())
         darkMode_ = theme::systemPrefersDark();
     else
@@ -2337,13 +2423,16 @@ void MainWindow::applyPreferences()
     setBookmarksBarVisible(ctx_.settings.bookmarksBarVisible);
     if (sidebarShown_ != ctx_.settings.sidebarVisible)
         setSidebarVisible(ctx_.settings.sidebarVisible, true);
+    updateSearchField();
     applyLiveSettingsToTabs();
-    bool blockerChanged = ctx_.settings.enableContentBlocker != appliedContentBlocker_;
+    bool blockerChanged = ctx_.settings.enableContentBlocker != appliedContentBlocker_
+        || ctx_.adblockSignature != appliedBlockerSignature_;
     bool needsReload = ctx_.settings.enableJavaScript != appliedJavaScript_
         || ctx_.settings.userAgent != appliedUserAgent_;
     appliedUserAgent_ = ctx_.settings.userAgent;
     appliedJavaScript_ = ctx_.settings.enableJavaScript;
     appliedContentBlocker_ = ctx_.settings.enableContentBlocker;
+    appliedBlockerSignature_ = ctx_.adblockSignature;
     applyContentBlockerToTabs();
     if (blockerChanged) {
         // Native content-rule lists/filters are installed per engine; recreate web tabs so
@@ -2455,9 +2544,9 @@ void MainWindow::showAbout()
         engineName = QString::fromStdString(tab->host->engine()->engineName());
         detail = QStringLiteral("\nUser agent: %1").arg(QString::fromStdString(tab->host->engine()->userAgent()));
     }
-    QMessageBox::about(this, QStringLiteral("About WebKit Browser"),
-        QStringLiteral("<b>WebKit Browser</b> 1.0<br><br>"
-                       "A Safari-style browser built only on WebKit — no Chromium, no Blink, no Qt WebEngine.<br><br>"
+    QMessageBox::about(this, QStringLiteral("About GWB"),
+        QStringLiteral("<b>GWB — Generic WebKit Browser</b> 1.0<br><br>"
+                       "An old-Safari-style browser built only on WebKit — no Chromium, no Blink, no Qt WebEngine.<br><br>"
                        "Rendering engine: %1<br>Platform: %2<br>Manifest V2 extensions: built-in chrome.* runtime%3<br><br>"
                        "Licensed under the Apple Public Source License 2.0 (APSL 2.0). See the LICENSE file.")
             .arg(engineName, QString::fromStdString(ctx_.platformName()), detail));
@@ -2493,6 +2582,18 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         addressFrame_->setProperty("focused", false);
         addressFrame_->style()->unpolish(addressFrame_);
         addressFrame_->style()->polish(addressFrame_);
+    } else if (watched == searchEdit_ && event->type() == QEvent::FocusIn) {
+        QTimer::singleShot(0, searchEdit_, [this]() {
+            searchEdit_->setProperty("focused", true);
+            searchFrame_->setProperty("focused", true);
+            searchFrame_->style()->unpolish(searchFrame_);
+            searchFrame_->style()->polish(searchFrame_);
+        });
+    } else if (watched == searchEdit_ && event->type() == QEvent::FocusOut) {
+        searchEdit_->setProperty("focused", false);
+        searchFrame_->setProperty("focused", false);
+        searchFrame_->style()->unpolish(searchFrame_);
+        searchFrame_->style()->polish(searchFrame_);
     } else if (watched == findEdit_ && event->type() == QEvent::KeyPress) {
         auto* keyEvent = static_cast<QKeyEvent*>(event);
         if (keyEvent->key() == Qt::Key_Escape) {
@@ -2676,6 +2777,7 @@ void MainWindow::showStatus(const QString& text, int timeoutMs)
 {
     statusMessage_->setText(text);
     statusTimer_->start(timeoutMs);
+    updateStatusBar();
 }
 
 void MainWindow::setHoverLink(const QString& link)
@@ -2683,10 +2785,10 @@ void MainWindow::setHoverLink(const QString& link)
     if (link.isEmpty()) {
         statusLink_->clear();
         statusLink_->setToolTip(QString());
+        updateStatusBar();
         return;
     }
-    QFontMetrics fm(statusLink_->font());
-    int available = std::max(200, statusLink_->width() - 16);
-    statusLink_->setText(fm.elidedText(link, Qt::ElideMiddle, available));
+    statusLink_->setText(link);
     statusLink_->setToolTip(link);
+    updateStatusBar();
 }

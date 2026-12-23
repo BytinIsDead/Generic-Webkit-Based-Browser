@@ -25,10 +25,11 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationName(QStringLiteral("WebKitBrowser"));
     QCoreApplication::setApplicationName(QStringLiteral("WebKit Browser"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QCoreApplication::setApplicationDisplayName(QStringLiteral("GWB"));
     app.setStyle(QStringLiteral("Fusion"));
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("WebKit Browser — a Safari-style browser built on WebKit."));
+    parser.setApplicationDescription(QStringLiteral("GWB (Generic WebKit Browser) — an old-Safari-style browser built on WebKit."));
     parser.addHelpOption();
     parser.addVersionOption();
     QCommandLineOption dataOption(QStringLiteral("data-dir"), QStringLiteral("Use this folder for profile data instead of the default location."), QStringLiteral("dir"));

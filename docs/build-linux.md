@@ -135,7 +135,11 @@ sudo tar -C /usr/local -xzf dist/webkit-browser-linux-<arch>.tar.gz
   `core/src/extension_pages.cpp`), injected as WebKit user scripts with a
   `window.webkit.messageHandlers.safariExt` bridge, because WebKitGTK has no `WKWebExtension`.
   Content blocking uses the native `WebKitUserContentFilter` compiled from
-  `resources/content-blocker.json` (with an injected CSS fallback if compiling fails).
+  `resources/content-blocker.json` plus the uBlock Origin / EasyList filter lists compiled by
+  `core/src/adblock.cpp` (with an injected CSS fallback if compiling fails). The first tab
+  navigation is held until the async filter compile finishes. File › Import Cookies from
+  Firefox… adds the cookies with `webkit_cookie_manager_add_cookie` (libsoup 3
+  `SoupCookie`, SameSite policy kept).
 * **Building in CI.** If a build runs longer than 30 minutes (for example a WebKitGTK built from
   source), run it inside a `screen` session as described in `ci/README.md` and
   `ci/runner-setup.md`.

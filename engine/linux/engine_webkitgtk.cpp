@@ -14,12 +14,16 @@
 #include <cairo.h>
 #include <gdk/gdkx.h>
 #include <gtk/gtk.h>
+#include <libsoup/soup.h>
 #include <webkit2/webkit2.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
+#include <memory>
 #include <string>
 
 namespace browser {
@@ -181,6 +185,7 @@ public:
 
     ~WebKitGtkEngine() override
     {
+        alive_->store(false);
         // Order matters: destroy the GTK toplevel (and with it the web view) before dropping the
         // objects the view still references (content filter store, context, settings).
         for (auto& item : downloads_)
@@ -285,14 +290,50 @@ public:
         gtk_widget_grab_focus(GTK_WIDGET(webView_));
     }
 
-    void loadUrl(const std::string& url) override { webkit_web_view_load_uri(webView_, url.c_str()); }
+    void loadUrl(const std::string& url) override
+    {
+        if (contentFilterPending_) {
+            // The first navigation waits until the native content filter is compiled so the
+            // very first page load is already filtered.
+            pendingUrl_ = url;
+            hasPendingUrl_ = true;
+            hasPendingHtml_ = false;
+            pendingHtml_.clear();
+            pendingHtmlBase_.clear();
+            return;
+        }
+        webkit_web_view_load_uri(webView_, url.c_str());
+    }
     void loadHtml(const std::string& html, const std::string& baseUrl) override
     {
+        if (contentFilterPending_) {
+            pendingHtml_ = html;
+            pendingHtmlBase_ = baseUrl;
+            hasPendingHtml_ = true;
+            hasPendingUrl_ = false;
+            pendingUrl_.clear();
+            return;
+        }
         webkit_web_view_load_html(webView_, html.c_str(), baseUrl.empty() ? nullptr : baseUrl.c_str());
     }
-    void reload() override { webkit_web_view_reload(webView_); }
-    void reloadIgnoringCache() override { webkit_web_view_reload_bypass_cache(webView_); }
-    void stopLoading() override { webkit_web_view_stop_loading(webView_); }
+    void reload() override
+    {
+        if (!contentFilterPending_)
+            webkit_web_view_reload(webView_);
+    }
+    void reloadIgnoringCache() override
+    {
+        if (!contentFilterPending_)
+            webkit_web_view_reload_bypass_cache(webView_);
+    }
+    void stopLoading() override
+    {
+        hasPendingUrl_ = false;
+        hasPendingHtml_ = false;
+        pendingUrl_.clear();
+        pendingHtml_.clear();
+        webkit_web_view_stop_loading(webView_);
+    }
     void goBack() override { webkit_web_view_go_back(webView_); }
     void goForward() override { webkit_web_view_go_forward(webView_); }
     bool canGoBack() const override { return webkit_web_view_can_go_back(webView_) == TRUE; }
@@ -373,16 +414,56 @@ public:
 
     bool installContentBlocker(const std::string& rulesJson) override
     {
+        if (rulesJson.empty() || rulesJson == "[]")
+            return false;
         if (!filterStore_) {
             std::string storeDir = util::pathJoin(options_.dataDirectory.empty() ? "/tmp" : options_.dataDirectory, "content-filters");
             util::ensureDir(storeDir);
             filterStore_ = webkit_user_content_filter_store_new(storeDir.c_str());
         }
+        contentFilterPending_ = true;
+        uint64_t generation = ++filterGeneration_;
         GBytes* bytes = g_bytes_new(rulesJson.data(), rulesJson.size());
-        auto* ctx = new FilterSaveContext { this };
+        auto* ctx = new FilterSaveContext { this, alive_, generation };
         webkit_user_content_filter_store_save(filterStore_, "safari-blocker", bytes, nullptr, &WebKitGtkEngine::filterSaved, ctx);
         g_bytes_unref(bytes);
         return true;
+    }
+
+    bool addCookies(const std::vector<ImportedCookie>& cookies) override
+    {
+        if (cookies.empty() || !context_)
+            return false;
+        WebKitCookieManager* manager = webkit_website_data_manager_get_cookie_manager(webkit_web_context_get_website_data_manager(context_));
+        if (!manager)
+            return false;
+        long long now = static_cast<long long>(std::time(nullptr));
+        std::size_t added = 0;
+        for (const auto& item : cookies) {
+            int maxAge = -1; // session cookie
+            if (item.expiry > 0) {
+                long long remaining = item.expiry - now;
+                if (remaining <= 0)
+                    continue; // already expired in Firefox
+                maxAge = remaining > 2147483647LL ? 2147483647 : static_cast<int>(remaining);
+            }
+            SoupCookie* soupCookie = soup_cookie_new(item.name.c_str(), item.value.c_str(), item.domain.c_str(),
+                item.path.empty() ? "/" : item.path.c_str(), maxAge);
+            if (!soupCookie)
+                continue;
+            soup_cookie_set_secure(soupCookie, item.secure ? TRUE : FALSE);
+            soup_cookie_set_http_only(soupCookie, item.httpOnly ? TRUE : FALSE);
+            SoupSameSitePolicy policy = SOUP_SAME_SITE_POLICY_NONE;
+            if (item.sameSite == 1)
+                policy = SOUP_SAME_SITE_POLICY_LAX;
+            else if (item.sameSite == 2)
+                policy = SOUP_SAME_SITE_POLICY_STRICT;
+            soup_cookie_set_same_site_policy(soupCookie, policy);
+            webkit_cookie_manager_add_cookie(manager, soupCookie, nullptr, nullptr, nullptr);
+            soup_cookie_free(soupCookie);
+            ++added;
+        }
+        return added > 0;
     }
 
     std::string engineName() const override { return "WebKitGTK"; }
@@ -638,11 +719,35 @@ public:
         }
     }
 
-    void handleFilterSaved(WebKitUserContentFilter* filter, GError* error)
+    void handleFilterSaved(WebKitUserContentFilter* filter, GError* error, uint64_t generation)
     {
+        if (generation != filterGeneration_)
+            return; // superseded by a newer compile
+        contentFilterPending_ = false;
         if (!error && filter) {
+            webkit_user_content_manager_remove_all_filters(ucm_);
             webkit_user_content_manager_add_filter(ucm_, filter);
             filterInstalled_ = true;
+        }
+        flushPendingLoad();
+    }
+
+    void flushPendingLoad()
+    {
+        if (contentFilterPending_)
+            return;
+        if (hasPendingUrl_) {
+            std::string url = pendingUrl_;
+            pendingUrl_.clear();
+            hasPendingUrl_ = false;
+            webkit_web_view_load_uri(webView_, url.c_str());
+        } else if (hasPendingHtml_) {
+            std::string html = pendingHtml_;
+            std::string base = pendingHtmlBase_;
+            pendingHtml_.clear();
+            pendingHtmlBase_.clear();
+            hasPendingHtml_ = false;
+            webkit_web_view_load_html(webView_, html.c_str(), base.empty() ? nullptr : base.c_str());
         }
     }
 
@@ -654,6 +759,8 @@ private:
     };
     struct FilterSaveContext {
         WebKitGtkEngine* engine;
+        std::shared_ptr<std::atomic<bool>> alive;
+        uint64_t generation;
     };
     struct DownloadState {
         WebKitDownload* download = nullptr;
@@ -836,11 +943,15 @@ private:
     static void filterSaved(GObject* source, GAsyncResult* result, gpointer data)
     {
         auto* ctx = static_cast<FilterSaveContext*>(data);
+        if (!ctx->alive || !ctx->alive->load()) {
+            delete ctx;
+            return;
+        }
         GError* error = nullptr;
         WebKitUserContentFilter* filter = webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), result, &error);
         if (std::getenv("WB_DEBUG"))
             fprintf(stderr, "[filter] filter=%p error=%s\n", (void*)filter, error && error->message ? error->message : "(none)");
-        ctx->engine->handleFilterSaved(filter, error);
+        ctx->engine->handleFilterSaved(filter, error, ctx->generation);
         if (error)
             g_error_free(error);
         delete ctx;
@@ -882,6 +993,14 @@ private:
     WebKitUserScript* docStartScript_ = nullptr;
     WebKitUserContentFilterStore* filterStore_ = nullptr;
     bool filterInstalled_ = false;
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    uint64_t filterGeneration_ = 0;
+    bool contentFilterPending_ = false;
+    bool hasPendingUrl_ = false;
+    bool hasPendingHtml_ = false;
+    std::string pendingUrl_;
+    std::string pendingHtml_;
+    std::string pendingHtmlBase_;
     bool attached_ = false;
     bool visible_ = true;
     std::map<WebKitDownload*, DownloadState> downloads_;

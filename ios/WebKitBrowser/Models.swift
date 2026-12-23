@@ -1063,7 +1063,7 @@ final class BrowserStore: ObservableObject {
             if !tab.title.isEmpty { items.append(tab.title) }
             return items
         }
-        return ["WebKit Browser"]
+        return ["GWB"]
     }
 }
 

@@ -143,6 +143,10 @@ endif()
 # Desktop application (Qt 6 Widgets; maps every platform's native WebKit view into its window)
 # ------------------------------------------------------------------------------------------------
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+if(WIN32)
+    # QtSql lets the desktop host write imported Firefox cookies into the WinCairo cookie database.
+    find_package(Qt6 6.2 REQUIRED COMPONENTS Sql)
+endif()
 
 file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
 
@@ -153,6 +157,7 @@ target_compile_definitions(webkit-browser PRIVATE
     WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
 
 if(WIN32)
+    target_link_libraries(webkit-browser PRIVATE Qt6::Sql)
     set_target_properties(webkit-browser PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
@@ -161,11 +166,11 @@ if(APPLE)
     set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_target_properties(webkit-browser PROPERTIES
         MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_BUNDLE_NAME "WebKit Browser"
+        MACOSX_BUNDLE_BUNDLE_NAME "GWB"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_INFO_STRING "WebKit Browser — a Safari-style browser built on WebKit."
+        MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
 endif()
 

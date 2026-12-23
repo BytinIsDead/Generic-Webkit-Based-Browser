@@ -116,14 +116,14 @@ void paintBrushedMetal(QImage& image, bool dark, bool sidebar, bool privateMode)
         painter.setPen(QPen(line, 1));
         painter.drawLine(0, y, width, y);
     }
-    const int streakCount = sidebar ? 2600 : 3600;
+    const int streakCount = sidebar ? 1800 : 2600;
     const int maxLength = sidebar ? 260 : 420;
     for (int i = 0; i < streakCount; ++i) {
         const int y = static_cast<int>(next() % static_cast<quint32>(height));
         const int x = static_cast<int>(next() % static_cast<quint32>(width));
         const int length = 40 + static_cast<int>(next() % static_cast<quint32>(maxLength));
         const bool light = (next() & 1u) != 0;
-        QColor color = light ? QColor(255, 255, 255, dark ? 3 : 6) : QColor(0, 0, 0, dark ? 5 : 7);
+        QColor color = light ? QColor(255, 255, 255, dark ? 3 : 4) : QColor(0, 0, 0, dark ? 4 : 5);
         painter.setPen(QPen(color, 1));
         painter.drawLine(x, y, std::min(width - 1, x + length), y);
     }
@@ -131,12 +131,12 @@ void paintBrushedMetal(QImage& image, bool dark, bool sidebar, bool privateMode)
     // Subtle top highlight and bottom edge shadow; no bright glass sheen.
     QLinearGradient roll(0, 0, 0, height);
     if (dark) {
-        roll.setColorAt(0.0, QColor(255, 255, 255, 26));
+        roll.setColorAt(0.0, QColor(255, 255, 255, 20));
         roll.setColorAt(0.06, QColor(255, 255, 255, 0));
         roll.setColorAt(0.88, QColor(0, 0, 0, 0));
         roll.setColorAt(1.0, QColor(0, 0, 0, 56));
     } else {
-        roll.setColorAt(0.0, QColor(255, 255, 255, 58));
+        roll.setColorAt(0.0, QColor(255, 255, 255, 42));
         roll.setColorAt(0.05, QColor(255, 255, 255, 0));
         roll.setColorAt(0.90, QColor(0, 0, 0, 0));
         roll.setColorAt(1.0, QColor(0, 0, 0, 26));
@@ -372,7 +372,7 @@ QToolTip { background: @menuBg; color: @text; border: 1px solid @menuBorder; pad
 #chrome { background-color: @chromeFallback; border-image: @metal 0 0 0 0 stretch stretch; }
 #chrome, #chrome QLabel { color: @chromeText; }
 #chrome QLineEdit { color: @fieldText; }
-#tabBarRow { background: transparent; border: none; }
+#tabBarRow { background: transparent; border: none; border-bottom: 1px solid @divider; }
 #tabBarRow QToolButton#tabNewButton { background: @toolButton; border: 1px solid @buttonBorder; border-radius: 4px; padding: 2px; color: @chromeText; }
 #tabBarRow QToolButton#tabNewButton:hover { background: @toolButtonHover; }
 #tabBarRow QToolButton#tabNewButton:pressed { background: @toolButtonPressed; }
@@ -410,6 +410,13 @@ QTabBar::tab QToolButton { background: transparent; border: none; border-radius:
 #addressFrame QToolButton:hover { background: @hover; }
 #addressFrame QToolButton:checked { background: @pressed; }
 
+#searchFrame { background: @fieldGloss; border: 1px solid @addressBorder; border-radius: 12px; }
+#searchFrame[focused="true"] { border: 1.5px solid @focusRing; }
+#searchEdit { background: transparent; border: none; padding: 2px 2px; color: @fieldText; selection-background-color: @accent; selection-color: white; font-size: 13px; }
+#searchEdit:focus { border: none; outline: none; }
+#searchFrame QToolButton { background: transparent; border: none; border-radius: 8px; padding: 1px; }
+#searchFrame QToolButton:hover { background: @hover; }
+
 QProgressBar#progressBar { background: transparent; border: none; max-height: 3px; min-height: 3px; margin: 0; }
 QProgressBar#progressBar::chunk { background: @accentGrad; border-radius: 1px; }
 
@@ -422,9 +429,11 @@ QProgressBar#progressBar::chunk { background: @accentGrad; border-radius: 1px; }
 #findCount { color: @chromeText; min-width: 70px; }
 
 #bookmarksBar { background: transparent; border: none; border-bottom: 1px solid @chromeEdge; }
-#bookmarksBar QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; color: @chromeText; }
+#bookmarksBar QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 1px 6px; color: @chromeText; font-size: 12px; }
 #bookmarksBar QToolButton:hover { background: @toolButtonHover; border-color: @buttonBorder; }
 #bookmarksBar QToolButton:pressed { background: @toolButtonPressed; }
+#bookmarksBar QToolButton#sidebarButton { padding: 1px; }
+#bookmarksBar QToolButton#sidebarButton:checked { background: @toolButtonPressed; border-color: @buttonBorder; }
 
 QStatusBar { background-color: @chromeFallback; border-image: @metal 0 0 0 0 stretch stretch; border-top: 1px solid @chromeEdge; color: @chromeText; min-height: 22px; }
 QStatusBar::item { border: none; }

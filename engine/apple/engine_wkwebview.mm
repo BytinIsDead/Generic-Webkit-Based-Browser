@@ -28,6 +28,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <dispatch/dispatch.h>
 
 #if __has_include(<WebKit/WKWebExtension.h>)
 #import <WebKit/WKWebExtension.h>
@@ -272,6 +273,7 @@ public:
     void evaluateJavaScript(const std::string& script, std::function<void(const std::string&, const std::string&)> callback) override;
     void setDocumentStartScript(const std::string& js) override;
     bool installContentBlocker(const std::string& rulesJson) override;
+    bool addCookies(const std::vector<browser::ImportedCookie>& cookies) override;
     std::string engineName() const override { return "WKWebView"; }
 
     // ---- called by the Objective-C helper objects (main thread only) --------------------------
@@ -318,6 +320,9 @@ private:
     std::string faviconCacheDir() const;
     bool nativeExtensionsWanted() const;
     void maybeLoadNativeExtensions();
+    void performLoadUrl(const std::string& urlString);
+    void performLoadHtml(const std::string& html, const std::string& baseUrl);
+    void flushPendingLoad();
     void openWithPanel(WKOpenPanelParameters* parameters, void (^completion)(NSArray<NSURL*>*));
 
     browser::EngineOptions options_;
@@ -348,6 +353,13 @@ private:
     bool attached_ = false;
     bool visible_ = true;
     bool contentBlockerRequested_ = false;
+    uint64_t contentFilterGeneration_ = 0;
+    bool contentFilterPending_ = false;
+    bool hasPendingUrl_ = false;
+    bool hasPendingHtml_ = false;
+    std::string pendingUrl_;
+    std::string pendingHtml_;
+    std::string pendingHtmlBase_;
 
 #ifdef WB_HAS_WEBEXTENSION
     WKWebExtensionController* extensionController_ = nil;
@@ -575,10 +587,25 @@ void WKWebViewEngine::setFocus()
 
 void WKWebViewEngine::loadUrl(const std::string& urlString)
 {
-    if (!webView_)
+    if (!webView_ || urlString.empty())
         return;
     maybeLoadNativeExtensions();
-    if (urlString.empty())
+    if (contentFilterPending_) {
+        // Hold the first navigation until the native content filter is compiled, so the first
+        // page load is already filtered.
+        pendingUrl_ = urlString;
+        hasPendingUrl_ = true;
+        hasPendingHtml_ = false;
+        pendingHtml_.clear();
+        pendingHtmlBase_.clear();
+        return;
+    }
+    performLoadUrl(urlString);
+}
+
+void WKWebViewEngine::performLoadUrl(const std::string& urlString)
+{
+    if (!webView_ || urlString.empty())
         return;
     NSURL* target = [NSURL URLWithString:stdToNSString(urlString)];
     if (!target) {
@@ -599,6 +626,21 @@ void WKWebViewEngine::loadHtml(const std::string& html, const std::string& baseU
     if (!webView_)
         return;
     maybeLoadNativeExtensions();
+    if (contentFilterPending_) {
+        pendingHtml_ = html;
+        pendingHtmlBase_ = baseUrl;
+        hasPendingHtml_ = true;
+        hasPendingUrl_ = false;
+        pendingUrl_.clear();
+        return;
+    }
+    performLoadHtml(html, baseUrl);
+}
+
+void WKWebViewEngine::performLoadHtml(const std::string& html, const std::string& baseUrl)
+{
+    if (!webView_)
+        return;
     NSURL* base = baseUrl.empty() ? nil : [NSURL URLWithString:stdToNSString(baseUrl)];
     [webView_ loadHTMLString:stdToNSString(html) baseURL:base];
 }
@@ -766,24 +808,78 @@ bool WKWebViewEngine::installContentBlocker(const std::string& rulesJson)
     if (rulesJson.empty() || rulesJson == "[]" || !userContentController_)
         return false;
     WKContentRuleListStore* store = [WKContentRuleListStore defaultStore];
-    NSString* identifier = @"safari-blocker";
+    NSString* identifier = @"gwb-blocker";
     NSString* encoded = stdToNSString(rulesJson);
     contentBlockerRequested_ = true;
+    contentFilterPending_ = true;
+    uint64_t generation = ++contentFilterGeneration_;
     std::shared_ptr<bool> alive = alive_;
     WKWebViewEngine* engine = this;
     [store compileContentRuleListForIdentifier:identifier
                       encodedContentRuleList:encoded
                            completionHandler:^(WKContentRuleList* ruleList, NSError* error) {
-        if (!*alive || !ruleList || error) {
-            if (error)
-                NSLog(@"[WebKit Browser] content blocker compile failed: %@", error.localizedDescription);
-            return;
-        }
-        [engine->userContentController_ removeAllContentRuleLists];
-        [engine->userContentController_ addContentRuleList:ruleList];
-        engine->contentRuleList_ = ruleList;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!*alive || generation != engine->contentFilterGeneration_)
+                return;
+            engine->contentFilterPending_ = false;
+            if (!ruleList || error) {
+                if (error)
+                    NSLog(@"[GWB] content blocker compile failed: %@", error.localizedDescription);
+            } else {
+                [engine->userContentController_ removeAllContentRuleLists];
+                [engine->userContentController_ addContentRuleList:ruleList];
+                engine->contentRuleList_ = ruleList;
+            }
+            engine->flushPendingLoad();
+        });
     }];
     return true;
+}
+
+void WKWebViewEngine::flushPendingLoad()
+{
+    if (contentFilterPending_)
+        return;
+    if (hasPendingUrl_) {
+        std::string url = pendingUrl_;
+        pendingUrl_.clear();
+        hasPendingUrl_ = false;
+        performLoadUrl(url);
+    } else if (hasPendingHtml_) {
+        std::string html = pendingHtml_;
+        std::string base = pendingHtmlBase_;
+        pendingHtml_.clear();
+        pendingHtmlBase_.clear();
+        hasPendingHtml_ = false;
+        performLoadHtml(html, base);
+    }
+}
+
+bool WKWebViewEngine::addCookies(const std::vector<browser::ImportedCookie>& cookies)
+{
+    if (cookies.empty() || !webViewConfiguration_)
+        return false;
+    WKHTTPCookieStore* cookieStore = webViewConfiguration_.websiteDataStore.httpCookieStore;
+    if (!cookieStore)
+        return false;
+    NSUInteger added = 0;
+    for (const auto& item : cookies) {
+        NSMutableDictionary* properties = [NSMutableDictionary dictionary];
+        properties[NSHTTPCookieName] = stdToNSString(item.name);
+        properties[NSHTTPCookieValue] = stdToNSString(item.value);
+        properties[NSHTTPCookieDomain] = stdToNSString(item.domain);
+        properties[NSHTTPCookiePath] = stdToNSString(item.path.empty() ? std::string("/") : item.path);
+        if (item.expiry > 0)
+            properties[NSHTTPCookieExpires] = [NSDate dateWithTimeIntervalSince1970:static_cast<NSTimeInterval>(item.expiry)];
+        if (item.secure)
+            properties[NSHTTPCookieSecure] = @"TRUE";
+        NSHTTPCookie* cookie = [NSHTTPCookie cookieWithProperties:properties];
+        if (!cookie)
+            continue;
+        [cookieStore setCookie:cookie completionHandler:^{}];
+        ++added;
+    }
+    return added > 0;
 }
 
 // ------------------------------------------------------------------------------------------------

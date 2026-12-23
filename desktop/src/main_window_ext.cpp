@@ -4,6 +4,7 @@
 #include "dialogs.h"
 #include "icons.h"
 #include "web_view_host.h"
+#include "browser/cookies.hpp"
 #include "browser/extension_pages.hpp"
 #include "browser/page_scripts.hpp"
 #include "browser/shortcuts.hpp"
@@ -13,6 +14,7 @@
 #include <QApplication>
 #include <QCursor>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -31,10 +33,73 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#endif
 
 using namespace browser;
 
-static const char* kAppName = "WebKit Browser";
+static const char* kAppName = "GWB";
+
+#ifdef _WIN32
+namespace {
+
+// Writes imported cookies into the WebKit curl cookie database (CookieJarDB schema v2, expiry in
+// milliseconds). The persistent WinCairo data store points its cookie storage at this file, so
+// imported cookies are visible to the network process immediately and survive a restart.
+bool writeCookiesToWebKitDatabase(const std::string& dbPath, const std::vector<ImportedCookie>& cookies)
+{
+    const QString connectionName = QStringLiteral("gwb-cookie-import");
+    if (QSqlDatabase::contains(connectionName))
+        QSqlDatabase::removeDatabase(connectionName);
+    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    db.setDatabaseName(QString::fromStdString(dbPath));
+    if (!db.open())
+        return false;
+    bool ok = true;
+    {
+        QSqlQuery query(db);
+        query.exec(QStringLiteral("PRAGMA busy_timeout=4000"));
+        if (!query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS Cookie (name TEXT NOT NULL, value TEXT, domain TEXT NOT NULL, path TEXT NOT NULL, expires INTEGER NOT NULL, size INTEGER NOT NULL, session INTEGER NOT NULL, httponly INTEGER NOT NULL DEFAULT 0, secure INTEGER NOT NULL DEFAULT 0, sameSite INTEGER NOT NULL DEFAULT 0, lastupdated INTEGER NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(name, domain, path))"))) {
+            db.close();
+            return false;
+        }
+        query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS domain_index ON Cookie(domain)"));
+        query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS path_index ON Cookie(path)"));
+        query.exec(QStringLiteral("PRAGMA user_version=2"));
+        db.transaction();
+        query.prepare(QStringLiteral("INSERT OR REPLACE INTO Cookie (name, value, domain, path, expires, size, session, httponly, secure, sameSite) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+        for (const auto& cookie : cookies) {
+            bool session = cookie.expiry <= 0;
+            long long expires = session ? 0 : cookie.expiry * 1000;
+            query.bindValue(0, QString::fromStdString(cookie.name));
+            query.bindValue(1, QString::fromStdString(cookie.value));
+            query.bindValue(2, QString::fromStdString(cookie.domain));
+            query.bindValue(3, QString::fromStdString(cookie.path.empty() ? std::string("/") : cookie.path));
+            query.bindValue(4, expires);
+            query.bindValue(5, static_cast<int>(cookie.value.size()));
+            query.bindValue(6, session ? 1 : 0);
+            query.bindValue(7, cookie.httpOnly ? 1 : 0);
+            query.bindValue(8, cookie.secure ? 1 : 0);
+            query.bindValue(9, cookie.sameSite);
+            if (!query.exec()) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ok = db.commit();
+        } else {
+            db.rollback();
+        }
+    }
+    db.close();
+    return ok;
+}
+
+} // namespace
+#endif
 
 // =============================================================================================
 // Navigation policy and custom schemes
@@ -189,12 +254,12 @@ void MainWindow::onPopupBlocked(Tab& tab, const std::string& url)
 
 void MainWindow::applyContentBlockerToTabs()
 {
+    std::string json = ctx_.combinedContentBlockerJson();
     for (auto& tabPtr : tabs_) {
         Tab& tab = *tabPtr;
         if (!tab.host || !tab.host->engine())
             continue;
         if (ctx_.settings.enableContentBlocker) {
-            std::string json = ctx_.blocker.rulesJson();
             if (!json.empty() && json != "[]")
                 tab.host->engine()->installContentBlocker(json);
             if (isWebUrl(tab.url)) {
@@ -207,6 +272,59 @@ void MainWindow::applyContentBlockerToTabs()
                 "document.querySelectorAll('style[safari-content-blocker]').forEach(function(e){e.remove();});", nullptr);
         }
     }
+}
+
+void MainWindow::importCookiesFromFirefox()
+{
+    std::vector<std::string> candidates = findFirefoxCookieFiles();
+    std::string path = candidates.empty() ? std::string() : candidates.front();
+    if (path.empty()) {
+        QString chosen = QFileDialog::getOpenFileName(this, QStringLiteral("Select Firefox cookies.sqlite"), QDir::homePath(),
+            QStringLiteral("Firefox cookie database (cookies.sqlite *.sqlite);;All files (*)"));
+        if (chosen.isEmpty()) {
+            showStatus(QStringLiteral("No Firefox profile with cookies was found"), 6000);
+            return;
+        }
+        path = chosen.toStdString();
+    }
+    FirefoxCookieImportResult result = readFirefoxCookiesFile(path);
+    if (!result.ok) {
+        QMessageBox::warning(this, QStringLiteral("Import Cookies from Firefox"),
+            QStringLiteral("Could not read %1:\n%2").arg(QString::fromStdString(path), QString::fromStdString(result.error)));
+        return;
+    }
+    if (result.cookies.empty()) {
+        QMessageBox::information(this, QStringLiteral("Import Cookies from Firefox"),
+            QStringLiteral("No cookies were found in %1.").arg(QString::fromStdString(path)));
+        return;
+    }
+    bool stored = false;
+    for (auto& tabPtr : tabs_) {
+        Tab& tab = *tabPtr;
+        if (tab.privateMode || !tab.host || !tab.host->engine())
+            continue;
+        if (tab.host->engine()->addCookies(result.cookies)) {
+            stored = true;
+            break;
+        }
+    }
+#ifdef _WIN32
+    if (!stored) {
+        std::string webkitData = util::pathJoin(ctx_.paths.profileDir, "webkit-data");
+        util::ensureDir(webkitData);
+        stored = writeCookiesToWebKitDatabase(util::pathJoin(webkitData, "cookies.sqlite"), result.cookies);
+    }
+#endif
+    if (!stored) {
+        QMessageBox::warning(this, QStringLiteral("Import Cookies from Firefox"),
+            QStringLiteral("None of the %1 cookies could be added. Keep a normal (non-private) tab open and try again.")
+                .arg(static_cast<qulonglong>(result.cookies.size())));
+        return;
+    }
+    QString message = QStringLiteral("Imported %1 cookies from Firefox").arg(static_cast<qulonglong>(result.cookies.size()));
+    if (result.skipped > 0)
+        message += QStringLiteral(" (%1 skipped)").arg(static_cast<qulonglong>(result.skipped));
+    showStatus(message, 8000);
 }
 
 // =============================================================================================
@@ -279,6 +397,22 @@ void MainWindow::reloadExtensionHosts()
     stopExtensionHosts();
     attachRuntimeHost();
     startExtensionHosts();
+    // Installed/enabled extensions may bundle filter lists (uBlock Origin). Recompile when the
+    // list signature changed and restart web tabs so the new rules apply to open pages.
+    ctx_.refreshAdblock();
+    if (ctx_.adblockSignature != appliedBlockerSignature_) {
+        appliedBlockerSignature_ = ctx_.adblockSignature;
+        applyContentBlockerToTabs();
+        if (ctx_.settings.enableContentBlocker) {
+            for (auto& tabPtr : tabs_) {
+                Tab& t = *tabPtr;
+                std::string target = !t.url.empty() ? t.url : t.pendingUrl;
+                if (t.host && t.host->engine() && isWebUrl(target))
+                    restartTabEngine(t);
+            }
+            updateHangBar();
+        }
+    }
 }
 
 void MainWindow::closeActionPopup()

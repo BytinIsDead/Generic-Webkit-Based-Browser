@@ -1,6 +1,7 @@
 // Shared application state for the desktop browser (Linux, Windows, macOS).
 #pragma once
 
+#include "browser/adblock.hpp"
 #include "browser/autofill.hpp"
 #include "browser/bookmarks.hpp"
 #include "browser/content_blocker.hpp"
@@ -42,6 +43,13 @@ public:
     browser::AutofillStore autofill;
     browser::ContentBlocker blocker;
     bool contentBlockerLoaded = false;
+    // Native filter-list rules compiled from the enabled extensions (uBlock Origin lists) and
+    // <dataDir>/filters/*.txt, cached in <dataDir>/adblock-cache.json.
+    std::vector<std::string> adblockLists;
+    std::string adblockRulesJson = "[]";
+    std::string adblockSignature;
+    browser::AdblockStats adblockStats;
+    bool adblockCached = false;
     std::unique_ptr<browser::ExtensionStore> extensions;
     std::unique_ptr<browser::ExtensionRuntime> extensionRuntime;
 
@@ -49,8 +57,13 @@ public:
     std::string downloadDirectory() const;
     std::string uniqueDownloadPath(const std::string& filename) const;
     void saveAll();
-    // Recreates the extension runtime (persisted storage survives) and rescans installed extensions.
+    // Recreates the extension runtime (persisted storage survives), rescans installed extensions
+    // and refreshes the native ad-blocking filter lists.
     void reloadExtensions();
+    // Recomputes the filter list signature; loads the cached rules or compiles the lists.
+    void refreshAdblock();
+    // User content-blocker rules plus compiled filter lists ("" when the content blocker is off).
+    std::string combinedContentBlockerJson() const;
     // Applies the "clear when quitting" privacy option. Call after all engines are destroyed.
     void applyClearOnExit();
 };

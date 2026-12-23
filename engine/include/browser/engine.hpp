@@ -10,9 +10,12 @@
 // extensions and the start page behave the same on every platform.
 #pragma once
 
+#include "browser/cookies.hpp"
+
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace browser {
 
@@ -131,6 +134,10 @@ public:
     virtual void setDocumentStartScript(const std::string& js) = 0;
     // Adds a native content blocker (WebKit content blocker JSON). Returns false when the port cannot compile rules.
     virtual bool installContentBlocker(const std::string& rulesJson) { (void)rulesJson; return false; }
+    // Adds cookies to this engine's cookie store (used by the Firefox cookie import).
+    // Returns false when the port does not accept cookies directly (the host then writes the
+    // profile cookie database itself, see MainWindow::importCookiesFromFirefox).
+    virtual bool addCookies(const std::vector<ImportedCookie>& cookies) { (void)cookies; return false; }
 
     virtual std::string engineName() const = 0;
 };
