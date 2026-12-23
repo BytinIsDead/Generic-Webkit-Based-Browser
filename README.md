@@ -123,7 +123,7 @@ Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks coverin
 `.github/workflows/build.yml` builds every platform directly on GitHub-hosted runners. It needs no secrets, no SSH hosts and no self-hosted runners:
 
 - `linux`: Ubuntu 24.04, Qt 6 + WebKitGTK, builds, runs `core_tests`, packages `dist/webkit-browser-linux-*.tar.gz`.
-- `macos`: macOS runner, `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle.
+- `macos`: GitHub-hosted Intel macOS runner (`macos-15-intel`; the arm64 `macos-latest` pool often cancels queued jobs for capacity), `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle. The x86_64 app also runs on Apple Silicon under Rosetta.
 - `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed by that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin` runtime (`bin64` on older trees) and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
 - `android`: Ubuntu runner, JDK 17 + Android SDK 35 + Gradle 8.7, builds the debug APK with the WPEView dependency.
 - `ios`: macOS runner, `xcodebuild` simulator build of the SwiftUI WKWebView app.

@@ -157,7 +157,9 @@ jobs:
     name: macOS build + tests
     needs: select
     if: needs.select.outputs.run_macos == 'true'
-    runs-on: macos-latest
+    # The arm64 macos-latest pool frequently cancels queued jobs for capacity; the standard
+    # Intel runner is usually free and the x86_64 app also runs on Apple Silicon via Rosetta.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout
