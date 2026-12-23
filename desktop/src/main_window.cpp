@@ -440,9 +440,14 @@ void MainWindow::buildChrome()
     popupButton_->setVisible(false);
     readerButton_ = makeToolButton(IconKind::Reader, iconColor, QStringLiteral("Show Reader"), true, 16);
     readerButton_->setVisible(false);
+    shieldButton_ = makeToolButton(IconKind::Shield, iconColor, QStringLiteral("GWB Shield"), false, 16);
+    shieldButton_->setObjectName(QStringLiteral("shieldButton"));
+    shieldButton_->setFixedSize(21, 21);
+    shieldButton_->setToolTip(QStringLiteral("GWB Shield — ad and tracker blocker"));
     addressLayout->addWidget(securityIcon_);
     addressLayout->addWidget(addressEdit_, 1);
     addressLayout->addWidget(popupButton_);
+    addressLayout->addWidget(shieldButton_);
     addressLayout->addWidget(readerButton_);
 
     reloadButton_ = makeToolButton(IconKind::Reload, iconColor, QStringLiteral("Reload this page"), false, 15);
@@ -518,6 +523,7 @@ void MainWindow::buildChrome()
         popupButton_->setVisible(false);
         openUrlInNewTab(url, true, tab->privateMode);
     });
+    connect(shieldButton_, &QToolButton::clicked, this, [this]() { showBlockerPanel(); });
     connect(readerButton_, &QToolButton::clicked, this, [this]() { toggleReader(); });
     connect(addressEdit_, &QLineEdit::returnPressed, this, [this]() { onAddressEntered(); });
     connect(searchEdit_, &QLineEdit::returnPressed, this, [this]() { onSearchEntered(); });
@@ -812,6 +818,7 @@ void MainWindow::applyTheme()
     setIcon(downloadsButton_, IconKind::Download, iconColor, 20);
     setIcon(newTabButton_, IconKind::Plus, iconColor, 20);
     setIcon(tabNewButton_, IconKind::Plus, iconColor, 16);
+    setIcon(shieldButton_, IconKind::Shield, iconColor, 16);
     setIcon(readerButton_, IconKind::Reader, iconColor, 18);
 
     // Find bar buttons
@@ -938,6 +945,7 @@ void MainWindow::closeTab(int index)
     if (index < 0 || index >= static_cast<int>(tabs_.size()))
         return;
     closeActionPopup();
+    closeBlockerPanel();
     Tab* tab = tabs_[static_cast<std::size_t>(index)].get();
     bool wasActive = index == activeIndex_;
 
@@ -1170,9 +1178,13 @@ void MainWindow::updateTabUi(Tab& tab)
         close->setStyleSheet(QStringLiteral("QToolButton{border:none;border-radius:5px;padding:0;} QToolButton:hover{background:rgba(128,128,128,0.30);}"));
         Tab* raw = &tab;
         connect(close, &QToolButton::clicked, this, [this, raw]() {
-            int idx = indexOfTab(raw);
-            if (idx >= 0)
-                closeTab(idx);
+            // Close on the next event-loop turn: deleting the tab (and this button) while its
+            // click handler is still on the stack can crash Qt and fires engine callbacks late.
+            QTimer::singleShot(0, this, [this, raw]() {
+                int idx = indexOfTab(raw);
+                if (idx >= 0)
+                    closeTab(idx);
+            });
         });
         tabBar_->setTabButton(index, QTabBar::RightSide, close);
     }
@@ -1241,6 +1253,24 @@ void MainWindow::refreshChrome()
         reloadButton_->setToolTip(QStringLiteral("Reload this page"));
     }
     popupButton_->setVisible(tab && !tab->blockedPopup.empty());
+    if (shieldButton_) {
+        std::string pageUrl = tab ? (!tab->pendingUrl.empty() ? tab->pendingUrl : tab->url) : std::string();
+        std::string host = isWebUrl(pageUrl) ? hostFromUrl(pageUrl) : std::string();
+        bool shieldOn = ctx_.settings.enableContentBlocker;
+        bool allowed = !host.empty() && ctx_.settings.isBlockerAllowed(host);
+        QColor shieldColor = (!shieldOn || allowed) ? mutedIconColorFor(darkMode_) : QColor(0x2f, 0x9e, 0x44);
+        shieldButton_->setIcon(QIcon(iconPixmap(IconKind::Shield, 16, shieldColor)));
+        QString tip;
+        if (!shieldOn)
+            tip = QStringLiteral("GWB Shield is turned off");
+        else if (!host.empty()) {
+            tip = QStringLiteral("GWB Shield — blocking is %1 for %2")
+                .arg(allowed ? QStringLiteral("off") : QStringLiteral("on"), QString::fromStdString(host));
+        } else {
+            tip = QStringLiteral("GWB Shield — ad and tracker blocker");
+        }
+        shieldButton_->setToolTip(tip);
+    }
     sidebarButton_->setChecked(sidebarShown_);
     updateProgress();
     updateReaderButton();
@@ -2611,6 +2641,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
     } else if (actionPopup_ && watched == actionPopup_->popup && (event->type() == QEvent::Hide || event->type() == QEvent::Close)) {
         QTimer::singleShot(0, this, [this]() { closeActionPopup(); });
+    } else if (blockerPanel_ && watched == blockerPanel_ && (event->type() == QEvent::Hide || event->type() == QEvent::Close)) {
+        QTimer::singleShot(0, this, [this]() { closeBlockerPanel(); });
     }
     return QMainWindow::eventFilter(watched, event);
 }

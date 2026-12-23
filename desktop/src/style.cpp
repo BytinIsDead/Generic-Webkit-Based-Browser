@@ -513,6 +513,21 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: t
 QSplitter::handle { background: @border; width: 1px; }
 #popupFrame { background: @window; border: 1px solid @menuBorder; border-radius: 6px; }
 
+/* ---- GWB Shield panel and dashboard ---- */
+#addressFrame QToolButton#shieldButton { padding: 1px; }
+#blockerPanel { background: @window; border: 1px solid @menuBorder; border-radius: 8px; }
+#blockerPanel QLabel#blockerTitle { font-size: 15px; font-weight: 700; }
+#blockerPanel QLabel#blockerHost, #blockerPanel QLabel#blockerStats, #blockerPanel QLabel#blockerHint { color: @textMuted; }
+#blockerPanel QPushButton#blockerPrimaryButton { background: @pushButtonDefault; border: 1px solid @defaultBorder; border-radius: 6px; padding: 7px 10px; color: white; font-weight: 600; }
+#blockerPanel QPushButton#blockerPrimaryButton:hover { background: @pushButtonDefaultHover; }
+#blockerPanel QPushButton#blockerPrimaryButton:pressed { background: @pushButtonDefaultPressed; }
+#blockerPanel QPushButton#blockerLinkButton { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 5px 8px; color: @text; }
+#blockerPanel QPushButton#blockerLinkButton:hover { background: @hover; border-color: @border; }
+#blockerPanel QFrame#blockerDivider { background: @border; border: none; }
+#blockerPanel QCheckBox { color: @text; }
+QDialog#blockerDashboard QLabel#blockerHint { color: @textMuted; }
+QDialog#blockerDashboard QLabel#blockerStatsTitle { font-weight: 700; font-size: 14px; }
+
 /* ---- Non-modal page hang bar ---- */
 #hangBar { background-color: @chromeFallback; border-image: @metal 0 0 0 0 stretch stretch; }
 #hangBar QLabel { color: @chromeText; font-weight: 600; }

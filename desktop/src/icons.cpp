@@ -156,6 +156,23 @@ void drawGlyph(QPainter& p, IconKind kind, const QColor& color)
         p.drawEllipse(QPointF(0.84, 0.54), 0.11, 0.11);
         break;
     }
+    case IconKind::Shield: {
+        QPainterPath shield;
+        shield.moveTo(0.5, 0.10);
+        shield.lineTo(0.84, 0.22);
+        shield.lineTo(0.84, 0.50);
+        shield.cubicTo(0.84, 0.70, 0.68, 0.84, 0.50, 0.90);
+        shield.cubicTo(0.32, 0.84, 0.16, 0.70, 0.16, 0.50);
+        shield.lineTo(0.16, 0.22);
+        shield.closeSubpath();
+        p.drawPath(shield);
+        QPainterPath check;
+        check.moveTo(0.33, 0.50);
+        check.lineTo(0.45, 0.63);
+        check.lineTo(0.68, 0.37);
+        p.drawPath(check);
+        break;
+    }
     case IconKind::Home: {
         QPainterPath roof;
         roof.moveTo(0.12, 0.5);

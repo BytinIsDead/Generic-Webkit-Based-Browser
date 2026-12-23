@@ -808,7 +808,7 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     blockCrossSite_->setChecked(ctx_.settings.blockCrossSiteTracking);
     blockCrossSite_->setToolTip(QStringLiteral("Uses WebKit's native tracking prevention (ITP) where the WebKit port exposes it. macOS and iOS apply WebKit's built-in tracking prevention."));
     contentBlocker_ = new QCheckBox(QStringLiteral("Block ads and trackers (content blocker + filter lists)"), group);
-    contentBlocker_->setToolTip(QStringLiteral("Uses content-blocker.json plus native filter-list rules compiled from enabled extensions (uBlock Origin: EasyList, EasyPrivacy and uBO lists)."));
+    contentBlocker_->setToolTip(QStringLiteral("GWB Shield: built-in uBlock Origin inspired blocker. Compiles the built-in list, downloaded EasyList/EasyPrivacy/uBO lists and <data folder>/filters/*.txt into native WebKit content-blocker rules. Configure it from the shield button in the address bar."));
     contentBlocker_->setChecked(ctx_.settings.enableContentBlocker);
     enableJs_ = new QCheckBox(QStringLiteral("Enable JavaScript"), group);
     enableJs_->setChecked(ctx_.settings.enableJavaScript);
@@ -822,7 +822,7 @@ QWidget* PreferencesDialog::buildPrivacyPage()
     layout->addWidget(group);
 
     auto* note = hintLabel(QStringLiteral("Pop-ups opened without a click are blocked. When a pop-up is blocked, an icon appears at the right of the smart search field; click it to show the blocked page in a new tab.\n\n"
-                                          "Ad and tracker blocking combines content-blocker.json in the data folder with native filter-list rules compiled from enabled extensions that ship lists (uBlock Origin: EasyList, EasyPrivacy, uBO filters, quick fixes, unbreak, privacy and badware lists) and from <data folder>/filters/*.txt. Rules are compiled into one native WebKit content filter and also checked for main-frame navigation.\n\n"
+                                          "GWB Shield is the built-in ad and tracker blocker, inspired by uBlock Origin. It compiles the built-in list in the resources folder, any filter lists you download (EasyList, EasyPrivacy, uBlock Origin lists) or install with extensions, and <data folder>/filters/*.txt into one native WebKit content filter; main-frame navigations are checked as well. Click the shield button in the address bar for the per-site switch, rule counts, custom filters and the allowlist.\n\n"
                                           "Use File > Import Cookies from Firefox… to copy the cookies of your Firefox profile (cookies.sqlite, including its -wal file while Firefox is running) into GWB so you stay signed in."),
         page);
     layout->addWidget(note);

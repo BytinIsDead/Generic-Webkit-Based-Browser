@@ -459,6 +459,7 @@ WKWebViewEngine::WKWebViewEngine(const browser::EngineOptions& options)
 WKWebViewEngine::~WKWebViewEngine()
 {
     *alive_ = false;
+    callbacks_ = {};
     @autoreleasepool {
         if (keyMonitor_) {
             [NSEvent removeMonitor:keyMonitor_];
@@ -773,8 +774,9 @@ void WKWebViewEngine::evaluateJavaScript(const std::string& script, std::functio
             callback(std::string(), "No web view");
         return;
     }
+    std::shared_ptr<bool> alive = alive_;
     [webView_ evaluateJavaScript:stdToNSString(script) completionHandler:^(id result, NSError* error) {
-        if (!callback)
+        if (!alive || !*alive || !callback)
             return;
         if (error) {
             callback(std::string(), nsStringToStd(error.localizedDescription ?: @"JavaScript error"));

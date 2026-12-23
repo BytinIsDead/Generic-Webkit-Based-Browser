@@ -21,6 +21,7 @@ enum class IconKind {
     Search,
     Download,
     Puzzle,
+    Shield,
     Home,
     Book,
     Clock,

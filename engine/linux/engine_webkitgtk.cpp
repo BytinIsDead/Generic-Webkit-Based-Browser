@@ -186,6 +186,7 @@ public:
     ~WebKitGtkEngine() override
     {
         alive_->store(false);
+        callbacks_ = {};
         // Order matters: destroy the GTK toplevel (and with it the web view) before dropping the
         // objects the view still references (content filter store, context, settings).
         for (auto& item : downloads_)
@@ -394,7 +395,7 @@ public:
 
     void evaluateJavaScript(const std::string& script, std::function<void(const std::string&, const std::string&)> callback) override
     {
-        auto* context = new JsCallbackContext { std::move(callback) };
+        auto* context = new JsCallbackContext { std::move(callback), alive_ };
         webkit_web_view_evaluate_javascript(webView_, script.c_str(), static_cast<gssize>(script.size()), nullptr, nullptr, nullptr,
             &WebKitGtkEngine::javaScriptFinished, context);
     }
@@ -756,6 +757,7 @@ public:
 private:
     struct JsCallbackContext {
         std::function<void(const std::string&, const std::string&)> callback;
+        std::shared_ptr<std::atomic<bool>> alive;
     };
     struct FilterSaveContext {
         WebKitGtkEngine* engine;
@@ -781,7 +783,7 @@ private:
         util::ensureDir(faviconDir);
         std::string targetPath = util::pathJoin(faviconDir, util::fnv1aHex(originFromUrl(pageUrl)) + ".png");
         WebKitFaviconDatabase* database = webkit_web_context_get_favicon_database(context_);
-        auto* ctx = new FaviconContext { this, pageUrl, targetPath };
+        auto* ctx = new FaviconContext { this, alive_, pageUrl, targetPath };
         webkit_favicon_database_get_favicon(database, pageUrl.c_str(), nullptr, &WebKitGtkEngine::faviconReady, ctx);
     }
 
@@ -793,7 +795,7 @@ private:
         if (!error && surface) {
             cairo_surface_write_to_png(surface, ctx->path.c_str());
             cairo_surface_destroy(surface);
-            if (ctx->engine->callbacks_.onFaviconChanged)
+            if ((!ctx->alive || ctx->alive->load()) && ctx->engine->callbacks_.onFaviconChanged)
                 ctx->engine->callbacks_.onFaviconChanged(ctx->path);
         }
         if (error)
@@ -806,7 +808,8 @@ private:
         auto* ctx = static_cast<JsCallbackContext*>(data);
         GError* error = nullptr;
         JSCValue* value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, &error);
-        if (ctx->callback) {
+        const bool alive = !ctx->alive || ctx->alive->load();
+        if (alive && ctx->callback) {
             if (error) {
                 ctx->callback(std::string(), error->message ? error->message : "JavaScript error");
             } else if (!value || jsc_value_is_undefined(value) || jsc_value_is_null(value)) {
@@ -979,6 +982,7 @@ private:
 
     struct FaviconContext {
         WebKitGtkEngine* engine;
+        std::shared_ptr<std::atomic<bool>> alive;
         std::string pageUrl;
         std::string path;
     };

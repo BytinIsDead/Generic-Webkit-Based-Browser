@@ -142,7 +142,7 @@ endif()
 # ------------------------------------------------------------------------------------------------
 # Desktop application (Qt 6 Widgets; maps every platform's native WebKit view into its window)
 # ------------------------------------------------------------------------------------------------
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 if(WIN32)
     # QtSql lets the desktop host write imported Firefox cookies into the WinCairo cookie database.
     find_package(Qt6 6.2 REQUIRED COMPONENTS Sql)
@@ -152,7 +152,7 @@ file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desk
 
 add_executable(webkit-browser ${WB_DESKTOP_SOURCES})
 target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src")
-target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets)
+target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets Qt6::Network)
 target_compile_definitions(webkit-browser PRIVATE
     WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
 

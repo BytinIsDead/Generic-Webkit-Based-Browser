@@ -58,7 +58,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
-| `.github/workflows/build.yml` | hosted builds for linux, windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) |
+| `.github/workflows/build.yml` | hosted builds for linux, windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) and a `release` job that publishes a GitHub Release with the run's artifacts after a green push to `main` |
 | `.github/workflows/build-webkit-runners.yml` | hosted WebKit-from-source builds (hours) |
 
 ## Environment variables

@@ -6,12 +6,17 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace browser {
 
 // Removes control characters and whitespace that must not reach an HTTP header, and limits the
 // length. Empty means "use the engine's default user agent".
 std::string sanitizeUserAgent(const std::string& value);
+
+// Normalizes a host name or URL to a lowercase ASCII domain used by the shield allowlist.
+// Returns an empty string when the input is not a usable domain.
+std::string normalizeBlockerDomain(const std::string& input);
 
 struct Settings {
     std::string homepage = "about:start";
@@ -30,6 +35,7 @@ struct Settings {
     bool sidebarVisible = false;
     bool showFullUrl = false;
     bool enableContentBlocker = true;
+    std::vector<std::string> blockerAllowlist; // sites where the shield is turned off
     std::string readerTheme = "light"; // light | sepia | dark
     int readerFontSize = 100;          // percent
     double defaultZoom = 1.0;
@@ -42,6 +48,10 @@ struct Settings {
     void resetShortcut(const std::string& action);
     void resetAllShortcuts();
     std::string readerThemeCss() const;
+    // True when host (or a parent domain of it) is in blockerAllowlist.
+    bool isBlockerAllowed(const std::string& host) const;
+    // Adds or removes host from the allowlist. Returns true when the list changed.
+    bool setBlockerAllowed(const std::string& host, bool allowed);
 
     Json toJson() const;
     void fromJson(const Json& json);

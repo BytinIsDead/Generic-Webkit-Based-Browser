@@ -43,7 +43,7 @@ public:
     browser::AutofillStore autofill;
     browser::ContentBlocker blocker;
     bool contentBlockerLoaded = false;
-    // Native filter-list rules compiled from the enabled extensions (uBlock Origin lists) and
+    // Native filter-list rules compiled from the built-in lists, downloaded/extension lists and
     // <dataDir>/filters/*.txt, cached in <dataDir>/adblock-cache.json.
     std::vector<std::string> adblockLists;
     std::string adblockRulesJson = "[]";
@@ -61,9 +61,15 @@ public:
     // and refreshes the native ad-blocking filter lists.
     void reloadExtensions();
     // Recomputes the filter list signature; loads the cached rules or compiles the lists.
-    void refreshAdblock();
-    // User content-blocker rules plus compiled filter lists ("" when the content blocker is off).
+    // With force=true the cache is ignored and the lists are compiled again.
+    void refreshAdblock(bool force = false);
+    // User content-blocker rules, compiled filter lists and per-site allowlist exceptions
+    // ("" when the content blocker is off).
     std::string combinedContentBlockerJson() const;
     // Applies the "clear when quitting" privacy option. Call after all engines are destroyed.
     void applyClearOnExit();
+
+private:
+    mutable std::string combinedBlockerCache_;
+    mutable std::string combinedBlockerCacheKey_;
 };

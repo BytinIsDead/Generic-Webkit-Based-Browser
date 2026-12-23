@@ -1,6 +1,7 @@
 // MainWindow, part 2: navigation policy, native dialogs, downloads and the Manifest V2 extension host.
 #include "main_window.h"
 
+#include "blocker_ui.h"
 #include "dialogs.h"
 #include "icons.h"
 #include "web_view_host.h"
@@ -126,7 +127,8 @@ bool MainWindow::handleNavigationPolicy(const std::string& url, bool isMainFrame
     }
     if (scheme == "http" || scheme == "https" || scheme == "file" || scheme == "data" || scheme == "blob" || scheme == "about" || scheme == "javascript" || scheme == "view-source") {
         if (isMainFrame && isWebUrl(url)) {
-            if (ctx_.settings.enableContentBlocker && ctx_.blocker.shouldBlock(url, url, "document")) {
+            if (ctx_.settings.enableContentBlocker && !ctx_.settings.isBlockerAllowed(hostFromUrl(url))
+                && ctx_.blocker.shouldBlock(url, url, "document")) {
                 showStatus(QStringLiteral("Blocked by content blocker: %1").arg(QString::fromStdString(hostFromUrl(url))), 5000);
                 return false;
             }
@@ -259,7 +261,8 @@ void MainWindow::applyContentBlockerToTabs()
         Tab& tab = *tabPtr;
         if (!tab.host || !tab.host->engine())
             continue;
-        if (ctx_.settings.enableContentBlocker) {
+        const bool siteAllowed = ctx_.settings.isBlockerAllowed(hostFromUrl(tab.url));
+        if (ctx_.settings.enableContentBlocker && !siteAllowed) {
             if (!json.empty() && json != "[]")
                 tab.host->engine()->installContentBlocker(json);
             if (isWebUrl(tab.url)) {
@@ -427,6 +430,124 @@ void MainWindow::closeActionPopup()
     QWidget* popup = actionPopup_->popup;
     actionPopup_.reset();
     delete popup;
+}
+
+// =============================================================================================
+// GWB Shield: toolbar panel, dashboard and applying blocker changes
+// =============================================================================================
+
+void MainWindow::closeBlockerPanel()
+{
+    if (!blockerPanel_)
+        return;
+    QWidget* panel = blockerPanel_;
+    blockerPanel_ = nullptr;
+    panel->removeEventFilter(this);
+    panel->hide();
+    panel->deleteLater();
+}
+
+void MainWindow::showBlockerPanel()
+{
+    if (!shieldButton_)
+        return;
+    if (blockerPanel_ && blockerPanel_->isVisible()) {
+        closeBlockerPanel();
+        return;
+    }
+    closeBlockerPanel();
+
+    Tab* tab = activeTab();
+    std::string url = tab ? (!tab->pendingUrl.empty() ? tab->pendingUrl : tab->url) : std::string();
+    QString host = isWebUrl(url) ? QString::fromStdString(hostFromUrl(url)) : QString();
+    auto* panel = new BlockerPanel(ctx_, host, darkMode_, this);
+    blockerPanel_ = panel;
+    panel->callbacks.onToggleSite = [this, host]() {
+        QTimer::singleShot(0, this, [this, host]() {
+            closeBlockerPanel();
+            if (host.isEmpty())
+                return;
+            bool wasAllowed = ctx_.settings.isBlockerAllowed(host.toStdString());
+            if (ctx_.settings.setBlockerAllowed(host.toStdString(), !wasAllowed)) {
+                ctx_.saveAll();
+                applyBlockerSettings(true);
+                showStatus(wasAllowed ? QStringLiteral("Shield turned on for %1").arg(host)
+                                      : QStringLiteral("Shield turned off for %1").arg(host), 4000);
+            }
+        });
+    };
+    panel->callbacks.onToggleGlobal = [this](bool enabled) {
+        QTimer::singleShot(0, this, [this, enabled]() {
+            closeBlockerPanel();
+            if (ctx_.settings.enableContentBlocker != enabled) {
+                ctx_.settings.enableContentBlocker = enabled;
+                ctx_.saveAll();
+                applyBlockerSettings(true);
+                showStatus(enabled ? QStringLiteral("GWB Shield is on") : QStringLiteral("GWB Shield is off"), 4000);
+            }
+        });
+    };
+    panel->callbacks.onReloadPage = [this]() {
+        QTimer::singleShot(0, this, [this]() {
+            closeBlockerPanel();
+            reloadPage(false);
+        });
+    };
+    panel->callbacks.onOpenDashboard = [this]() {
+        QTimer::singleShot(0, this, [this]() {
+            closeBlockerPanel();
+            openBlockerDashboard();
+        });
+    };
+
+    panel->adjustSize();
+    QPoint anchorPoint = shieldButton_->mapToGlobal(QPoint(shieldButton_->width(), shieldButton_->height() + 4));
+    QPoint pos(anchorPoint.x() - panel->width(), anchorPoint.y());
+    if (QScreen* screen = QGuiApplication::screenAt(anchorPoint)) {
+        QRect available = screen->availableGeometry();
+        if (pos.x() < available.left())
+            pos.setX(available.left());
+        if (pos.x() + panel->width() > available.right())
+            pos.setX(available.right() - panel->width());
+        if (pos.y() + panel->height() > available.bottom())
+            pos.setY(std::max(available.top(), anchorPoint.y() - panel->height() - shieldButton_->height() - 8));
+    }
+    panel->move(pos);
+    panel->installEventFilter(this);
+    panel->show();
+    panel->raise();
+}
+
+void MainWindow::openBlockerDashboard()
+{
+    closeBlockerPanel();
+    BlockerDashboard dialog(ctx_, this);
+    dialog.onBlockerChanged = [this](bool restartTabs) { applyBlockerSettings(restartTabs); };
+    dialog.exec();
+    refreshChrome();
+    updateSecurityIcon();
+}
+
+void MainWindow::applyBlockerSettings(bool restartTabs)
+{
+    ctx_.saveAll();
+    ctx_.refreshAdblock();
+    appliedBlockerSignature_ = ctx_.adblockSignature;
+    appliedContentBlocker_ = ctx_.settings.enableContentBlocker;
+    applyContentBlockerToTabs();
+    if (restartTabs) {
+        // Native content-blocker rule lists and allowlist exceptions are installed when an
+        // engine is created, so recreate web engines to apply the change to open pages.
+        for (auto& tabPtr : tabs_) {
+            Tab& t = *tabPtr;
+            std::string target = !t.url.empty() ? t.url : t.pendingUrl;
+            if (t.host && t.host->engine() && isWebUrl(target))
+                restartTabEngine(t);
+        }
+        updateHangBar();
+    }
+    refreshChrome();
+    updateSecurityIcon();
 }
 
 void MainWindow::stopExtensionHosts()

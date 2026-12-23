@@ -458,6 +458,7 @@ private:
     };
     struct JsCallbackContext {
         std::function<void(const std::string&, const std::string&)> callback;
+        std::shared_ptr<std::atomic<bool>> alive;
     };
     void createView();
     void destroyView();
@@ -654,6 +655,7 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
 WinCairoEngine::~WinCairoEngine()
 {
     alive_->store(false);
+    callbacks_ = {};
     detachSharedFilterWaiter(this);
     destroyView();
     pendingFavicons_.clear();
@@ -1075,7 +1077,7 @@ void WinCairoEngine::evaluateJavaScript(const std::string& script, std::function
             callback(std::string(), "No web view");
         return;
     }
-    auto* context = new JsCallbackContext { std::move(callback) };
+    auto* context = new JsCallbackContext { std::move(callback), alive_ };
     WkPtr<WKStringRef> scriptString(WKStringCreateWithUTF8CString(script.c_str()));
     WKPageEvaluateJavaScriptInMainFrame(page_, scriptString.get(), context, &WinCairoEngine::javaScriptFinished);
 }
@@ -1212,8 +1214,11 @@ void WinCairoEngine::flushPendingLoad()
 void WinCairoEngine::javaScriptFinished(WKTypeRef result, WKErrorRef error, void* context)
 {
     auto* ctx = static_cast<JsCallbackContext*>(context);
+    // WKPageEvaluateJavaScriptInMainFrame can finish after the engine (and its tab) was closed.
+    // The result must never reach callbacks that capture the engine or its tab in that case.
+    const bool alive = !ctx->alive || ctx->alive->load();
     if (error) {
-        if (ctx->callback)
+        if (alive && ctx->callback)
             ctx->callback(std::string(), wkErrorText(error, "JavaScript error"));
         delete ctx;
         return;
@@ -1231,7 +1236,7 @@ void WinCairoEngine::javaScriptFinished(WKTypeRef result, WKErrorRef error, void
             value = buffer;
         }
     }
-    if (ctx->callback)
+    if (alive && ctx->callback)
         ctx->callback(value, std::string());
     delete ctx;
 }

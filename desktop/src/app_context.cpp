@@ -160,7 +160,7 @@ void AppContext::reloadExtensions()
     refreshAdblock();
 }
 
-void AppContext::refreshAdblock()
+void AppContext::refreshAdblock(bool force)
 {
     std::vector<std::string> dirs;
     if (extensions) {
@@ -169,23 +169,50 @@ void AppContext::refreshAdblock()
                 dirs.push_back(record->manifest.directory);
         }
     }
-    std::vector<std::string> files = discoverFilterLists(paths.dataDir, dirs);
+    const std::string bundledDir = util::pathJoin(paths.resourcesDir, "filters");
+    std::vector<std::string> files = discoverFilterLists(paths.dataDir, dirs, bundledDir);
     std::string signature = filterListsSignature(files);
     adblockLists = files;
-    if (signature == adblockSignature && !adblockRulesJson.empty())
+    if (!force && signature == adblockSignature && !adblockRulesJson.empty())
         return;
 
     const std::string cachePath = util::pathJoin(paths.dataDir, "adblock-cache.json");
     const std::string sigPath = util::pathJoin(paths.dataDir, "adblock-cache.sig");
+    const std::string statsPath = util::pathJoin(paths.dataDir, "adblock-cache.stats");
     std::string cachedSig;
     std::string cachedJson;
-    if (util::readFile(sigPath, cachedSig) && util::trim(cachedSig) == signature
+    if (!force && util::readFile(sigPath, cachedSig) && util::trim(cachedSig) == signature
         && util::readFile(cachePath, cachedJson) && cachedJson.size() > 1) {
         adblockRulesJson = cachedJson;
         adblockStats = AdblockStats();
         adblockStats.lists = files.size();
+        std::string statsJson;
+        if (util::readFile(statsPath, statsJson)) {
+            std::string parseError;
+            Json stats = Json::parse(statsJson, &parseError);
+            if (parseError.empty() && stats.isObject()) {
+                adblockStats.lines = static_cast<std::size_t>(stats.getInt("lines", 0));
+                adblockStats.networkRules = static_cast<std::size_t>(stats.getInt("networkRules", 0));
+                adblockStats.exceptionRules = static_cast<std::size_t>(stats.getInt("exceptionRules", 0));
+                adblockStats.cosmeticRules = static_cast<std::size_t>(stats.getInt("cosmeticRules", 0));
+                adblockStats.skipped = static_cast<std::size_t>(stats.getInt("skipped", 0));
+                adblockStats.truncated = static_cast<std::size_t>(stats.getInt("truncated", 0));
+            }
+        }
+        if (adblockStats.totalRules() == 0) {
+            auto countOf = [&cachedJson](const std::string& needle) {
+                std::size_t count = 0;
+                for (std::size_t pos = cachedJson.find(needle); pos != std::string::npos; pos = cachedJson.find(needle, pos + needle.size()))
+                    ++count;
+                return count;
+            };
+            adblockStats.networkRules = countOf("\"type\":\"block\"");
+            adblockStats.exceptionRules = countOf("\"type\":\"ignore-previous-rules\"");
+            adblockStats.cosmeticRules = countOf("\"type\":\"css-display-none\"");
+        }
         adblockSignature = signature;
         adblockCached = true;
+        combinedBlockerCacheKey_.clear();
         return;
     }
 
@@ -195,9 +222,19 @@ void AppContext::refreshAdblock()
     adblockRulesJson = result.rulesJson.empty() ? std::string("[]") : result.rulesJson;
     adblockSignature = signature;
     adblockCached = false;
+    combinedBlockerCacheKey_.clear();
     if (!files.empty()) {
         util::writeFileAtomic(cachePath, adblockRulesJson);
         util::writeFileAtomic(sigPath, signature);
+        Json stats = Json::object();
+        stats["lists"] = static_cast<long long>(adblockStats.lists);
+        stats["lines"] = static_cast<long long>(adblockStats.lines);
+        stats["networkRules"] = static_cast<long long>(adblockStats.networkRules);
+        stats["exceptionRules"] = static_cast<long long>(adblockStats.exceptionRules);
+        stats["cosmeticRules"] = static_cast<long long>(adblockStats.cosmeticRules);
+        stats["skipped"] = static_cast<long long>(adblockStats.skipped);
+        stats["truncated"] = static_cast<long long>(adblockStats.truncated);
+        util::writeFileAtomic(statsPath, stats.dump(-1));
     }
 }
 
@@ -205,10 +242,27 @@ std::string AppContext::combinedContentBlockerJson() const
 {
     if (!settings.enableContentBlocker)
         return std::string();
-    std::string base = blocker.rulesJson();
-    if (adblockRulesJson.empty() || adblockRulesJson == "[]")
-        return base;
-    return mergeContentBlockerJson(base, adblockRulesJson);
+    std::string key = adblockSignature;
+    key += "|";
+    key += std::to_string(blocker.ruleCount());
+    for (const auto& domain : settings.blockerAllowlist) {
+        key += "|";
+        key += domain;
+    }
+    if (!combinedBlockerCache_.empty() && key == combinedBlockerCacheKey_)
+        return combinedBlockerCache_;
+
+    std::string combined = blocker.rulesJson();
+    if (!adblockRulesJson.empty() && adblockRulesJson != "[]")
+        combined = mergeContentBlockerJson(combined, adblockRulesJson);
+    if (!settings.blockerAllowlist.empty()) {
+        std::string allowlist = buildAllowlistExceptionsJson(settings.blockerAllowlist);
+        if (allowlist != "[]")
+            combined = mergeContentBlockerJson(combined, allowlist);
+    }
+    combinedBlockerCacheKey_ = key;
+    combinedBlockerCache_ = combined;
+    return combined;
 }
 
 void AppContext::applyClearOnExit()

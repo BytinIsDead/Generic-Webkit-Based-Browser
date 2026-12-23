@@ -174,6 +174,10 @@ private:
     void showDownloadsDialog();
     void showPreferences();
     void showAbout();
+    void showBlockerPanel();
+    void closeBlockerPanel();
+    void openBlockerDashboard();
+    void applyBlockerSettings(bool restartTabs);
     void ensureDownloadsDialog();
     void toggleReader();
     void autoFill();
@@ -235,6 +239,7 @@ private:
     QLineEdit* searchEdit_ = nullptr;
     QToolButton* searchButton_ = nullptr;
     QToolButton* popupButton_ = nullptr;
+    QToolButton* shieldButton_ = nullptr;
     QToolButton* readerButton_ = nullptr;
     QToolButton* reloadButton_ = nullptr;
     QToolButton* shareButton_ = nullptr;
@@ -290,6 +295,7 @@ private:
 
     // dialogs
     QPointer<DownloadsDialog> downloadsDialog_;
+    QPointer<QWidget> blockerPanel_;
 
     // extensions
     struct BackgroundHost {

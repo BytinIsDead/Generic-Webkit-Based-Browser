@@ -578,7 +578,8 @@ std::string AdblockCompiler::compileToJson(AdblockStats* stats) const
     return array.dump(-1);
 }
 
-std::vector<std::string> discoverFilterLists(const std::string& dataDir, const std::vector<std::string>& extensionDirs)
+std::vector<std::string> discoverFilterLists(const std::string& dataDir, const std::vector<std::string>& extensionDirs,
+    const std::string& bundledDir)
 {
     std::vector<std::string> files;
     auto addIfFile = [&files](const std::string& path) {
@@ -597,15 +598,35 @@ std::vector<std::string> discoverFilterLists(const std::string& dataDir, const s
             if (!entry.is_regular_file(entryEc))
                 continue;
             std::string path = entry.path().generic_string();
-            if (util::toLower(util::extensionOf(path)) == ".txt")
+            if (util::toLower(util::extensionOf(path)) == "txt")
                 names.push_back(path);
         }
-        std::sort(names.begin(), names.end());
+        // Priority inside one filters directory: uBO-style curated lists (site fixes), then the
+        // user's own filters, then other lists, and finally the browser's built-in fallback list.
+        auto rankOf = [](const std::string& path) {
+            std::string name = util::toLower(util::baseName(path));
+            if (name.rfind("ubo-", 0) == 0 || name.rfind("ublock", 0) == 0)
+                return 0;
+            if (name == "my-filters.txt")
+                return 1;
+            if (name.rfind("gwb-", 0) == 0)
+                return 3;
+            return 2;
+        };
+        std::sort(names.begin(), names.end(), [&rankOf](const std::string& a, const std::string& b) {
+            int rankA = rankOf(a);
+            int rankB = rankOf(b);
+            if (rankA != rankB)
+                return rankA < rankB;
+            return a < b;
+        });
         files.insert(files.end(), names.begin(), names.end());
     };
 
     if (!dataDir.empty())
         addDirSorted(util::pathJoin(dataDir, "filters"));
+    if (!bundledDir.empty())
+        addDirSorted(bundledDir);
 
     for (const auto& dir : extensionDirs) {
         if (dir.empty())
@@ -669,6 +690,50 @@ std::string mergeContentBlockerJson(const std::string& first, const std::string&
     if (hasB)
         return "[" + b + "]";
     return "[]";
+}
+
+std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains)
+{
+    auto validDomain = [](const std::string& domain) {
+        if (domain.empty() || domain.size() > 253 || domain.front() == '.' || domain.back() == '.')
+            return false;
+        bool hasChar = false;
+        for (char c : domain) {
+            if (c == '.') {
+                if (!hasChar)
+                    return false;
+                hasChar = false;
+                continue;
+            }
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+                return false;
+            hasChar = true;
+        }
+        return hasChar;
+    };
+    Json array = Json::array();
+    std::size_t added = 0;
+    for (const auto& raw : domains) {
+        std::string domain = util::toLower(util::trim(raw));
+        while (!domain.empty() && domain.front() == '*')
+            domain.erase(domain.begin());
+        if (!validDomain(domain))
+            continue;
+        Json trigger = Json::object();
+        trigger["url-filter"] = ".*";
+        Json ifDomain = Json::array();
+        ifDomain.push("*" + domain);
+        trigger["if-domain"] = ifDomain;
+        Json action = Json::object();
+        action["type"] = "ignore-previous-rules";
+        Json rule = Json::object();
+        rule["trigger"] = trigger;
+        rule["action"] = action;
+        array.push(rule);
+        if (++added >= AdblockCompiler::kMaxAllowlistRules)
+            break;
+    }
+    return array.dump(-1);
 }
 
 } // namespace browser

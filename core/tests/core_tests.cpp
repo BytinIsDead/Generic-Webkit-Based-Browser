@@ -421,6 +421,16 @@ static void testSettingsAndAutofill()
     settings.defaultZoom = 1.25;
     settings.userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0";
     CHECK(settings.setShortcut("newTab", "Primary+Alt+T"));
+    CHECK(settings.setBlockerAllowed("https://Ads.Example.com/path", true));
+    CHECK(settings.isBlockerAllowed("ads.example.com"));
+    CHECK(settings.isBlockerAllowed("img.ads.example.com"));
+    CHECK(!settings.isBlockerAllowed("example.com"));
+    CHECK(!settings.setBlockerAllowed("ads.example.com", true));
+    CHECK(settings.setBlockerAllowed("tracker.test", true));
+    CHECK_EQ(settings.blockerAllowlist.size(), std::size_t(2));
+    CHECK_EQ(normalizeBlockerDomain(" HTTPS://User@WWW.Example.COM:8080/a?b#c "), std::string("www.example.com"));
+    CHECK_EQ(normalizeBlockerDomain("bad domain"), std::string());
+    CHECK_EQ(normalizeBlockerDomain("*.example.org."), std::string("example.org"));
     settings.save(file);
 
     Settings loaded;
@@ -430,6 +440,11 @@ static void testSettingsAndAutofill()
     CHECK_EQ(loaded.downloadDirectory, std::string("/tmp/downloads"));
     CHECK(!loaded.blockPopups);
     CHECK_EQ(loaded.readerTheme, std::string("sepia"));
+    CHECK_EQ(loaded.blockerAllowlist.size(), std::size_t(2));
+    CHECK(loaded.isBlockerAllowed("ADS.EXAMPLE.COM"));
+    CHECK(loaded.isBlockerAllowed("mar.ads.example.com"));
+    CHECK(loaded.setBlockerAllowed("img.ads.example.com", false));
+    CHECK(!loaded.isBlockerAllowed("ads.example.com")); // removing a subdomain removes the covering entry
     CHECK_EQ(loaded.readerFontSize, 130);
     CHECK_EQ(loaded.defaultZoom, 1.25);
     CHECK_EQ(loaded.userAgent, std::string("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0"));
@@ -444,6 +459,7 @@ static void testSettingsAndAutofill()
     hostile["defaultZoom"] = 99;
     hostile["userAgent"] = std::string("Bad\r\nX-Injected: 1\t") + std::string(700, 'A');
     hostile["shortcuts"] = Json::parse("{\"newTab\":\"bad+\",\"unknownAction\":\"Primary+Q\"}");
+    hostile["blockerAllowlist"] = Json::parse("[\"Good.Example.com\",\"bad domain\",\"\",\"good.example.com\",\"*ok.test\"]");
     Settings sanitized;
     sanitized.fromJson(hostile);
     CHECK(sanitized.searchEngine == SearchEngine::Google);
@@ -456,6 +472,9 @@ static void testSettingsAndAutofill()
     CHECK(sanitized.userAgent.find('\n') == std::string::npos);
     CHECK(sanitized.userAgent.find("X-Injected:") == 0 || sanitized.userAgent.find("X-Injected") == 0 || sanitized.userAgent.find("X-Injected") != std::string::npos);
     CHECK_EQ(sanitizeUserAgent("  Custom UA  "), std::string("Custom UA"));
+    CHECK_EQ(sanitized.blockerAllowlist.size(), std::size_t(2));
+    CHECK(sanitized.isBlockerAllowed("sub.good.example.com"));
+    CHECK(sanitized.isBlockerAllowed("ok.test"));
 
     std::string autofillFile = tempPath("autofill.json");
     AutofillStore autofill(autofillFile);
@@ -1451,6 +1470,46 @@ static void testAdblock()
 
     CHECK(discoverFilterLists("", {}).empty());
     CHECK_EQ(filterListsSignature({}), util::fnv1aHex("")); // stable digest of the empty input
+
+    // Built-in allowlist exceptions are ignore-previous-rules with if-domain entries.
+    Json allow = Json::parse(buildAllowlistExceptionsJson({ "example.com", "Bad Domain", "ads.test" }), &error);
+    CHECK(error.empty());
+    CHECK(allow.isArray());
+    CHECK_EQ(allow.size(), std::size_t(2));
+    if (allow.size() == 2) {
+        CHECK_EQ(allow.at(std::size_t(0)).at("action").getString("type"), std::string("ignore-previous-rules"));
+        CHECK_EQ(allow.at(std::size_t(0)).at("trigger").getString("url-filter"), std::string(".*"));
+        CHECK_EQ(allow.at(std::size_t(0)).at("trigger").at("if-domain").at(std::size_t(0)).asString(), std::string("*example.com"));
+        CHECK_EQ(allow.at(std::size_t(1)).at("trigger").at("if-domain").at(std::size_t(0)).asString(), std::string("*ads.test"));
+    }
+    CHECK_EQ(buildAllowlistExceptionsJson({}), std::string("[]"));
+
+    // Bundled lists are discovered after the user's data-dir filters.
+    std::string filtersRoot = tempPath("filters-discovery");
+    util::ensureDir(util::pathJoin(filtersRoot, "data/filters"));
+    util::ensureDir(util::pathJoin(filtersRoot, "bundled"));
+    util::writeFileAtomic(util::pathJoin(filtersRoot, "data/filters/mine.txt"), "||mine.test^\n");
+    util::writeFileAtomic(util::pathJoin(filtersRoot, "data/filters/ublock-filters.txt"), "||ubo.test^\n");
+    util::writeFileAtomic(util::pathJoin(filtersRoot, "data/filters/easylist.txt"), "||easy.test^\n");
+    util::writeFileAtomic(util::pathJoin(filtersRoot, "data/filters/my-filters.txt"), "||custom.test^\n");
+    util::writeFileAtomic(util::pathJoin(filtersRoot, "bundled/gwb-default.txt"), "||builtin.test^\n");
+    std::vector<std::string> discovered = discoverFilterLists(util::pathJoin(filtersRoot, "data"), {}, util::pathJoin(filtersRoot, "bundled"));
+    CHECK_EQ(discovered.size(), std::size_t(5));
+    if (discovered.size() == 5) {
+        CHECK_EQ(util::baseName(discovered[0]), std::string("ublock-filters.txt"));
+        CHECK_EQ(util::baseName(discovered[1]), std::string("my-filters.txt"));
+        CHECK_EQ(util::baseName(discovered[2]), std::string("easylist.txt"));
+        CHECK_EQ(util::baseName(discovered[3]), std::string("mine.txt"));
+        CHECK_EQ(util::baseName(discovered[4]), std::string("gwb-default.txt"));
+    }
+    AdblockCompileResult builtin = compileAdblockFilterFiles({ "resources/filters/gwb-default.txt" });
+    CHECK(builtin.ok);
+    CHECK(builtin.stats.networkRules > 200);
+    CHECK(builtin.stats.cosmeticRules > 50);
+    CHECK(builtin.stats.totalRules() <= 149500);
+    Json builtinParsed = Json::parse(builtin.rulesJson, &error);
+    CHECK(error.empty());
+    checkWebkitRules(builtinParsed, true);
 
     // Real uBlock Origin package (gitignored build helper, present in the development workspace).
     const std::string uboDir = "build/ubo-release/ext/uBlock0.chromium";

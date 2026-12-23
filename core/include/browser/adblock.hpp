@@ -47,6 +47,8 @@ public:
     static constexpr std::size_t kMaxExceptionRules = 10000;
     static constexpr std::size_t kMaxCosmeticRules = 16000;
     static constexpr std::size_t kMaxGenericCosmeticRules = 6000;
+    // Per-site allowlist exceptions appended after all other rules.
+    static constexpr std::size_t kMaxAllowlistRules = 400;
 
     // Adds the text of one filter list (EasyList, EasyPrivacy, uBlock/ABP syntax).
     void addFilterList(const std::string& text);
@@ -60,10 +62,13 @@ private:
     std::vector<std::string> lists_;
 };
 
-// Discovers filter list files: optional <dataDir>/filters/*.txt plus lists bundled with enabled
-// extensions (uBlock Origin layout: assets/thirdparties/easylist/*.txt, assets/ublock/*.txt,
-// and any <extension>/filters/*.txt).
-std::vector<std::string> discoverFilterLists(const std::string& dataDir, const std::vector<std::string>& extensionDirs);
+// Discovers filter list files: optional <dataDir>/filters/*.txt, optional bundledDir/*.txt
+// (the browser's built-in lists), plus lists bundled with enabled extensions (uBlock Origin
+// layout: assets/ublock/*.min.txt, assets/thirdparties/easylist/*.txt, and any
+// <extension>/filters/*.txt). Inside a filters directory uBO-style lists come first, then the
+// user's my-filters.txt, then other lists.
+std::vector<std::string> discoverFilterLists(const std::string& dataDir, const std::vector<std::string>& extensionDirs,
+    const std::string& bundledDir = std::string());
 
 // Stable signature of the discovered list files (paths and contents), used to validate the cache.
 std::string filterListsSignature(const std::vector<std::string>& files);
@@ -73,5 +78,11 @@ AdblockCompileResult compileAdblockFilterFiles(const std::vector<std::string>& f
 
 // Joins two JSON content-blocker rule arrays ("[]" or "" act as empty). Invalid input is ignored.
 std::string mergeContentBlockerJson(const std::string& first, const std::string& second);
+
+// Builds WebKit content-blocker exception rules (ignore-previous-rules with if-domain) for a
+// per-site allowlist. Appended after the blocking rules, they also suppress css-display-none
+// stylesheets for the listed domains (and their subdomains). Invalid entries are skipped and
+// the count is capped at AdblockCompiler::kMaxAllowlistRules.
+std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains);
 
 } // namespace browser
