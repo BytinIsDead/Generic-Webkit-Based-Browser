@@ -73,7 +73,6 @@
 ||media.net^
 ||adblade.com^
 ||adkernel.com^
-||adroll.com^
 ||adhigh.net^
 ||adotmob.com^
 ||adreactor.com^
@@ -95,19 +94,15 @@
 ||onlinemediamasters.com^
 ||outbrainimg.com^
 ||propellerads.com^
-||revcontent.com^
 ||smaato.net^
 ||sonobi.com^
 ||sovrn.com^
 ||triplelift.com^
-||yieldmo.com^
 ||zergnet.com^
 ||adnxs-simple.com^
-||adnxs.com^
 ||ad-delivery.net^
 ||ad-front.com^
 ||ad-score.com^
-||adform.net^
 ||adgear.com^
 ||adgrx.com^
 ||adingo.jp^
@@ -129,64 +124,32 @@
 ||advertserve.com^
 ||adview.cn^
 ||adx1.com^
-||adzerk.net^
 ||aniview.com^
 ||aolads.com^
 ||appier.net^
 ||adcolony.com^
-||criteo.net^
 ||conversantmedia.com^
 ||dotomi.com^
 ||exelator.com^
 ||eyeota.net^
-||flashtalking.com^
-||gumgum.com^
-||indexww.com^
 ||lijit.com^
 ||liveintent.com^
-||media.net^
 ||moatads.com^
 ||netmng.com^
 ||nexage.com^
 ||nativo.com^
 ||nativo.net^
 ||omtrdc.net^
-||adsymptotic.com^
-||adsafeprotected.com^
-||ad-score.com^
-||adform.net^
 ||adthrive.com^
 ||mediavine.com^
 ||ezoic.net^
 ||ezoic.com^
-||googleadservices.com^
-||googlesyndication.com^
 ||2mdn.net^
-||serving-sys.com^
-||adsafeprotected.com^
-||adnxs.com^
-||rubiconproject.com^
-||pubmatic.com^
-||openx.net^
-||criteo.com^
-||criteo.net^
-||outbrain.com^
-||taboola.com^
-||revcontent.com^
-||mgid.com^
-||adform.net^
-||adroll.com^
-||bidswitch.net^
-||sharethrough.com^
-||teads.tv^
-||smartadserver.com^
-||yieldmo.com^
 
 ! ---------------------------------------------------------------------------
 ! Analytics, telemetry and tracking pixels
 ! ---------------------------------------------------------------------------
 ||google-analytics.com^
-||googletagmanager.com^
 ||analytics.google.com^
 ||ssl.google-analytics.com^
 ||stats.g.doubleclick.net^
@@ -195,7 +158,6 @@
 ||quantserve.com^
 ||quantcount.com^
 ||comscore.com^
-||omtrdc.net^
 ||demdex.net^
 ||dpm.demdex.net^
 ||everesttech.net^
@@ -214,8 +176,6 @@
 ||nr-data.net^
 ||bam.nr-data.net^
 ||newrelic.com^
-||bugsnag.com^
-||sentry.io^
 ||kissmetrics.com^
 ||kissmetrics.io^
 ||crazyegg.com^
@@ -232,7 +192,6 @@
 ||connect.facebook.net/signals/config^
 ||analytics.twitter.com^
 ||static.ads-twitter.com^
-||ads-twitter.com^
 ||pixel.facebook.com^
 ||pixel.wp.com^
 ||stats.wp.com^
@@ -240,8 +199,6 @@
 ||mc.yandex.ru^
 ||metrika.yandex.ru^
 ||analytics.yahoo.com^
-||ads.yahoo.com^
-||clarity.ms^
 ||app-measurement.com^
 ||firebaseanalytics.com^
 ||crashlytics.com^
@@ -267,12 +224,6 @@
 ||heapanalytics.com^
 ||userpilot.com^
 ||walkme.com^
-||intercom.io^
-||intercomcdn.com^
-||drift.com^
-||js.driftt.com^
-||livechatinc.com^
-||zendesk.com/embeddable_blip^
 ||hubspot.com/analytics^
 ||hs-analytics.net^
 ||hs-scripts.com^
@@ -283,7 +234,6 @@
 ||eloqua.com^
 ||salesforce.com/analytics^
 ||bat.bing.com^
-||clarity.ms^
 ||a.klaviyo.com^
 ||static.klaviyo.com^
 ||braze.com^
@@ -338,7 +288,6 @@
 ||cdn.mxpnl.com^
 ||api.mixpanel.com^
 ||cdn.heapanalytics.com^
-||heapanalytics.com^
 ||static.hotjar.com^
 ||script.hotjar.com^
 ||vc.hotjar.io^
@@ -362,7 +311,6 @@
 ||alb.reddit.com^
 ||events.reddit.com^
 ||pixel.reddit.com^
-||analytics.tiktok.com^
 ||sf16-website-login.neutral.ttwstatic.com^
 ||mon.tiktokv.com^
 ||log.byteoversea.com^
@@ -419,10 +367,8 @@
 ||applovin.com^
 ||applvn.com^
 ||unityads.unity3d.com^
-||adcolony.com^
 ||vungle.com^
 ||chartboost.com^
-||inmobi.com^
 ||startappservice.com^
 ||startapp.com^
 ||mopub.com^
@@ -435,37 +381,16 @@
 ||heyzap.com^
 ||millennialmedia.com^
 ||aditic.net^
-||umeng.com^
 ||gdt.qq.com^
 ||pgdt.gtimg.cn^
 ||pangolin-sdk-toutiao.com^
 ||snssdk.com^
-||app-measurement.com^
-||appier.net^
 ||c.appier.net^
-||adjust.com^
-||appsflyer.com^
-||branch.io^
-||kochava.com^
-||singular.net^
 ||tenjin.com^
 ||apsalar.com^
 ||countly.com^
-||flurry.com^
-||localytics.com^
-||newrelic.com^
 ||bugfender.com^
 ||instabug.com^
-||mixpanel.com^
-||amplitude.com^
-||braze.com^
-||clevertap.com^
-||moengage.com^
-||leanplum.com^
-||onesignal.com^
-||pushwoosh.com^
-||airship.com^
-||urbanairship.com^
 
 ! ---------------------------------------------------------------------------
 ! Element hiding (uBO style cosmetic filters)
@@ -563,7 +488,6 @@
 ##.promoted-post
 ##[aria-label="Advertisement"]
 ##[aria-label="advertisement"]
-##[id^="google_ads_iframe"]
 ##.adsbygoogle_no_abp
 
 ! Video ad overlays and players on common sites

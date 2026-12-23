@@ -47,8 +47,6 @@ public:
     static constexpr std::size_t kMaxExceptionRules = 10000;
     static constexpr std::size_t kMaxCosmeticRules = 16000;
     static constexpr std::size_t kMaxGenericCosmeticRules = 6000;
-    // Per-site allowlist exceptions appended after all other rules.
-    static constexpr std::size_t kMaxAllowlistRules = 400;
 
     // Adds the text of one filter list (EasyList, EasyPrivacy, uBlock/ABP syntax).
     void addFilterList(const std::string& text);
@@ -82,7 +80,7 @@ std::string mergeContentBlockerJson(const std::string& first, const std::string&
 // Builds WebKit content-blocker exception rules (ignore-previous-rules with if-domain) for a
 // per-site allowlist. Appended after the blocking rules, they also suppress css-display-none
 // stylesheets for the listed domains (and their subdomains). Invalid entries are skipped and
-// the count is capped at AdblockCompiler::kMaxAllowlistRules.
+// the count is capped at kMaxBlockerAllowlistEntries (Settings).
 std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains);
 
 } // namespace browser

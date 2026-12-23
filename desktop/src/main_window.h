@@ -177,7 +177,7 @@ private:
     void showBlockerPanel();
     void closeBlockerPanel();
     void openBlockerDashboard();
-    void applyBlockerSettings(bool restartTabs);
+    void applyBlockerSettings(bool restartTabs, const std::string& onlyHost = std::string());
     void ensureDownloadsDialog();
     void toggleReader();
     void autoFill();

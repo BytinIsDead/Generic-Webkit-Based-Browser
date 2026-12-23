@@ -8,8 +8,6 @@ namespace browser {
 
 namespace {
 
-constexpr std::size_t kMaxBlockerAllowlist = 400;
-
 bool domainCovers(const std::string& entry, const std::string& host)
 {
     if (entry.empty() || host.size() < entry.size())
@@ -103,7 +101,7 @@ bool Settings::setBlockerAllowed(const std::string& host, bool allowed)
         return false;
     bool changed = false;
     if (allowed) {
-        if (isBlockerAllowed(normalized) || blockerAllowlist.size() >= kMaxBlockerAllowlist)
+        if (isBlockerAllowed(normalized) || blockerAllowlist.size() >= kMaxBlockerAllowlistEntries)
             return false;
         blockerAllowlist.push_back(normalized);
         changed = true;
@@ -244,7 +242,7 @@ void Settings::fromJson(const Json& json)
     const Json& allowlist = json.at("blockerAllowlist");
     if (allowlist.isArray()) {
         for (const auto& item : allowlist.items()) {
-            if (!item.isString() || blockerAllowlist.size() >= kMaxBlockerAllowlist)
+            if (!item.isString() || blockerAllowlist.size() >= kMaxBlockerAllowlistEntries)
                 continue;
             std::string domain = normalizeBlockerDomain(item.asString());
             if (domain.empty() || std::find(blockerAllowlist.begin(), blockerAllowlist.end(), domain) != blockerAllowlist.end())

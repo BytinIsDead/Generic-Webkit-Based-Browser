@@ -1,5 +1,6 @@
 #include "browser/adblock.hpp"
 #include "browser/json.hpp"
+#include "browser/settings.hpp"
 #include "browser/util.hpp"
 
 #include <algorithm>
@@ -730,7 +731,7 @@ std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains
         rule["trigger"] = trigger;
         rule["action"] = action;
         array.push(rule);
-        if (++added >= AdblockCompiler::kMaxAllowlistRules)
+        if (++added >= kMaxBlockerAllowlistEntries)
             break;
     }
     return array.dump(-1);

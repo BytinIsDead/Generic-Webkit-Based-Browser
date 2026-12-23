@@ -254,12 +254,12 @@ jobs:
       # Upload the package and the failure log before the cache save below: saving the
       # multi-gigabyte WebKit tree can take over ten minutes and must not delay them.
       - name: Upload Windows package
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: webkit-browser-windows-${{ github.run_id }}
           path: artifacts/windows/*
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload Windows build log
@@ -377,6 +377,11 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    # Separate concurrency group from the build runs: a new push must not cancel an
+    # in-flight release upload. New pushes queue a pending release without cancelling it.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -414,6 +419,9 @@ jobs:
           while IFS= read -r -d '' file; do
             cp "$file" release-files/
           done < <(find release-assets -type f -print0)
+          if [ -f release-files/app-debug.apk ]; then
+            mv release-files/app-debug.apk release-files/webkit-browser-android-debug.apk
+          fi
           ls -lh release-files
           [ -n "$(ls -A release-files)" ] || { echo "No release assets found" >&2; exit 1; }
           short_sha="${GITHUB_SHA::7}"
@@ -428,7 +436,7 @@ jobs:
 
           - **Linux** — \`webkit-browser-linux-*.tar.gz\` (Qt 6 + WebKitGTK desktop browser)
           - **Windows** — \`webkit-browser-windows-*.zip\` (WinCairo + Qt 6 desktop browser)
-          - **Android** — \`webkit-browser-android-*.apk\` (debug APK, WPEView)
+          - **Android** — \`webkit-browser-android-debug.apk\` (debug APK, WPEView)
 
           The release assets are the same artifacts uploaded by this workflow run. Core tests passed in the Linux job before the release was created.
           EOF

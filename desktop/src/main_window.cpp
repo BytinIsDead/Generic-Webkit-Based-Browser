@@ -1,5 +1,6 @@
 #include "main_window.h"
 
+#include "blocker_ui.h"
 #include "dialogs.h"
 #include "icons.h"
 #include "qt_shortcuts.h"
@@ -148,6 +149,36 @@ MainWindow::MainWindow(AppContext& context, QWidget* parent)
     }
     restoringSession_ = false;
     saveSessionState();
+
+    // First launch and then every 6 days, refresh EasyList/EasyPrivacy/uBO lists in the
+    // background (the built-in list keeps blocking offline; failures retry next launch).
+    QTimer::singleShot(1500, this, [this]() {
+        const std::string stampPath = util::pathJoin(ctx_.paths.dataDir, "filters/.gwb-lists-updated");
+        std::string stampText;
+        long long last = 0;
+        if (util::readFile(stampPath, stampText)) {
+            for (char c : util::trim(stampText)) {
+                if (c < '0' || c > '9') {
+                    last = 0;
+                    break;
+                }
+                last = last * 10 + (c - '0');
+            }
+        }
+        const long long now = static_cast<long long>(util::nowMillis());
+        const long long period = 6LL * 24 * 60 * 60 * 1000;
+        if (last > 0 && now >= last && now - last < period)
+            return;
+        updateShieldFilterLists(this, ctx_, [this](bool anyUpdated, const QString&) {
+            if (!anyUpdated)
+                return;
+            ctx_.refreshAdblock(true);
+            appliedBlockerSignature_ = ctx_.adblockSignature;
+            applyContentBlockerToTabs();
+            refreshChrome();
+            showStatus(QStringLiteral("GWB Shield filter lists updated"), 5000);
+        });
+    });
 
 #ifndef _WIN32
 #ifndef __APPLE__

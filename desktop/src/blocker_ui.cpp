@@ -3,7 +3,6 @@
 #include "app_context.h"
 #include "icons.h"
 
-#include "browser/url.hpp"
 #include "browser/util.hpp"
 
 #include <QCheckBox>
@@ -82,11 +81,12 @@ void updateShieldFilterLists(QObject* owner, AppContext& ctx, std::function<void
         const ListSource& source = kListSources[i];
         QNetworkRequest request(QUrl(QString::fromLatin1(source.url)));
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        request.setTransferTimeout(30000);
         request.setRawHeader("User-Agent", "GWB-Shield/1.0 (filter list updater)");
         QNetworkReply* reply = manager->get(request);
         const QString target = dir + QLatin1Char('/') + QString::fromLatin1(source.fileName);
         const QString label = QString::fromLatin1(source.label);
-        QObject::connect(reply, &QNetworkReply::finished, reply, [reply, state, target, label]() {
+        QObject::connect(reply, &QNetworkReply::finished, reply, [reply, state, target, label, dir]() {
             bool ok = false;
             if (reply->error() == QNetworkReply::NoError) {
                 const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
@@ -110,6 +110,8 @@ void updateShieldFilterLists(QObject* owner, AppContext& ctx, std::function<void
                 summary += QStringLiteral(" Failed: %1.").arg(state->failed.join(QStringLiteral(", ")));
             if (state->succeeded == 0)
                 summary = QStringLiteral("Could not download the filter lists. Check the network connection and try again.");
+            else
+                util::writeFileAtomic(util::pathJoin(dir.toStdString(), "filters/.gwb-lists-updated"), std::to_string(util::nowMillis()));
             if (QObject* mgr = reply->parent())
                 mgr->deleteLater();
             if (state->done)
@@ -330,9 +332,15 @@ BlockerDashboard::BlockerDashboard(AppContext& ctx, QWidget* parent)
         updateButton_->setEnabled(false);
         listsStatus_->setText(QStringLiteral("Downloading EasyList, EasyPrivacy and uBlock Origin filter lists…"));
         QPointer<BlockerDashboard> self(this);
-        updateShieldFilterLists(this, ctx_, [self](bool anyUpdated, const QString& summary) {
-            if (!self)
+        AppContext* ctxPtr = &ctx_;
+        // Keep running if the dialog is closed: parent the network manager to the main window.
+        QObject* owner = parentWidget() ? static_cast<QObject*>(parentWidget()) : static_cast<QObject*>(this);
+        updateShieldFilterLists(owner, ctx_, [self, ctxPtr](bool anyUpdated, const QString& summary) {
+            if (!self) {
+                if (anyUpdated)
+                    ctxPtr->refreshAdblock(true);
                 return;
+            }
             self->updateButton_->setEnabled(true);
             if (anyUpdated) {
                 self->ctx_.refreshAdblock(true);

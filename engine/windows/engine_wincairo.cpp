@@ -655,6 +655,19 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
 WinCairoEngine::~WinCairoEngine()
 {
     alive_->store(false);
+    // Downloads keep a raw client pointer to this engine. Tell the host that they stopped,
+    // detach the client and cancel them before the engine memory goes away.
+    for (auto& item : downloads_) {
+        DownloadState& state = item.second;
+        if (callbacks_.onDownloadProgress)
+            callbacks_.onDownloadProgress(state.url, state.path, 0, state.total, true, false, "Tab closed");
+        if (state.download) {
+            WKDownloadClientV0 detached = {};
+            WKDownloadSetClient(state.download, &detached.base);
+            WKDownloadCancel(state.download, nullptr, nullptr);
+        }
+    }
+    downloads_.clear();
     callbacks_ = {};
     detachSharedFilterWaiter(this);
     destroyView();
@@ -1299,11 +1312,12 @@ void WinCairoEngine::requestFavicon()
         int id = ++engine->faviconSequence_;
         engine->pendingFavicons_[id] = targetPath;
         HWND notifyWindow = engine->viewHwnd_;
+        std::shared_ptr<std::atomic<bool>> alive = engine->alive_;
         std::wstring wideUrl = utf8ToWide(value);
         std::wstring widePath = pathToWide(targetPath);
-        std::thread([id, notifyWindow, wideUrl, widePath]() {
+        std::thread([id, notifyWindow, wideUrl, widePath, alive]() {
             HRESULT hr = URLDownloadToFileW(nullptr, wideUrl.c_str(), widePath.c_str(), 0, nullptr);
-            if (notifyWindow) {
+            if (alive && alive->load() && notifyWindow) {
                 if (SUCCEEDED(hr))
                     PostMessageW(notifyWindow, g_faviconDoneMessage, static_cast<WPARAM>(id), 0);
                 else

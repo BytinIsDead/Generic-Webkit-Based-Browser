@@ -18,6 +18,9 @@ std::string sanitizeUserAgent(const std::string& value);
 // Returns an empty string when the input is not a usable domain.
 std::string normalizeBlockerDomain(const std::string& input);
 
+// Upper bound for blockerAllowlist entries (also caps the trailing content-blocker exception rules).
+constexpr std::size_t kMaxBlockerAllowlistEntries = 400;
+
 struct Settings {
     std::string homepage = "about:start";
     SearchEngine searchEngine = SearchEngine::Google;

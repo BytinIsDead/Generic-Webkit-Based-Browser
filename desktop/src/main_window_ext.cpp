@@ -41,6 +41,28 @@
 
 using namespace browser;
 
+namespace {
+
+// uBlock Origin and compatible packages bundle their lists in assets/ublock. GWB Shield
+// compiles those lists natively, so their extension UI/background/content scripts are not
+// started (the old MV2 popup rendered incorrectly and is replaced by the shield panel).
+bool isNativeBlockerExtension(const ExtensionRecord& record)
+{
+    const std::string& dir = record.manifest.directory;
+    if (dir.empty())
+        return false;
+    return util::fileExists(util::pathJoin(dir, "assets/ublock/filters.min.txt"))
+        || util::fileExists(util::pathJoin(dir, "assets/ublock/filters.txt"));
+}
+
+bool isNativeBlockerExtensionId(const ExtensionStore& store, const std::string& extId)
+{
+    const ExtensionRecord* record = store.find(extId);
+    return record && isNativeBlockerExtension(*record);
+}
+
+} // namespace
+
 static const char* kAppName = "GWB";
 
 #ifdef _WIN32
@@ -465,12 +487,13 @@ void MainWindow::showBlockerPanel()
     panel->callbacks.onToggleSite = [this, host]() {
         QTimer::singleShot(0, this, [this, host]() {
             closeBlockerPanel();
-            if (host.isEmpty())
+            const std::string siteHost = normalizeBlockerDomain(host.toStdString());
+            if (siteHost.empty())
                 return;
-            bool wasAllowed = ctx_.settings.isBlockerAllowed(host.toStdString());
-            if (ctx_.settings.setBlockerAllowed(host.toStdString(), !wasAllowed)) {
+            bool wasAllowed = ctx_.settings.isBlockerAllowed(siteHost);
+            if (ctx_.settings.setBlockerAllowed(siteHost, !wasAllowed)) {
                 ctx_.saveAll();
-                applyBlockerSettings(true);
+                applyBlockerSettings(true, siteHost);
                 showStatus(wasAllowed ? QStringLiteral("Shield turned on for %1").arg(host)
                                       : QStringLiteral("Shield turned off for %1").arg(host), 4000);
             }
@@ -528,7 +551,7 @@ void MainWindow::openBlockerDashboard()
     updateSecurityIcon();
 }
 
-void MainWindow::applyBlockerSettings(bool restartTabs)
+void MainWindow::applyBlockerSettings(bool restartTabs, const std::string& onlyHost)
 {
     ctx_.saveAll();
     ctx_.refreshAdblock();
@@ -538,11 +561,20 @@ void MainWindow::applyBlockerSettings(bool restartTabs)
     if (restartTabs) {
         // Native content-blocker rule lists and allowlist exceptions are installed when an
         // engine is created, so recreate web engines to apply the change to open pages.
+        // A per-site toggle only restarts tabs on that host (and its parent/child domains).
         for (auto& tabPtr : tabs_) {
             Tab& t = *tabPtr;
             std::string target = !t.url.empty() ? t.url : t.pendingUrl;
-            if (t.host && t.host->engine() && isWebUrl(target))
-                restartTabEngine(t);
+            if (!t.host || !t.host->engine() || !isWebUrl(target))
+                continue;
+            if (!onlyHost.empty()) {
+                const std::string tabHost = hostFromUrl(target);
+                const bool related = tabHost == onlyHost || util::endsWith(tabHost, "." + onlyHost)
+                    || util::endsWith(onlyHost, "." + tabHost);
+                if (!related)
+                    continue;
+            }
+            restartTabEngine(t);
         }
         updateHangBar();
     }
@@ -573,6 +605,8 @@ void MainWindow::startExtensionHosts()
     for (const browser::ExtensionRecord* record : ctx_.extensions->list()) {
         if (!record->enabled)
             continue;
+        if (isNativeBlockerExtension(*record))
+            continue; // lists are compiled natively; no background page or popup needed
         const ExtensionManifest& manifest = record->manifest;
         if (!manifest.hasBackground())
             continue;
@@ -740,6 +774,8 @@ void MainWindow::injectContentScripts(Tab& tab)
     for (const char* stage : stages) {
         std::vector<extpages::Injection> plan = extpages::contentScriptInjections(*ctx_.extensions, tab.url, tab.id, stage, "webkit");
         for (const auto& injection : plan) {
+            if (isNativeBlockerExtensionId(*ctx_.extensions, injection.extensionId))
+                continue;
             ctx_.extensionRuntime->registerContext(injection.extensionId, injection.contextId, tab.id, "content", tab.url, injection.token);
             std::string key = injection.extensionId + "|" + injection.contextId;
             extensionContextEngines_[key] = engine;
@@ -775,7 +811,7 @@ void MainWindow::refreshExtensionButtons()
     std::vector<ButtonInfo> infos;
     std::string signature;
     for (const browser::ExtensionRecord* record : ctx_.extensions->list()) {
-        if (!record->enabled)
+        if (!record->enabled || isNativeBlockerExtension(*record))
             continue;
         const auto& raw = record->manifest.raw;
         bool hasAction = raw.contains("browser_action") || raw.contains("page_action");
@@ -852,6 +888,10 @@ void MainWindow::onExtensionButtonClicked(const std::string& extId, QToolButton*
 {
     if (!ctx_.extensions || !ctx_.extensionRuntime)
         return;
+    if (isNativeBlockerExtensionId(*ctx_.extensions, extId)) {
+        showBlockerPanel();
+        return;
+    }
     const ExtensionManifest* manifest = ctx_.extensions->enabledManifest(extId);
     if (!manifest)
         return;
@@ -870,6 +910,10 @@ void MainWindow::openActionPopup(const std::string& extId, const std::string& po
     closeActionPopup();
     if (!ctx_.extensions)
         return;
+    if (isNativeBlockerExtensionId(*ctx_.extensions, extId)) {
+        showBlockerPanel();
+        return;
+    }
     const ExtensionManifest* manifest = ctx_.extensions->enabledManifest(extId);
     if (!manifest)
         return;
