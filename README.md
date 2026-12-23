@@ -1,15 +1,16 @@
 # WebKit Browser
 
 A cross-platform, Safari-style web browser that renders **only with WebKit** — no Chromium/Blink, no Rust.
-It runs on macOS, Windows, Linux, Android and iOS, and supports **Manifest V2** extensions on every platform.
+It is built for macOS, Windows, Linux, Android and iOS, and supports **Manifest V2** extensions on every platform.
+CI currently builds Linux, Windows and Android; the macOS and iOS CI jobs are temporarily disabled, but their source code and local build scripts stay in the repo.
 
 | Platform | Rendering engine | UI layer | Status |
 |---|---|---|---|
-| Linux | WebKitGTK 4.1 (`webkit2gtk-4.1`) | C++17 + Qt 6 Widgets, WebKit view embedded through X11 (`XReparentWindow`) | Built and run on Linux (see *Verification*) |
-| macOS | System WebKit (`WKWebView`) | Same Qt 6 desktop app, `WKWebView` inside an `NSView` | Source complete, not compiled here |
-| Windows | Upstream WebKit Windows port (**WinCairo**, built from WebKit/WebKit main) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete; CI builds upstream WebKit + browser |
-| Android | WPE WebKit Android port (`org.wpewebkit.wpeview`) | Kotlin + AndroidX views | Source complete, not compiled here |
-| iOS | System WebKit (`WKWebView`) | SwiftUI | Source complete, not compiled here |
+| Linux | WebKitGTK 4.1 (`webkit2gtk-4.1`) | C++17 + Qt 6 Widgets, WebKit view embedded through X11 (`XReparentWindow`) | Built and tested in CI |
+| Windows | Upstream WebKit Windows port (**WinCairo**, built from WebKit/WebKit main) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete; CI builds upstream WebKit + browser (long first build) |
+| Android | WPE WebKit Android port (`org.wpewebkit.wpeview`) | Kotlin + AndroidX views | Debug APK built in CI |
+| macOS | System WebKit (`WKWebView`) | Same Qt 6 desktop app, `WKWebView` inside an `NSView` | Source and local scripts kept; **CI job temporarily disabled** |
+| iOS | System WebKit (`WKWebView`) | SwiftUI | Source and local scripts kept; **CI job temporarily disabled** |
 
 ## Tech stack and why
 
@@ -35,7 +36,7 @@ resources/       JS page scripts, sample MV2 extensions, content-blocker.json
 ios/             SwiftUI iOS app + Xcode project
 android/         Kotlin WPEView Android app + Gradle project
 ci/              local/optional SSH + screen CI scripts and per-platform build commands
-.github/         GitHub Actions workflows that build every platform on GitHub-hosted runners
+.github/         GitHub Actions workflows that build the active platforms (Linux, Windows, Android) on GitHub-hosted runners
 scripts/         local build/package helpers (build-linux.sh, build-macos.sh, build-windows.ps1, ...)
 packaging/       .desktop file, icon, macOS Info.plist template
 docs/            build-linux.md, build-macos.md, build-windows.md
@@ -116,22 +117,24 @@ Full instructions, dependencies and troubleshooting: `docs/build-linux.md`, `doc
 
 Desktop command line options: `--data-dir <dir>`, `--theme light|dark|system`, `--private`, `--install-extension <dir>`, `--screenshot <file>`, `--exit-after <ms>`, followed by optional URLs.
 
-Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 433 checks covering URL/search, JSON, settings, session, history, bookmarks, downloads, autofill, shortcuts, extensions, extension runtime and content blocker.
+Core tests: `./scripts/run-tests.sh` (or `build/core_tests`), 439 checks covering URL/search, JSON, settings, session, history, bookmarks, downloads, autofill, shortcuts, extensions, extension runtime and content blocker.
 
 ## CI: GitHub-hosted builds
 
-`.github/workflows/build.yml` builds every platform directly on GitHub-hosted runners. It needs no secrets, no SSH hosts and no self-hosted runners:
+`.github/workflows/build.yml` builds the active platforms directly on GitHub-hosted runners. It needs no secrets, no SSH hosts and no self-hosted runners:
 
 - `linux`: Ubuntu 24.04, Qt 6 + WebKitGTK, builds, runs `core_tests`, packages `dist/webkit-browser-linux-*.tar.gz`.
-- `macos`: GitHub-hosted Intel macOS runner (`macos-15-intel`; the arm64 `macos-latest` pool often cancels queued jobs for capacity), `brew install qt`, builds the `.app` (WKWebView), runs `core_tests`, zips the bundle. The x86_64 app also runs on Apple Silicon under Rosetta.
-- `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed by that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin` runtime (`bin64` on older trees) and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
+- `windows`: Windows runner, resolves the current upstream `WebKit/WebKit.git` `main` commit SHA, caches source + Release build keyed on that SHA, installs Visual Studio clang-cl/LLVM, XAMPP Perl, Python 3.11 + pywin32, gperf and Qt 6, sets up `VCPKG_ROOT`, runs `perl Tools/Scripts/build-webkit --release`, builds the browser, deploys Qt with `windeployqt`, packs the whole WinCairo `bin` runtime (`bin64` on older trees) and uploads a zip. Build failures print filtered error annotations plus an escaped tail of the build log, and failed jobs upload their build logs as artifacts.
 - `android`: Ubuntu runner, JDK 17 + Android SDK 35 + Gradle 8.7, builds the debug APK with the WPEView dependency.
-- `ios`: macOS runner, `xcodebuild` simulator build of the SwiftUI WKWebView app.
 
-Use **Run workflow** to build one platform (`platform: linux`, `macos`, `windows`, `android`, `ios` or a comma list). `.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets (`windows-wincairo`, `android-wpe`) on GitHub-hosted runners too. The scripts under `ci/scripts/` and `ci/platforms/` also work on your own machines; the SSH + `screen` host setup is optional and described in `ci/runner-setup.md` and `ci/README.md`.
+**Temporarily disabled:** the macOS and iOS jobs were removed from the workflow. Their source code (`engine/apple/`, `desktop/mac/`, `ios/`), local build scripts (`scripts/build-macos.sh`, `ci/platforms/macos.sh`, `ci/platforms/ios.sh`) and docs remain in the repository. Asking the workflow for `platform: macos` or `platform: ios` fails with a clear "temporarily disabled" message.
+
+Use **Run workflow** to build one platform (`platform: linux`, `windows`, `android` or a comma list), or omit it to build all three. `.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets (`windows-wincairo`, `android-wpe`) on GitHub-hosted runners too. The scripts under `ci/scripts/` and `ci/platforms/` also work on your own machines; the SSH + `screen` host setup is optional and described in `ci/runner-setup.md` and `ci/README.md`.
 
 ## Verification status
 
-- **Built in CI on GitHub-hosted runners:** Linux, macOS, Windows, Android and iOS jobs are defined in `.github/workflows/build.yml`; check the Actions tab for the latest result of each platform. Earlier local checks: Linux desktop app built with CMake and run under Xvfb. Verified there: start page and internal links, HTTPS site load with lock icon/title/favicons, multiple tabs (Ctrl+T/Ctrl+W), typing in the smart search field and search via DuckDuckGo, HTTPS navigation, find-in-page with highlights and count, sidebar (bookmarks, reading list), bookmarks bar, Reader button visibility, two MV2 extensions loaded (toolbar buttons, content script injection, storage round-trip, background page), extension install via `--install-extension`, session save. Core tests: 433/433 pass.
-- **Not compiled or run in this environment:** macOS desktop, Windows WinCairo desktop, Android app, iOS app, and the Apple/Windows engines. They are written against the public platform APIs but need a first build on their target toolchains. `ios/README.md` and `android/README.md` list the known limits of the APIs used.
-- **Not exercised end-to-end:** some desktop UI paths (preferences dialog editing, download progress UI, session restore relaunch, dark theme, private window, remapped shortcuts) were implemented but not each driven through the UI in this environment.
+- **CI (`.github/workflows/build.yml`, active jobs):** Linux (desktop build + core tests + package) and Android (debug APK) passed in recent runs. The Windows job runs the long upstream WebKit WinCairo build and has not completed yet. macOS and iOS CI jobs are temporarily disabled.
+- **Before pausing Apple CI:** the iOS simulator build passed in CI. The macOS job reached the Apple engine and found a compile error (`WKPreferences.developerExtrasEnabled` is not public API), which was fixed; the next attempt was cancelled while queued for an arm64 runner, so a full macOS build has not completed.
+- **Local checks:** core tests pass (439 checks). The brushed metal theme source compiles against Qt 6.4 headers and its stylesheet, texture generator and light/dark variants were rendered in a Qt harness.
+- **Earlier local Linux checks:** desktop app built with CMake and run under Xvfb: start page and internal links, HTTPS load with lock icon/title/favicons, tabs, smart search field, find-in-page, sidebar, bookmarks bar, Reader button, MV2 extensions, extension install, session save.
+- **Not verified end-to-end here:** Windows WinCairo desktop, macOS desktop, iOS app on a device, and the real desktop GUI (this sandbox has no WebKitGTK runtime). `ios/README.md` and `android/README.md` list the known limits of the APIs used.

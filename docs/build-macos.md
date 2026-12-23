@@ -1,5 +1,8 @@
 # Building and running WebKit Browser on macOS
 
+> **Temporarily paused in CI:** the macOS job is disabled in `.github/workflows/build.yml` for now.
+> The source code and the local build instructions below remain available.
+
 On macOS the browser is a Qt 6 Widgets application whose web content is rendered by **WKWebView
 from the system WebKit** (`engine/apple/engine_wkwebview.mm`, Objective-C++ with ARC). The
 `WKWebView` is added as an `NSView` subview of the native view that backs the Qt window, so the
@@ -131,5 +134,6 @@ The CMake build already produces an app bundle. For distribution:
 ## What is verified
 
 The shared C++ core, the Qt UI sources and the CMake project are built and tested on Linux.
-`engine/apple/engine_wkwebview.mm` is written against the public WebKit Objective-C API and has
-not been compiled in this repository's Linux sandbox — build it on a Mac with the commands above.
+Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm` compiled far enough to
+find one fixed error (`WKPreferences.developerExtrasEnabled` is not public API); a complete
+macOS build and run has not been verified yet. Build it on a Mac with the commands above.

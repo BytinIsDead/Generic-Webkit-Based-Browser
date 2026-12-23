@@ -1,5 +1,8 @@
 # WebKit Browser for iOS
 
+> **Temporarily paused in CI:** the iOS job is disabled in `.github/workflows/build.yml` for now.
+> The source code, Xcode project and build instructions below remain available.
+
 A SwiftUI browser that renders with the system **WKWebView** (WebKit). It contains no
 Chromium/Blink code and no third-party web engine. The interface follows Safari: a smart
 search/address field with HTTPS lock and HTTP warning icons, a Reader button that appears when

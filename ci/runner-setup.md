@@ -1,7 +1,8 @@
 # Optional: SSH + `screen` build runner setup
 
-GitHub Actions no longer needs SSH build hosts: `.github/workflows/build.yml` builds every
-platform directly on GitHub-hosted runners. This guide is only for people who want to run
+GitHub Actions no longer needs SSH build hosts: `.github/workflows/build.yml` builds the
+active platforms (Linux, Windows and Android) directly on GitHub-hosted runners. The macOS
+and iOS jobs are temporarily disabled. This guide is only for people who want to run
 the same builds on their own machines with the `ci/scripts/` helpers.
 
 `screen` is **mandatory for every build step longer than 30 minutes** (for example the

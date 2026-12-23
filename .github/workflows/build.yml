@@ -1,12 +1,12 @@
 name: Build
 
-# Every platform builds directly on a GitHub-hosted runner. No SSH, no self-hosted
+# Active platforms build directly on GitHub-hosted runners. No SSH, no self-hosted
 # runner, no secrets or repository variables are needed.
 #   linux   - Ubuntu 24.04: Qt 6 + WebKitGTK, core tests, tar.gz package
-#   macos   - macOS: Qt 6 + system WebKit (WKWebView), core tests, .app zip
 #   windows - Windows: WebKit WinCairo built from source + Qt 6, browser exe + zip
 #   android - Ubuntu: Gradle + Android SDK, WPEView APK
-#   ios     - macOS: Xcode simulator build of the SwiftUI WKWebView app
+# macOS and iOS CI jobs are TEMPORARILY DISABLED. Their source code, local build scripts
+# (scripts/build-macos.sh, ci/platforms/macos.sh, ci/platforms/ios.sh) and docs stay in the repo.
 # The WinCairo build on Windows is the longest job; its WebKit build tree is cached
 # between runs so later builds are incremental.
 
@@ -22,7 +22,7 @@ on:
         required: false
         default: ''
       platform:
-        description: Platforms to build (all, or a comma list of linux, macos, windows, android, ios)
+        description: Platforms to build (all = linux, windows, android; macOS and iOS are temporarily disabled)
         required: false
         default: all
       webkit_ref:
@@ -44,10 +44,8 @@ jobs:
     outputs:
       ref: ${{ steps.matrix.outputs.ref }}
       run_linux: ${{ steps.matrix.outputs.run_linux }}
-      run_macos: ${{ steps.matrix.outputs.run_macos }}
       run_windows: ${{ steps.matrix.outputs.run_windows }}
       run_android: ${{ steps.matrix.outputs.run_android }}
-      run_ios: ${{ steps.matrix.outputs.run_ios }}
     steps:
       - name: Resolve platform selection
         id: matrix
@@ -59,30 +57,30 @@ jobs:
           set -euo pipefail
           ref="${INPUT_REF}"
           if [[ -z "${ref}" ]]; then ref="${GITHUB_SHA}"; fi
-          all=(linux macos windows android ios)
+          all=(linux windows android)
           declare -A known=(
             [linux]=run_linux
-            [macos]=run_macos
             [windows]=run_windows
             [android]=run_android
-            [ios]=run_ios
           )
           declare -A flags=(
             [run_linux]=false
-            [run_macos]=false
             [run_windows]=false
             [run_android]=false
-            [run_ios]=false
           )
           if [[ "${REQUESTED}" == "all" ]]; then selected=("${all[@]}"); else IFS=',' read -r -a selected <<< "${REQUESTED}"; fi
           for p in "${selected[@]}"; do
             p="${p// /}"
             [[ -n "${p}" ]] || continue
+            if [[ "${p}" == "macos" || "${p}" == "ios" ]]; then
+              echo "Platform ${p} is temporarily disabled in CI (source and local build scripts remain in the repo)." >&2
+              exit 1
+            fi
             if [[ -z "${known[$p]:-}" ]]; then echo "Unknown platform: ${p}" >&2; exit 1; fi
             flags[${known[$p]}]=true
           done
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
-          for k in run_linux run_macos run_windows run_android run_ios; do
+          for k in run_linux run_windows run_android; do
             echo "${k}=${flags[$k]}" >> "${GITHUB_OUTPUT}"
           done
           printf 'Selected: %s\n' "${selected[*]}"
@@ -152,78 +150,6 @@ jobs:
           path: dist/webkit-browser-linux-*.tar.gz
           if-no-files-found: error
           retention-days: 30
-
-  macos:
-    name: macOS build + tests
-    needs: select
-    if: needs.select.outputs.run_macos == 'true'
-    # The arm64 macos-latest pool frequently cancels queued jobs for capacity; the standard
-    # Intel runner is usually free and the x86_64 app also runs on Apple Silicon via Rosetta.
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.select.outputs.ref }}
-
-      - name: Install Qt 6
-        shell: bash
-        run: |
-          set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          brew install qt ninja cmake
-
-      - name: Build
-        shell: bash
-        run: |
-          set +e
-          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release \
-            QT_PREFIX="$(brew --prefix qt)" bash scripts/build-macos.sh 2>&1 | tee macos-build.log
-          code=${PIPESTATUS[0]}
-          if [ "${code}" -ne 0 ]; then
-            bash ci/annotate-log.sh macos-build.log 40
-            exit "${code}"
-          fi
-
-      - name: Run core tests
-        shell: bash
-        run: |
-          set +e
-          ./build-cmake/core_tests 2>&1 | tee macos-tests.log
-          code=${PIPESTATUS[0]}
-          if [ "${code}" -ne 0 ]; then
-            bash ci/annotate-log.sh macos-tests.log 30
-            exit "${code}"
-          fi
-
-      - name: Package app bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP="build-cmake/WebKit Browser.app"
-          [ -d "$APP" ] || { echo "app bundle not found at $APP" >&2; exit 1; }
-          codesign --force --deep --sign - "$APP" || true
-          mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/WebKit-Browser-macOS.zip"
-          ( cd dist && shasum -a 256 WebKit-Browser-macOS.zip > WebKit-Browser-macOS.zip.sha256 )
-
-      - name: Upload macOS app
-        uses: actions/upload-artifact@v4
-        with:
-          name: webkit-browser-macos-${{ github.run_id }}
-          path: dist/WebKit-Browser-macOS.zip*
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload macOS build logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-build-log-${{ github.run_id }}
-          path: "*.log"
-          if-no-files-found: ignore
-          retention-days: 7
 
   windows:
     name: Windows build (WinCairo + Qt 6)
@@ -389,56 +315,5 @@ jobs:
         with:
           name: android-build-log-${{ github.run_id }}
           path: android-build.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  ios:
-    name: iOS build (simulator)
-    needs: select
-    if: needs.select.outputs.run_ios == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.select.outputs.ref }}
-
-      - name: Show Xcode version
-        shell: bash
-        run: xcodebuild -version
-
-      - name: Build simulator app
-        shell: bash
-        env:
-          SRC: ${{ github.workspace }}
-          WORKDIR: ${{ github.workspace }}/build-ci
-          ARTIFACTS: ${{ github.workspace }}/artifacts/ios
-          RUN_ID: ${{ github.run_id }}
-          BUILD_TYPE: Release
-        run: |
-          set +e
-          bash ci/platforms/ios.sh 2>&1 | tee ios-build.log
-          code=${PIPESTATUS[0]}
-          if [ "${code}" -ne 0 ]; then
-            bash ci/annotate-log.sh ios-build.log 40
-            exit "${code}"
-          fi
-
-      - name: Upload iOS app
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: webkit-browser-ios-${{ github.run_id }}
-          path: artifacts/ios/*
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload iOS build log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-build-log-${{ github.run_id }}
-          path: ios-build.log
           if-no-files-found: ignore
           retention-days: 7
