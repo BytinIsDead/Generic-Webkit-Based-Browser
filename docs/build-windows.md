@@ -68,16 +68,35 @@ test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them
   and the browser's uBlock Origin / EasyList rules block requests natively. Without it the
   WebKit build has no content filters and only the CSS fallback applies.
 
-**Upstream compile fix (automatic in CI):** current upstream `main` (December 2026) does not
-compile `Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp` with
-`ENABLE_CONTENT_EXTENSIONS=ON` on WinCairo (`error: ambiguous conversion for functional-style
-cast from 'std::span<const Latin1Character>' to 'WebKit::NetworkCache::Data'`). The 8-bit
-branch passes the span directly to `NetworkCache::Data`; wrapping it in `asBytes()` (as the
-16-bit branch next to it does) fixes the compile. `ci/platforms/windows.sh` and
-`ci/platforms/windows.ps1` apply this one-line replacement after every git update when the old
-text is present, and skip it by themselves once upstream has the fix. For a manual build,
-change `WebKit::NetworkCache::Data(sourceJSON.span8())` to
-`WebKit::NetworkCache::Data(asBytes(sourceJSON.span8()))` if that error appears.
+**Upstream fixes (automatic in CI):** current upstream `main` (December 2026) does not build
+`Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp` with `ENABLE_CONTENT_EXTENSIONS=ON` on
+WinCairo in two places. `ci/platforms/windows.sh` and `ci/platforms/windows.ps1` apply both
+fixes after every git update while the old text is present, and skip each of them by itself
+once upstream has the fix.
+
+* **Compile:** `error: ambiguous conversion for functional-style cast from
+  'std::span<const Latin1Character>' to 'WebKit::NetworkCache::Data'`. The 8-bit branch passes
+  the span directly to `NetworkCache::Data`; wrapping it in `asBytes()` (as the 16-bit branch
+  next to it does) fixes the compile. For a manual build, change
+  `WebKit::NetworkCache::Data(sourceJSON.span8())` to
+  `WebKit::NetworkCache::Data(asBytes(sourceJSON.span8()))` if that error appears.
+* **Link:** `lld-link: error: undefined symbol: private: class WTF::String __cdecl
+  API::ContentRuleListStore::defaultStorePath(void)`. The default constructor calls
+  `defaultStorePath()`, but upstream defines that member only in
+  `Cocoa/APIContentRuleListStoreCocoa.mm`, which WinCairo does not compile. The fix adds this
+  definition inside `namespace API` for `OS(WINDOWS)`:
+
+  ```cpp
+  #if OS(WINDOWS)
+  WTF::String ContentRuleListStore::defaultStorePath()
+  {
+      return pathByAppendingComponent(localUserSpecificStorageDirectory(), "ContentRuleListStore"_s);
+  }
+  #endif
+  ```
+
+  The browser itself opens its store with an explicit path
+  (`WKUserContentExtensionStoreCreate`), so this definition is only needed to link.
 
 Notes:
 

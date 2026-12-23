@@ -95,6 +95,21 @@ if ($SkipWebKitBuild) {
         }
     }
 
+    # Upstream WebKit main (Dec 2026) does not link with ENABLE_CONTENT_EXTENSIONS on WinCairo:
+    # API::ContentRuleListStore's default constructor calls defaultStorePath(), but that member
+    # is defined only in Cocoa/APIContentRuleListStoreCocoa.mm. Add a Windows definition that
+    # uses the local user storage directory (as WKWebsiteDataStore does). This only runs while
+    # the .cpp has no definition yet, so it is idempotent and skips itself once upstream adds one.
+    if (Test-Path $contentRuleList) {
+        $sourceText = [System.IO.File]::ReadAllText($contentRuleList)
+        $anchor = "namespace API {`nusing namespace WebKit::NetworkCache;`nusing namespace FileSystem;`n"
+        if (-not $sourceText.Contains('ContentRuleListStore::defaultStorePath()') -and $sourceText.Contains($anchor)) {
+            Write-Host '[windows] applying upstream link fix: APIContentRuleListStore.cpp (WinCairo defaultStorePath)'
+            $definition = "#if OS(WINDOWS)`nWTF::String ContentRuleListStore::defaultStorePath()`n{`n    return pathByAppendingComponent(localUserSpecificStorageDirectory(), `"ContentRuleListStore`"_s);`n}`n#endif`n"
+            [System.IO.File]::WriteAllText($contentRuleList, $sourceText.Replace($anchor, $anchor + "`n" + $definition))
+        }
+    }
+
     $patchId = 'none'
     if (Test-Path $contentRuleList) { $patchId = (Get-FileHash -Algorithm SHA256 $contentRuleList).Hash }
     $headSha = (& git -C $WebKitSrc rev-parse HEAD 2>$null | Select-Object -First 1)

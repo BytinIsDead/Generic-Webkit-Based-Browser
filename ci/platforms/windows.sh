@@ -84,13 +84,37 @@ winCairoIncludeDir() {
 # with newer upstream revisions (and skips itself once upstream has the fix).
 applyUpstreamPatches() {
     local contentRuleList="${WEBKIT_SRC}/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp"
-    if [[ -f "${contentRuleList}" ]] && grep -qF 'WebKit::NetworkCache::Data(sourceJSON.span8())' "${contentRuleList}"; then
+    [[ -f "${contentRuleList}" ]] || return 0
+    if grep -qF 'WebKit::NetworkCache::Data(sourceJSON.span8())' "${contentRuleList}"; then
         # Upstream WebKit main (Dec 2026) does not compile with ENABLE_CONTENT_EXTENSIONS on
         # WinCairo: Data(std::span<const Latin1Character>) is an ambiguous conversion for the
         # NetworkCache::Data constructors used with USE(CURL) under clang-cl. Pass the 8-bit
         # span through asBytes() like the 16-bit branch next to it already does.
         echo "[windows] applying upstream compile fix: APIContentRuleListStore.cpp (asBytes for span8)"
         sed -i 's/WebKit::NetworkCache::Data(sourceJSON\.span8())/WebKit::NetworkCache::Data(asBytes(sourceJSON.span8()))/g' "${contentRuleList}"
+    fi
+    # Upstream WebKit main (Dec 2026) does not link with ENABLE_CONTENT_EXTENSIONS on WinCairo:
+    # API::ContentRuleListStore's default constructor calls defaultStorePath(), but that member
+    # is defined only in Cocoa/APIContentRuleListStoreCocoa.mm. Add a Windows definition that
+    # uses the local user storage directory (as WKWebsiteDataStore does). This only runs while
+    # the .cpp has no definition yet, so it is idempotent and skips itself once upstream adds one.
+    if ! grep -qF 'ContentRuleListStore::defaultStorePath()' "${contentRuleList}" \
+        && grep -qF 'using namespace FileSystem;' "${contentRuleList}"; then
+        echo "[windows] applying upstream link fix: APIContentRuleListStore.cpp (WinCairo defaultStorePath)"
+        local tmp="${contentRuleList}.gwb-tmp"
+        awk '
+            { print }
+            !inserted && $0 == "using namespace FileSystem;" {
+                print ""
+                print "#if OS(WINDOWS)"
+                print "WTF::String ContentRuleListStore::defaultStorePath()"
+                print "{"
+                print "    return pathByAppendingComponent(localUserSpecificStorageDirectory(), \"ContentRuleListStore\"_s);"
+                print "}"
+                print "#endif"
+                inserted = 1
+            }
+        ' "${contentRuleList}" > "${tmp}" && mv "${tmp}" "${contentRuleList}"
     fi
 }
 

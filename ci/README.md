@@ -88,7 +88,8 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
 * `ci/platforms/windows.sh` (and `ci/platforms/windows.ps1`) fetches the requested upstream
   revision into the existing checkout with `git fetch --depth 1` + `git reset --hard
   FETCH_HEAD` (a depth-1 clone cannot use `git pull --ff-only`), applies the one-line
-  upstream compatibility fix for `ENABLE_CONTENT_EXTENSIONS` when needed, and runs
+  upstream compatibility fixes for `ENABLE_CONTENT_EXTENSIONS` when needed (8-bit `asBytes`
+  compile fix and a WinCairo `defaultStorePath` link fix), and runs
   `build-webkit` only when the checkout, flags or patch state changed since the last
   successful build. The marker is `WebKitBuild/Release/.gwb-webkit-build-id`.
   `windows.ps1` defaults to the same build arguments as CI (`--release` with the API/layout
