@@ -95,6 +95,7 @@
 #include "browser/url.hpp"
 #include "browser/util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -106,6 +107,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "comctl32.lib")
@@ -379,6 +381,7 @@ public:
     void evaluateJavaScript(const std::string& script, std::function<void(const std::string&, const std::string&)> callback) override;
     void setDocumentStartScript(const std::string& js) override;
     bool installContentBlocker(const std::string& rulesJson) override;
+    void applySharedFilterResult(WKUserContentFilterRef filter, bool ok, uint64_t generation);
     std::string engineName() const override { return "WebKit WinCairo"; }
 
     // ---- called by the C client callbacks (see the static wrappers below) ---------------------
@@ -456,12 +459,6 @@ private:
     struct JsCallbackContext {
         std::function<void(const std::string&, const std::string&)> callback;
     };
-    struct ContentFilterCompileContext {
-        std::shared_ptr<std::atomic<bool>> alive;
-        WinCairoEngine* engine = nullptr;
-        uint64_t generation = 0;
-    };
-
     void createView();
     void destroyView();
     void loadServedUrl(const std::string& url, const std::string& scheme);
@@ -469,7 +466,6 @@ private:
     void requestFavicon();
     std::string faviconCacheDir() const;
     void flushPendingLoad();
-    void handleContentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, uint64_t generation);
     static void contentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, void* context);
     LRESULT handleSubclassMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result);
 
@@ -533,7 +529,6 @@ private:
     WkPtr<WKWebsiteDataStoreRef> dataStore_;
     WkPtr<WKPreferencesRef> preferences_;
     WkPtr<WKUserContentControllerRef> userContentController_;
-    WkPtr<WKUserContentExtensionStoreRef> contentFilterStore_;
     WkPtr<WKUserScriptRef> documentStartScript_;
     WkPtr<WKPageConfigurationRef> pageConfiguration_;
     WkPtr<WKViewRef> view_;
@@ -569,6 +564,34 @@ private:
     std::map<int, std::string> pendingFavicons_;
     std::atomic<int> faviconSequence_ { 0 };
 };
+
+// One compile per profile and rule set: every engine with the same rules shares the compiled
+// WKUserContentFilter instead of each tab parsing the JSON on the main thread again, and the
+// store directory never gets concurrent writes to the same identifier.
+struct SharedFilterState {
+    bool started = false;
+    bool done = false;
+    bool ok = false;
+    WKUserContentFilterRef filter = nullptr;
+    WKUserContentExtensionStoreRef store = nullptr;
+    std::vector<std::pair<WinCairoEngine*, uint64_t>> waiters;
+};
+
+std::map<std::string, SharedFilterState>& sharedFilterStates()
+{
+    static std::map<std::string, SharedFilterState> states;
+    return states;
+}
+
+void detachSharedFilterWaiter(WinCairoEngine* engine)
+{
+    for (auto& entry : sharedFilterStates()) {
+        auto& waiters = entry.second.waiters;
+        waiters.erase(std::remove_if(waiters.begin(), waiters.end(),
+                          [engine](const std::pair<WinCairoEngine*, uint64_t>& waiter) { return waiter.first == engine; }),
+            waiters.end());
+    }
+}
 
 // ------------------------------------------------------------------------------------------------
 // Construction / destruction
@@ -620,16 +643,18 @@ WinCairoEngine::WinCairoEngine(const browser::EngineOptions& options)
     WKPageConfigurationSetUserContentController(pageConfiguration_.get(), userContentController_.get());
 
     createView();
+    if (!options_.contentBlockerJson.empty() && options_.contentBlockerJson != "[]")
+        installContentBlocker(options_.contentBlockerJson);
 }
 
 WinCairoEngine::~WinCairoEngine()
 {
     alive_->store(false);
+    detachSharedFilterWaiter(this);
     destroyView();
     pendingFavicons_.clear();
     documentStartScript_.reset();
     pageConfiguration_.reset();
-    contentFilterStore_.reset();
     userContentController_.reset();
     preferences_.reset();
     dataStore_.reset();
@@ -1069,59 +1094,92 @@ bool WinCairoEngine::installContentBlocker(const std::string& rulesJson)
 {
     if (rulesJson.empty() || rulesJson == "[]" || !userContentController_)
         return false;
-    if (!contentFilterStore_) {
-        std::string base = options_.dataDirectory.empty() ? browser::util::getEnv("TEMP") : options_.dataDirectory;
-        if (base.empty())
-            base = ".";
-        std::string storeDir = browser::util::pathJoin(base, "content-filters");
-        browser::util::ensureDir(storeDir);
+    std::string base = options_.dataDirectory.empty() ? browser::util::getEnv("TEMP") : options_.dataDirectory;
+    if (base.empty())
+        base = ".";
+    std::string storeDir = browser::util::pathJoin(base, "content-filters");
+    browser::util::ensureDir(storeDir);
+    std::string hash = browser::util::fnv1aHex(rulesJson).substr(0, 16);
+    std::string key = storeDir + "|" + hash;
+    SharedFilterState& state = sharedFilterStates()[key];
+    if (!state.store) {
         WkPtr<WKStringRef> path(WKStringCreateWithUTF8CString(storeDir.c_str()));
         if (!path)
             return false;
-        contentFilterStore_.adopt(WKUserContentExtensionStoreCreate(path.get()));
-        if (!contentFilterStore_)
+        state.store = WKUserContentExtensionStoreCreate(path.get());
+        if (!state.store)
             return false;
+    }
+    if (state.done) {
+        if (!state.ok || !state.filter)
+            return false;
+        WKUserContentControllerRemoveAllUserContentFilters(userContentController_.get());
+        WKUserContentControllerAddUserContentFilter(userContentController_.get(), state.filter);
+        filterInstalled_ = true;
+        return true;
     }
     contentFilterPending_ = true;
     uint64_t generation = ++contentFilterGeneration_;
-    WkPtr<WKStringRef> identifier(WKStringCreateWithUTF8CString("gwb-blocker"));
+    for (auto& waiter : state.waiters) {
+        if (waiter.first == this) {
+            waiter.second = generation;
+            return true; // already waiting for this compile
+        }
+    }
+    state.waiters.push_back({ this, generation });
+    if (state.started)
+        return true;
+    state.started = true;
+    WkPtr<WKStringRef> identifier(WKStringCreateWithUTF8CString(("gwb-" + hash).c_str()));
     WkPtr<WKStringRef> source(WKStringCreateWithUTF8CString(rulesJson.c_str()));
     if (!identifier || !source) {
+        state.done = true;
+        state.ok = false;
+        state.waiters.clear();
         contentFilterPending_ = false;
         return false;
     }
-    auto* context = new ContentFilterCompileContext { alive_, this, generation };
-    WKUserContentExtensionStoreCompile(contentFilterStore_.get(), identifier.get(), source.get(), context, &WinCairoEngine::contentFilterCompiled);
+    auto* context = new std::string(key);
+    WKUserContentExtensionStoreCompile(state.store, identifier.get(), source.get(), context, &WinCairoEngine::contentFilterCompiled);
     return true;
 }
 
-void WinCairoEngine::contentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, void* context)
-{
-    auto* compileContext = static_cast<ContentFilterCompileContext*>(context);
-    if (!compileContext)
-        return;
-    std::shared_ptr<std::atomic<bool>> alive = compileContext->alive;
-    WinCairoEngine* engine = compileContext->engine;
-    uint64_t generation = compileContext->generation;
-    delete compileContext;
-    if (!alive || !alive->load() || !engine)
-        return;
-    engine->handleContentFilterCompiled(filter, result, generation);
-}
-
-void WinCairoEngine::handleContentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, uint64_t generation)
+void WinCairoEngine::applySharedFilterResult(WKUserContentFilterRef filter, bool ok, uint64_t generation)
 {
     if (generation != contentFilterGeneration_)
         return; // superseded by a newer compile
     contentFilterPending_ = false;
-    if (filter && result == kWKUserContentExtensionStoreSuccess && userContentController_) {
+    if (ok && filter && userContentController_) {
         WKUserContentControllerRemoveAllUserContentFilters(userContentController_.get());
         WKUserContentControllerAddUserContentFilter(userContentController_.get(), filter);
         filterInstalled_ = true;
     } else if (std::getenv("WB_DEBUG")) {
-        std::fprintf(stderr, "[filter] WinCairo content filter compile failed (result=%u)\n", static_cast<unsigned>(result));
+        std::fprintf(stderr, "[filter] WinCairo content filter compile failed\n");
     }
     flushPendingLoad();
+}
+
+void WinCairoEngine::contentFilterCompiled(WKUserContentFilterRef filter, WKUserContentExtensionStoreResult result, void* context)
+{
+    std::unique_ptr<std::string> key(static_cast<std::string*>(context));
+    if (!key)
+        return;
+    auto& states = sharedFilterStates();
+    auto it = states.find(*key);
+    if (it == states.end())
+        return;
+    SharedFilterState& state = it->second;
+    state.done = true;
+    state.ok = filter && result == kWKUserContentExtensionStoreSuccess;
+    if (state.ok) {
+        WKRetain(filter);
+        state.filter = filter;
+    }
+    std::vector<std::pair<WinCairoEngine*, uint64_t>> waiters = std::move(state.waiters);
+    for (auto& waiter : waiters) {
+        if (waiter.first)
+            waiter.first->applySharedFilterResult(state.ok ? state.filter : nullptr, state.ok, waiter.second);
+    }
 }
 
 void WinCairoEngine::flushPendingLoad()

@@ -25,7 +25,7 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationName(QStringLiteral("WebKitBrowser"));
     QCoreApplication::setApplicationName(QStringLiteral("WebKit Browser"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
-    QCoreApplication::setApplicationDisplayName(QStringLiteral("GWB"));
+    QApplication::setApplicationDisplayName(QStringLiteral("GWB"));
     app.setStyle(QStringLiteral("Fusion"));
 
     QCommandLineParser parser;

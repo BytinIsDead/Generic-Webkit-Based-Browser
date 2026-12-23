@@ -747,6 +747,16 @@ std::vector<std::string> findFirefoxCookieFiles()
             Candidate item;
             item.path = candidate.generic_string();
             item.modified = std::filesystem::last_write_time(candidate, statEc);
+            // With WAL mode, Firefox writes recent changes to cookies.sqlite-wal, so the main
+            // file's mtime can stay old while the profile is in active use.
+            std::filesystem::path wal = dir / "cookies.sqlite-wal";
+            std::error_code walEc;
+            if (std::filesystem::is_regular_file(wal, walEc)) {
+                std::error_code walTimeEc;
+                auto walTime = std::filesystem::last_write_time(wal, walTimeEc);
+                if (!walTimeEc && walTime > item.modified)
+                    item.modified = walTime;
+            }
             found.push_back(item);
         }
     }

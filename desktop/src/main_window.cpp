@@ -370,13 +370,7 @@ void MainWindow::buildChrome()
     tabRowLayout->addWidget(tabBar_, 1);
 
     connect(tabBar_, &QTabBar::currentChanged, this, [this](int index) { selectTab(index); });
-    auto showNewTabMenu = [this]() {
-        QMenu menu;
-        menu.addAction(actions_["newTab"]);
-        menu.addAction(actions_["newPrivateTab"]);
-        menu.exec(newTabButton_->mapToGlobal(QPoint(0, newTabButton_->height() + 2)));
-    };
-    connect(tabBar_, &QWidget::customContextMenuRequested, this, [this, showNewTabMenu](const QPoint& pos) {
+    connect(tabBar_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         int index = tabBar_->tabAt(pos);
         QMenu menu;
         menu.addAction(actions_["newTab"]);
@@ -405,6 +399,7 @@ void MainWindow::buildChrome()
     auto* toolbar = new QWidget(chrome_);
     toolbar->setObjectName("toolbar");
     auto* toolbarLayout = new QHBoxLayout(toolbar);
+    toolbarLayout_ = toolbarLayout;
     toolbarLayout->setContentsMargins(8, 4, 8, 5);
     toolbarLayout->setSpacing(4);
 
@@ -779,10 +774,12 @@ void MainWindow::buildStatusBar()
     setStatusBar(bar);
     statusLink_ = new QLabel(bar);
     statusLink_->setObjectName("statusLink");
+    statusLink_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusMessage_ = new QLabel(bar);
     statusMessage_->setObjectName("statusMessage");
     bar->addWidget(statusLink_, 1);
     bar->addPermanentWidget(statusMessage_);
+    bar->setFixedHeight(20);
     statusTimer_ = new QTimer(this);
     statusTimer_->setSingleShot(true);
     connect(statusTimer_, &QTimer::timeout, this, [this]() {
@@ -2084,9 +2081,7 @@ void MainWindow::setSidebarVisible(bool visible, bool animate)
 void MainWindow::setBookmarksBarVisible(bool visible)
 {
     ctx_.settings.bookmarksBarVisible = visible;
-    bookmarksBar_->setVisible(visible);
-    if (visible)
-        refreshBookmarksBar();
+    refreshBookmarksBar();
 }
 
 void MainWindow::refreshSidebar()
@@ -2214,9 +2209,19 @@ void MainWindow::refreshBookmarksBar()
             delete widget;
         delete item;
     }
+    const bool visible = ctx_.settings.bookmarksBarVisible;
     if (sidebarButton_) {
-        bookmarksBarLayout_->addWidget(sidebarButton_);
+        if (visible) {
+            bookmarksBarLayout_->addWidget(sidebarButton_);
+        } else if (toolbarLayout_) {
+            // Keep the sidebar toggle reachable when the bookmarks bar is hidden.
+            toolbarLayout_->insertWidget(0, sidebarButton_);
+        }
         sidebarButton_->show();
+    }
+    if (!visible) {
+        bookmarksBar_->setVisible(false);
+        return;
     }
     QFontMetrics fm(font());
     auto addBookmarkButton = [&](const Bookmark& bookmark) {
@@ -2788,7 +2793,8 @@ void MainWindow::setHoverLink(const QString& link)
         updateStatusBar();
         return;
     }
-    statusLink_->setText(link);
+    const int maxWidth = statusLink_->width() > 0 ? statusLink_->width() - 8 : 360;
+    statusLink_->setText(statusLink_->fontMetrics().elidedText(link, Qt::ElideMiddle, maxWidth < 160 ? 160 : maxWidth));
     statusLink_->setToolTip(link);
     updateStatusBar();
 }

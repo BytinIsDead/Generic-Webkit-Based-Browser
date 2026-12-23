@@ -240,6 +240,7 @@ private:
     QToolButton* shareButton_ = nullptr;
     QToolButton* downloadsButton_ = nullptr;
     QToolButton* newTabButton_ = nullptr;
+    QHBoxLayout* toolbarLayout_ = nullptr;
     QHBoxLayout* extensionButtonsLayout_ = nullptr;
     QProgressBar* progressBar_ = nullptr;
     QWidget* findBar_ = nullptr;
