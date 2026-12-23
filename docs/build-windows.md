@@ -56,6 +56,10 @@ perl Tools\Scripts\build-webkit --release
 
 Notes:
 
+* **Clang and STL versions must match.** Visual Studio 2026 (MSVC STL 14.5x) requires Clang 22 or
+  newer; with Clang 20 the build stops with `error STL1000: Unexpected compiler version, expected
+  Clang 22 or newer`. Visual Studio 2022 + LLVM 20 is a compatible pair and is what CI uses
+  (`windows-2022` runner; `windows-latest` moved to Visual Studio 2026).
 * `Tools/Scripts/build-webkit --release` builds the upstream Windows port (WebKit2, WebCore,
   JavaScriptCore, PAL, WTF, bmalloc, ANGLE, ...) and installs the result under
   `C:\WebKit\WebKitBuild\Release`. Older WebKit revisions used `--wincairo --release`;

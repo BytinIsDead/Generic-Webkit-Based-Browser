@@ -3,7 +3,10 @@ name: Build
 # Active platforms build directly on GitHub-hosted runners. No SSH, no self-hosted
 # runner, no secrets or repository variables are needed.
 #   linux   - Ubuntu 24.04: Qt 6 + WebKitGTK, core tests, tar.gz package
-#   windows - Windows: WebKit WinCairo built from source + Qt 6, browser exe + zip
+#   windows - Windows Server 2022: WebKit WinCairo built from source + Qt 6, browser exe + zip
+#             Pinned to windows-2022 (Visual Studio 2022 + LLVM 20). windows-latest now
+#             ships Visual Studio 2026, whose MSVC STL 14.52 requires Clang 22 or newer,
+#             while the runner's LLVM is Clang 20 (error STL1000).
 #   android - Ubuntu: Gradle + Android SDK, WPEView APK
 # macOS and iOS CI jobs are TEMPORARILY DISABLED. Their source code, local build scripts
 # (scripts/build-macos.sh, ci/platforms/macos.sh, ci/platforms/ios.sh) and docs stay in the repo.
@@ -155,7 +158,8 @@ jobs:
     name: Windows build (WinCairo + Qt 6)
     needs: select
     if: needs.select.outputs.run_windows == 'true'
-    runs-on: windows-latest
+    # Visual Studio 2022 + LLVM 20: a compatible pair for upstream WebKit.
+    runs-on: windows-2022
     # WinCairo from source is a long build. The WebKit build tree and libraries are cached.
     timeout-minutes: 350
     steps:
@@ -206,7 +210,9 @@ jobs:
           python -m aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O C:/Qt
           choco install -y --no-progress gperf || true
           choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build script will use the system Perl"
-          choco install -y --no-progress llvm || true
+          if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            choco install -y --no-progress llvm || true
+          fi
           git config --global core.autocrlf input
 
       - name: Build WinCairo and WebKit Browser

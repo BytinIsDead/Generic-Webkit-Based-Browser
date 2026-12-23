@@ -29,7 +29,9 @@ jobs:
   windows-wincairo:
     name: WebKit WinCairo source build
     if: github.event.inputs.target == 'windows-wincairo'
-    runs-on: windows-latest
+    # Visual Studio 2022 + LLVM 20 (windows-latest ships Visual Studio 2026, whose
+    # MSVC STL needs Clang 22 or newer while its LLVM is Clang 20).
+    runs-on: windows-2022
     timeout-minutes: 350
     env:
       WEBKIT_REF: ${{ github.event.inputs.ref }}
@@ -74,7 +76,9 @@ jobs:
           python -m pip install --quiet pywin32
           choco install -y --no-progress gperf || true
           choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build will use the system Perl"
-          choco install -y --no-progress llvm || true
+          if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            choco install -y --no-progress llvm || true
+          fi
           git config --global core.autocrlf input
 
       - name: Clone or update upstream WebKit
@@ -121,22 +125,29 @@ jobs:
             if [[ -n "${VSW}" ]]; then
               VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
               if [[ -n "${VSPATH}" ]]; then
-                VCVARS="$(cd "$(dirname "${VSW}")" && pwd)/../../VC/Auxiliary/Build/vcvars64.bat"
+                VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
+                VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
                 VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
-                while IFS='=' read -r key val; do
-                  [[ -n "${key}" ]] || continue
-                  export "${key}=${val}"
-                done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
-                # Convert the Windows semicolon PATH from vcvars back to a POSIX PATH.
-                _win_path="${PATH:-}"
-                PATH=""
-                IFS=';' read -r -a _entries <<< "${_win_path}"
-                for entry in "${_entries[@]}"; do
-                  [[ -n "${entry}" ]] || continue
-                  posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
-                  PATH="${PATH:+${PATH}:}${posix_entry}"
-                done
-                export PATH
+                if [[ -f "${VCVARS}" ]]; then
+                  echo "[webkit] loading MSVC environment from ${VCVARS_W}"
+                  while IFS='=' read -r key val; do
+                    [[ -n "${key}" ]] || continue
+                    export "${key}=${val}"
+                  done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                  # Convert the Windows semicolon PATH (exported as "Path") back to a POSIX PATH.
+                  _win_path="${Path:-${PATH:-}}"
+                  PATH=""
+                  IFS=';' read -r -a _entries <<< "${_win_path}"
+                  for entry in "${_entries[@]}"; do
+                    [[ -n "${entry}" ]] || continue
+                    posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
+                    PATH="${PATH:+${PATH}:}${posix_entry}"
+                  done
+                  unset Path 2>/dev/null || true
+                  export PATH
+                else
+                  echo "[webkit] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
+                fi
               fi
             fi
             for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do

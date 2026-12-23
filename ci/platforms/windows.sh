@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Windows build script (Git Bash / MSYS2 on a Windows host, including GitHub-hosted
-# windows-latest runners). It builds the WebKit Windows port (WinCairo) from the
+# windows-2022 runners with Visual Studio 2022 + LLVM 20). It builds the WebKit Windows port (WinCairo) from the
 # upstream WebKit repository and then builds WebKit Browser against it.
 #
 # Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE, BUILD_CMD.
@@ -140,17 +140,19 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
             if [[ -n "${VSW}" ]]; then
                 VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
                 if [[ -n "${VSPATH}" ]]; then
-                    VCVARS="$(cd "$(dirname "${VSW}")" && pwd)/../../VC/Auxiliary/Build/vcvars64.bat"
+                    VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
+                    VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
                     VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
-                    echo "[windows] loading MSVC environment from ${VCVARS_W}"
-                    while IFS='=' read -r key val; do
-                        [[ -n "${key}" ]] || continue
-                        export "${key}=${val}"
-                    done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
-                    # vcvars sets PATH as a Windows semicolon list. Convert it back to a POSIX
-                    # PATH so bash can find commands; MSYS converts it for native tools again.
-                    if [[ -n "${PATH:-}" ]]; then
-                        _win_path="${PATH}"
+                    if [[ -f "${VCVARS}" ]]; then
+                        echo "[windows] loading MSVC environment from ${VCVARS_W}"
+                        while IFS='=' read -r key val; do
+                            [[ -n "${key}" ]] || continue
+                            export "${key}=${val}"
+                        done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+                        # vcvars sets PATH as a Windows semicolon list, exported as "Path".
+                        # Convert it back to a POSIX PATH so bash can find commands; MSYS
+                        # converts it for native tools again.
+                        _win_path="${Path:-${PATH:-}}"
                         PATH=""
                         IFS=';' read -r -a _entries <<< "${_win_path}"
                         for entry in "${_entries[@]}"; do
@@ -158,7 +160,10 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
                             posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
                             PATH="${PATH:+${PATH}:}${posix_entry}"
                         done
+                        unset Path 2>/dev/null || true
                         export PATH
+                    else
+                        echo "[windows] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
                     fi
                 fi
             fi
@@ -173,6 +178,9 @@ if [[ "${SKIP_WEBKIT_BUILD:-0}" != "1" && -z "$(winCairoDll || true)" ]]; then
             export CXX=clang-cl
             echo "[windows] perl: $(perl -v 2>&1 | head -n 2 | tr '\n' ' ')"
             echo "[windows] clang-cl: $(command -v clang-cl || echo 'not found')"
+            if command -v clang-cl >/dev/null 2>&1; then
+                echo "[windows] clang-cl version: $(clang-cl --version 2>/dev/null | head -n 1 || true)"
+            fi
             ;;
     esac
 
