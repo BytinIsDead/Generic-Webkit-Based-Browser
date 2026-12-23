@@ -767,7 +767,7 @@ bool WinCairoEngine::tryLoadExtensionFile(const std::string& urlString, const st
         std::string candidate = browser::util::pathJoin(entry.path().generic_string(), decoded);
         if (!browser::util::fileExists(candidate))
             return false;
-        WkPtr<WKURLRef> fileUrl(WKURLCreateWithUTF8CString(browser::util::fileUrlFromPath(candidate).c_str()));
+        WkPtr<WKURLRef> fileUrl(WKURLCreateWithUTF8CString(browser::fileUrlFromPath(candidate).c_str()));
         if (!fileUrl)
             return false;
         WKPageLoadFile(page_, fileUrl.get(), nullptr);
@@ -1581,7 +1581,7 @@ void WinCairoEngine::uiRunOpenPanel(WKPageRef, WKFrameRef, WKOpenPanelParameters
     std::vector<WKTypeRef> values;
     values.reserve(paths.size());
     for (const std::string& path : paths) {
-        WKURLRef url = WKURLCreateWithUTF8CString(browser::util::fileUrlFromPath(path).c_str());
+        WKURLRef url = WKURLCreateWithUTF8CString(browser::fileUrlFromPath(path).c_str());
         if (url)
             values.push_back(url);
     }
