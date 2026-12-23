@@ -270,9 +270,21 @@ else
 fi
 [[ -d "${SRC}/resources" ]] && cp -r "${SRC}/resources" "${PKG}/"
 printf '%s\n' "${RUN_ID:-}" > "${PKG}/RUN_ID"
-( cd "${STAGE}" && zip -qr "${ARTIFACTS}/webkit-browser-windows-${RUN_ID:-local}.zip" "$(basename "${PKG}")" 2>/dev/null \
-    || tar -czf "${ARTIFACTS}/webkit-browser-windows-${RUN_ID:-local}.tar.gz" "$(basename "${PKG}")" )
-( cd "${ARTIFACTS}" && sha256sum webkit-browser-windows-${RUN_ID:-local}.* > "webkit-browser-windows-${RUN_ID:-local}.sha256" 2>/dev/null || true )
+ZIP_BASE="webkit-browser-windows-${RUN_ID:-local}"
+if command -v zip >/dev/null 2>&1; then
+    ( cd "${STAGE}" && zip -qr "${ARTIFACTS}/${ZIP_BASE}.zip" "$(basename "${PKG}")" )
+elif command -v pwsh >/dev/null 2>&1; then
+    # Git Bash on GitHub Windows runners has no zip. Use PowerShell's Compress-Archive
+    # with Windows paths; GNU tar would read "D:\..." as a remote host.
+    echo "[windows] zip not found; creating ${ZIP_BASE}.zip with PowerShell Compress-Archive"
+    PKG_WIN="$(cygpath -w "${PKG}" 2>/dev/null || echo "${PKG}")"
+    ZIP_WIN="$(cygpath -w "${ARTIFACTS}/${ZIP_BASE}.zip" 2>/dev/null || echo "${ARTIFACTS}/${ZIP_BASE}.zip")"
+    PKG_WIN="${PKG_WIN}" ZIP_WIN="${ZIP_WIN}" pwsh -NoProfile -Command 'Compress-Archive -Path $env:PKG_WIN -DestinationPath $env:ZIP_WIN -Force'
+else
+    echo "[windows] zip and pwsh not found; creating ${ZIP_BASE}.tar.gz"
+    ( cd "${ARTIFACTS}" && tar -czf "${ZIP_BASE}.tar.gz" -C "${STAGE}" "$(basename "${PKG}")" )
+fi
+( cd "${ARTIFACTS}" && sha256sum "${ZIP_BASE}".* > "${ZIP_BASE}.sha256" 2>/dev/null || true )
 echo "[windows] artifacts:"
 ls -la "${ARTIFACTS}"
 echo "[windows] done"
