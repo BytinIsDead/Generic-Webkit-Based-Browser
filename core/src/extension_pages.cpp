@@ -415,8 +415,10 @@ std::string bootstrapJs(const ExtensionManifest& manifest, const std::string& co
     if (manifest.messages.isObject())
         messages = manifest.messages;
     boot["messages"] = std::move(messages);
-    return scripts::shimJs() + "\n;window.__safariExtChrome = window.__safariExtBoot(" + boot.dump(-1)
-        + ");window.chrome = window.chrome || window.__safariExtChrome;window.browser = window.browser || window.chrome;";
+    // Wrap the shim in a function scope so the boot factory (and the capability token it
+    // receives) never sits on the page's global object.
+    return "(function(){\n" + scripts::shimJs() + "\nvar __safariExtApi = __safariExtBootImpl(" + boot.dump(-1)
+        + ");window.__safariExtChrome = __safariExtApi;window.chrome = window.chrome || __safariExtApi;window.browser = window.browser || __safariExtApi;\n})();";
 }
 
 std::string contextIdForContent(int tabId, const std::string& extensionId, const std::string& runAt)
@@ -484,7 +486,7 @@ std::vector<Injection> contentScriptInjections(const ExtensionStore& store, cons
         js.reserve(scripts::shimJs().size() + jsBundle.size() + cssBundle.size() + 4096);
         js += "(function(){\n";
         js += scripts::shimJs();
-        js += "\nvar chrome = window.__safariExtBoot(" + boot.dump(-1) + ");\nvar browser = chrome;\n";
+        js += "\nvar chrome = __safariExtBootImpl(" + boot.dump(-1) + ");\nvar browser = chrome;\n";
         if (hasCss) {
             js += "(function(){var s=document.createElement('style');s.setAttribute('data-safari-ext'," + util::jsString(manifest.id) + ");s.textContent=" + util::jsString(cssBundle) + ";(document.head||document.documentElement).appendChild(s);})();\n";
         }

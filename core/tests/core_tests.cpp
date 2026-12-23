@@ -957,6 +957,7 @@ static void testExtensionSecurity()
     util::writeFileAtomic(util::pathJoin(src, "js/contentscript.js"), "self.vAPI.contentscript = true;");
     util::writeFileAtomic(util::pathJoin(src, "js/scriptlets/subscriber.js"), "self.vAPI.subscriber = true;");
     util::writeFileAtomic(util::pathJoin(src, "js/start.js"), "export const ready = true;");
+    util::writeFileAtomic(util::pathJoin(src, "style.css"), "#ad{display:none!important;}");
     util::writeFileAtomic(util::pathJoin(src, "web_accessible_resources/scriptlet.js"), "export default 1;");
     util::writeFileAtomic(util::pathJoin(src, "manifest.json"),
         "{"
@@ -1048,6 +1049,7 @@ static void testExtensionSecurity()
     std::string runtimePath = util::pathJoin(extDir, "runtime-state.json");
     ExtensionRuntime runtime(store, runtimePath);
     std::vector<std::string> ops;
+    std::string lastInsertCss;
     Json tab = Json::parse("{\"id\":1,\"index\":0,\"windowId\":1,\"active\":true,\"url\":\"https://example.com/\",\"title\":\"Example\",\"status\":\"complete\"}");
     Json fakeTabs = Json::array();
     fakeTabs.push(tab);
@@ -1057,6 +1059,8 @@ static void testExtensionSecurity()
             return fakeTabs;
         if (op == "tabs.get")
             return tab;
+        if (op == "tabs.insertCSS" && args.at("details").isObject())
+            lastInsertCss = args.at("details").getString("code");
         if (op == "tabs.create" || op == "windows.create") {
             Json copy = tab;
             copy["url"] = args.getString("url", "");
@@ -1148,6 +1152,11 @@ static void testExtensionSecurity()
     CHECK(sawOp("tabs.executeScript"));
     CHECK(sawOp("tabs.insertCSS"));
     CHECK(sawOp("tabs.removeCSS"));
+    r = bgCall("tabs.insertCSS", Json::parse("{\"tabId\":1,\"details\":{\"file\":\"/style.css\"}}"));
+    CHECK(r.getBool("ok"));
+    CHECK(lastInsertCss.find("#ad") != std::string::npos);
+    r = bgCall("tabs.insertCSS", Json::parse("{\"tabId\":1,\"details\":{\"file\":\"../manifest.json\"}}"));
+    CHECK(!r.getBool("ok"));
     r = bgCall("windows.get", Json::parse("{\"windowId\":1}"));
     CHECK(r.getBool("ok"));
     CHECK_EQ(r.at("result").getInt("id", 0), 1);
@@ -1186,6 +1195,29 @@ static void testExtensionSecurity()
     r = npCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"https://example.com/*\"]}}"));
     CHECK(!r.getBool("ok"));
     CHECK(r.getString("error").find("webRequestBlocking") != std::string::npos);
+
+    // A wildcard host permission covers the bare domain and its subdomains, nothing else.
+    std::string src3 = tempPath("wild-src");
+    util::ensureDir(src3);
+    util::writeFileAtomic(util::pathJoin(src3, "bg.js"), "self.wild = true;");
+    util::writeFileAtomic(util::pathJoin(src3, "manifest.json"),
+        "{\"manifest_version\":2,\"name\":\"Wild\",\"version\":\"1.0\",\"background\":{\"scripts\":[\"bg.js\"]},\"permissions\":[\"webRequest\",\"webRequestBlocking\",\"https://*.example.com/*\"]}");
+    ExtensionManifest wild = loadExtensionFromDirectory(src3, &error);
+    CHECK(wild.valid);
+    CHECK(store.installFromDirectory(src3, &error));
+    runtime.registerContext(wild.id, "bg", -1, "background", "safari-ext://" + wild.id + "/_generated_background_page.html", "tok-wild");
+    runtime.takeOutbound();
+    auto wildCall = [&](const std::string& method, const Json& params) { return callFor(wild.id, "bg", "tok-wild", method, params); };
+    r = wildCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"https://example.com/*\"]}}"));
+    CHECK(r.getBool("ok"));
+    r = wildCall("webRequest.addBlockingListener", Json::parse("{\"filter\":{\"urls\":[\"https://other.example.org/*\"]}}"));
+    CHECK(!r.getBool("ok"));
+    CHECK(r.getString("error").find("host permission") != std::string::npos);
+
+    // reset() drops live contexts and memory-only session storage but keeps persisted areas.
+    runtime.reset();
+    CHECK(!runtime.getStorage(shaped.id, "session").contains("ephemeral"));
+    CHECK_EQ(runtime.getStorage(shaped.id, "local").getString("remembered"), std::string("yes"));
 }
 
 static void testStartPageAndScripts()

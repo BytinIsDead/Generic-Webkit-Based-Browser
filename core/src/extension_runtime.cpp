@@ -93,7 +93,12 @@ bool permissionPatternCovers(const std::string& permission, const std::string& f
             return false;
     } else {
         bool exact = grant.host == filter.host;
-        bool wildcard = grant.host.size() > 2 && grant.host[0] == '*' && grant.host[1] == '.' && util::endsWith(filter.host, grant.host.substr(1));
+        bool wildcard = false;
+        if (grant.host.size() > 2 && grant.host[0] == '*' && grant.host[1] == '.') {
+            // "*.example.com" covers both subdomains and example.com itself.
+            std::string suffix = grant.host.substr(1); // ".example.com"
+            wildcard = filter.host == suffix.substr(1) || (filter.host.size() > suffix.size() && util::endsWith(filter.host, suffix));
+        }
         if (grant.host != "*" && !exact && !wildcard)
             return false;
     }
@@ -878,7 +883,22 @@ std::string ExtensionRuntime::handleRequestInternal(const std::string& extension
         if (tabUrl.empty() || !manifest.hasHostPermission(tabUrl))
             return responseError(id, "Cannot access the page: the extension does not have host permission for it");
         if (method == "tabs.insertCSS" || method == "tabs.removeCSS") {
-            Json result = hostCall_(method, params, extensionId);
+            Json hostParams = params;
+            if (method == "tabs.insertCSS") {
+                // Read stylesheet files here with the same canonical containment as executeScript,
+                // instead of letting the host read an unchecked path.
+                Json details = params.at("details");
+                if (!details.isObject())
+                    details = Json::object();
+                if (details.getString("code").empty() && !details.getString("file").empty()) {
+                    std::string css;
+                    if (!readExtensionFileSafe(manifest, details.getString("file"), css))
+                        return responseError(id, "Stylesheet file not found or not allowed: " + details.getString("file"));
+                    details["code"] = css;
+                    hostParams["details"] = details;
+                }
+            }
+            Json result = hostCall_(method, hostParams, extensionId);
             return responseOk(id, result.isNull() ? Json() : result);
         }
         if (method == "tabs.executeScript") {
@@ -1103,6 +1123,9 @@ void ExtensionRuntime::reset()
     outbound_.clear();
     pending_.clear();
     blocking_.clear();
+    // storage.session is memory-only and tied to the extension host lifetime.
+    for (auto& member : storage_.members())
+        member.second.erase("session");
 }
 
 } // namespace browser

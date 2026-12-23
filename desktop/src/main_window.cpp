@@ -891,6 +891,8 @@ Tab* MainWindow::createTab(const std::string& inputUrl, bool foreground, bool pr
         loadStartPage(*raw);
     else
         navigateTab(*raw, inputUrl);
+    if (ctx_.extensionRuntime)
+        ctx_.extensionRuntime->tabEvent("tabs.onCreated", raw->id, Json::object(), tabJson(*raw));
     saveSessionState();
     return raw;
 }
@@ -948,6 +950,7 @@ void MainWindow::selectTab(int index)
 {
     if (index < 0 || index >= static_cast<int>(tabs_.size()))
         return;
+    int previousIndex = activeIndex_;
     if (index != activeIndex_)
         closeActionPopup();
     activeIndex_ = index;
@@ -970,6 +973,8 @@ void MainWindow::selectTab(int index)
         tab->host->setFocus();
         tab->host->engine()->setFocus();
     }
+    if (ctx_.extensionRuntime && index != previousIndex)
+        ctx_.extensionRuntime->tabEvent("tabs.onActivated", tab->id, Json::object(), tabJson(*tab));
     saveSessionState();
 }
 
@@ -1595,6 +1600,12 @@ void MainWindow::onTabLoadStarted(Tab& tab)
     tab.hangDismissed = false;
     tab.crashLoop = false;
     clearTabExtensionContexts(tab);
+    if (ctx_.extensionRuntime) {
+        Json change = Json::object();
+        change["status"] = "loading";
+        change["url"] = tab.url.empty() ? tab.pendingUrl : tab.url;
+        ctx_.extensionRuntime->tabEvent("tabs.onUpdated", tab.id, change, tabJson(tab));
+    }
     if (&tab == activeTab())
         refreshChrome();
 }
@@ -1605,6 +1616,11 @@ void MainWindow::onTabTitleChanged(Tab& tab, const std::string& title)
         return;
     tab.title = title;
     updateTabUi(tab);
+    if (ctx_.extensionRuntime) {
+        Json change = Json::object();
+        change["title"] = title;
+        ctx_.extensionRuntime->tabEvent("tabs.onUpdated", tab.id, change, tabJson(tab));
+    }
     if (!tab.privateMode && !title.empty() && isWebUrl(tab.url))
         ctx_.historyFor(false).updateTitle(tab.url, title);
     if (&tab == activeTab())
@@ -1661,7 +1677,11 @@ void MainWindow::onTabLoadFinished(Tab& tab, bool ok, const std::string& error)
     }
     if (ctx_.extensionRuntime) {
         Json info = tabJson(tab);
-        ctx_.extensionRuntime->tabEvent("tabs.onUpdated", tab.id, Json::object(), info);
+        Json change = Json::object();
+        change["status"] = "complete";
+        change["url"] = tab.url;
+        change["title"] = tab.title;
+        ctx_.extensionRuntime->tabEvent("tabs.onUpdated", tab.id, change, info);
         if (!tab.privateMode)
             ctx_.extensionRuntime->save();
     }

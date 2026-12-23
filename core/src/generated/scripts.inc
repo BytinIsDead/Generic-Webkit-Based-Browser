@@ -23,18 +23,34 @@ inline const std::string& shimJs()
 //     rejects requests whose token does not match the registered context.
 //   * chrome.* APIs run with the permissions declared in manifest.json; privileged methods are
 //     checked again on the native side (storage, tabs, webRequest, host permissions).
-(function () {
-  if (window.__safariExtLibInstalled) return;
-  window.__safariExtLibInstalled = true;
+var __safariExtBootImpl = (function () {
+  // Shared per-window registry of extension contexts. Kept off the shim's local scope so
+  // several content scripts in one document can each register a context, while the boot
+  // factory itself stays a local variable that page scripts cannot replace.
+  var contexts = null;
+  try { contexts = window.__safariExtContexts || null; } catch (e) { contexts = null; }
+  if (!contexts) {
+    contexts = Object.create(null);
+    try {
+      Object.defineProperty(window, "__safariExtContexts", { value: contexts, writable: false, configurable: false });
+    } catch (e) {
+      try { window.__safariExtContexts = contexts; contexts = window.__safariExtContexts || contexts; } catch (e2) {}
+    }
+  }
 
-  var contexts = {};
-
-  window.__safariExtDeliver = function (contextId, message) {
+  var deliver = function (contextId, message) {
     var ctx = contexts[contextId];
     if (ctx) {
       try { ctx.deliver(message); } catch (e) { console.error("[safari-ext] delivery failed:", e); }
     }
   };
+  if (typeof window.__safariExtDeliver !== "function") {
+    try {
+      Object.defineProperty(window, "__safariExtDeliver", { value: deliver, writable: false, configurable: false });
+    } catch (e) {
+      try { window.__safariExtDeliver = deliver; } catch (e2) {}
+    }
+  }
 
   function makeEvent() {
     var list = [];
@@ -65,7 +81,7 @@ inline const std::string& shimJs()
     session: { QUOTA_BYTES: 10485760 }
   };
 
-  window.__safariExtBoot = function (boot) {
+  function bootContext(boot) {
     var extId = boot.extId;
     var contextId = boot.contextId;
     var token = boot.token || "";
@@ -313,13 +329,6 @@ inline const std::string& shimJs()
         openPopup: function (cb) { if (typeof cb === "function") setTimeout(cb, 0); return Promise.resolve(); },
         onClicked: ev.onActionClicked
       };
-    }
-
-    function messageArg(args) {
-      var cb = null;
-      if (args.length && typeof args[args.length - 1] === "function") cb = args.pop();
-      var message = args.length ? args[0] : undefined;
-      return { message: message === undefined ? null : message, callback: cb };
     }
 
     var chrome = {};
@@ -723,7 +732,8 @@ inline const std::string& shimJs()
     };
 
     return chrome;
-  };
+  }
+  return bootContext;
 })();
 )WBJS0";
     return source;
