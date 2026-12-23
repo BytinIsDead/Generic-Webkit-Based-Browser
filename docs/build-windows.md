@@ -194,7 +194,8 @@ or search text as positional arguments (see `docs/build-linux.md`).
 ## What is verified
 
 The shared C++ core, the Qt UI, and the CMake project are built and tested on Linux.
-`engine/windows/engine_wincairo.cpp` is written against the public WinCairo C API headers
-(mirroring `Tools/MiniBrowser/win/WebKitBrowserWindow.cpp`) and has not been compiled in this
-repository's Linux sandbox. Build WebKit WinCairo and the browser on a Windows machine with the
-steps above; report any header differences against your WebKit revision.
+The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from source,
+compiles and links `engine/windows/engine_wincairo.cpp` against the WinCairo C API, deploys Qt
+with `windeployqt` and uploads `webkit-browser-windows-<run-id>.zip`. That job passed in CI run
+51259081474. The browser has not been started interactively on Windows in this sandbox; run it
+on a Windows machine and report any issues.

@@ -7,7 +7,7 @@ CI currently builds Linux, Windows and Android; the macOS and iOS CI jobs are te
 | Platform | Rendering engine | UI layer | Status |
 |---|---|---|---|
 | Linux | WebKitGTK 4.1 (`webkit2gtk-4.1`) | C++17 + Qt 6 Widgets, WebKit view embedded through X11 (`XReparentWindow`) | Built and tested in CI |
-| Windows | Upstream WebKit Windows port (**WinCairo**, built from WebKit/WebKit main) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Source complete; CI builds upstream WebKit + browser (long first build) |
+| Windows | Upstream WebKit Windows port (**WinCairo**, built from WebKit/WebKit main) | Same Qt 6 desktop app, `WKView` inside an `HWND` | Built and packaged in CI (WinCairo build cached after the first run) |
 | Android | WPE WebKit Android port (`org.wpewebkit.wpeview`) | Kotlin + AndroidX views | Debug APK built in CI |
 | macOS | System WebKit (`WKWebView`) | Same Qt 6 desktop app, `WKWebView` inside an `NSView` | Source and local scripts kept; **CI job temporarily disabled** |
 | iOS | System WebKit (`WKWebView`) | SwiftUI | Source and local scripts kept; **CI job temporarily disabled** |
@@ -133,7 +133,7 @@ Use **Run workflow** to build one platform (`platform: linux`, `windows`, `andro
 
 ## Verification status
 
-- **CI (`.github/workflows/build.yml`, active jobs):** Linux (desktop build + core tests + package) and Android (debug APK) passed in recent runs. The Windows job runs the long upstream WebKit WinCairo build and has not completed yet; the last run failed because `windows-latest` now ships Visual Studio 2026 (MSVC STL requires Clang 22+) with LLVM 20, so the job is now pinned to `windows-2022` (Visual Studio 2022 + LLVM 20). macOS and iOS CI jobs are temporarily disabled.
+- **CI (`.github/workflows/build.yml`, active jobs):** Linux (desktop build + core tests + package), Windows (upstream WebKit WinCairo built from source, Qt 6 browser, zip package) and Android (debug APK) passed in run [51259081474](https://github.com/BytinIsDead/Generic-Webkit-Based-Browser/actions/runs/51259081474). The Windows job runs on `windows-2022` (Visual Studio 2022 + LLVM 20), caches the WinCairo tree (and saves it even if a later step fails), and disables WebKit's API/layout test tools. macOS and iOS CI jobs are temporarily disabled.
 - **Before pausing Apple CI:** the iOS simulator build passed in CI. The macOS job reached the Apple engine and found a compile error (`WKPreferences.developerExtrasEnabled` is not public API), which was fixed; the next attempt was cancelled while queued for an arm64 runner, so a full macOS build has not completed.
 - **Local checks:** core tests pass (439 checks). The brushed metal theme source compiles against Qt 6.4 headers and its stylesheet, texture generator and light/dark variants were rendered in a Qt harness.
 - **Earlier local Linux checks:** desktop app built with CMake and run under Xvfb: start page and internal links, HTTPS load with lock icon/title/favicons, tabs, smart search field, find-in-page, sidebar, bookmarks bar, Reader button, MV2 extensions, extension install, session save.
