@@ -18,6 +18,7 @@
 #include "browser/url.hpp"
 #include "browser/util.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
