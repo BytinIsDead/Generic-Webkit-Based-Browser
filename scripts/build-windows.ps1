@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Build WebKit Browser on Windows (Qt 6 Widgets UI + the WebKit Windows port, WinCairo).
+    Build WebKit Browser on Windows (native Win32/GDI+ UI + the WebKit Windows port, WinCairo).
 
 .DESCRIPTION
     This script does NOT download or build WebKit. Build the WebKit Windows port (WinCairo) from
@@ -22,9 +22,6 @@
     The WinCairo build output directory (contains WebKit\Headers\WebKit and lib\WebKit2.lib, or the older include\WebKit with lib64\WebKit2.lib).
     Defaults to $env:WEBKIT_WINCAIRO_ROOT or C:\WebKit\WebKitBuild\Release.
 
-.PARAMETER Qt6Dir
-    Qt 6 installation prefix, e.g. C:\Qt\6.7.2\msvc2019_64. Optional when Qt 6 is on CMAKE_PREFIX_PATH.
-
 .PARAMETER BuildDir
     CMake build directory (default: build-cmake in the repository root).
 
@@ -35,11 +32,10 @@
     Start webkit-browser.exe after a successful build.
 
 .EXAMPLE
-    .\scripts\build-windows.ps1 -WebKitBuildDir C:\WebKit\WebKitBuild\Release -Qt6Dir C:\Qt\6.7.2\msvc2019_64
+    .\scripts\build-windows.ps1 -WebKitBuildDir C:\WebKit\WebKitBuild\Release
 #>
 param(
     [string]$WebKitBuildDir = $(if ($env:WEBKIT_WINCAIRO_ROOT) { $env:WEBKIT_WINCAIRO_ROOT } else { "C:\WebKit\WebKitBuild\Release" }),
-    [string]$Qt6Dir = "",
     [string]$BuildDir = "",
     [string]$BuildType = "Release",
     [int]$Jobs = 0,
@@ -109,15 +105,8 @@ $ConfigureArgs = @(
     "-DWEBKIT_WINCAIRO_LIBRARY_DIR=$LibraryDir",
     "-DWB_BUILD_TESTS=ON"
 )
-if ($Qt6Dir) {
-    if (-not (Test-Path $Qt6Dir)) { Fail "Qt6Dir '$Qt6Dir' does not exist." }
-    $ConfigureArgs += "-DCMAKE_PREFIX_PATH=$Qt6Dir"
-} elseif ($env:CMAKE_PREFIX_PATH) {
-    Write-Host "Using CMAKE_PREFIX_PATH=$env:CMAKE_PREFIX_PATH to find Qt 6."
-}
-
 & cmake @ConfigureArgs
-if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed (exit code $LASTEXITCODE). Check the Qt 6 path (-Qt6Dir) and the WinCairo paths above." }
+if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed (exit code $LASTEXITCODE). Check the WinCairo paths above." }
 
 & cmake --build $BuildDir --config $BuildType --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { Fail "Build failed (exit code $LASTEXITCODE)." }
@@ -132,15 +121,16 @@ Write-Host ""
 Write-Host "Built: $Binary"
 Write-Host "Run it from the repository root (resources are read from resources\): `"$Binary`""
 
-# The WebKit DLLs and Qt DLLs must be found at runtime. Copy the WinCairo runtime DLLs next to the exe
-# when they are not already on PATH.
+# The WebKit DLLs and helper processes must be found at runtime. Copy the WinCairo runtime next to
+# the exe (without debug symbols) when it is not already on PATH.
 $DllDir = $null
 foreach ($BinName in @("bin", "bin64", "bin32")) {
     $CandidateDir = Join-Path (Split-Path -Parent $LibraryDir) $BinName
     if (Test-Path (Join-Path $CandidateDir "WebKit2.dll")) { $DllDir = $CandidateDir; break }
 }
 if ($DllDir -and (Test-Path $DllDir)) {
-    Get-ChildItem -Path $DllDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -Path $DllDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @('.dll', '.exe', '.dat', '.pak') } | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination (Split-Path -Parent $Binary) -Force
     }
     Write-Host "Copied WinCairo runtime files from $DllDir next to the executable."

@@ -201,16 +201,21 @@ Copy-Item $bin.FullName (Join-Path $pkg 'bin\webkit-browser.exe') -Force
 foreach ($dir in @((Split-Path $bin.FullName), $winCairoBinDir)) {
     if ($dir -and (Test-Path $dir)) {
         Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Extension -in @('.dll', '.exe', '.dat', '.pak', '.pdb') } |
+            Where-Object { $_.Extension -in @('.dll', '.exe', '.dat', '.pak') -and $_.Name -notmatch '^(MiniBrowser|TestWebKitAPI|WebKitTestRunner|DumpRenderTree|WebKitWebDriver|jsc)' } |
             ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'bin') -Force -ErrorAction SilentlyContinue }
     }
 }
-$windeployqt = Get-Command windeployqt.exe -ErrorAction SilentlyContinue
-if ($windeployqt) {
-    & $windeployqt.Source --release --no-translations (Join-Path $pkg 'bin\webkit-browser.exe') 2>$null
-}
 $resources = Join-Path $Src 'resources'
-if (Test-Path $resources) { Copy-Item $resources (Join-Path $pkg 'resources') -Recurse -Force }
+if (Test-Path (Join-Path $resources 'content-blocker.json')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'resources') | Out-Null
+    Copy-Item (Join-Path $resources 'content-blocker.json') (Join-Path $pkg 'resources') -Force
+    if (Test-Path (Join-Path $resources 'filters')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'resources\filters') | Out-Null
+        Get-ChildItem (Join-Path $resources 'filters') -File |
+            Where-Object { $_.Extension -ne '.md' } |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'resources\filters') -Force }
+    }
+}
 Set-Content -Path (Join-Path $pkg 'RUN_ID') -Value $RunId
 
 $zip = Join-Path $Artifacts "webkit-browser-windows-$RunId.zip"

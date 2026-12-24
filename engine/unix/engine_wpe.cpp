@@ -1,9 +1,12 @@
 // Unix-like engine: WPE WebKit 2.54 (wpe-webkit-2.0 + WPEPlatform 2.54) rendered into a plain
 // X11 window through a custom WPEPlatform display implementation (engine/unix/wpe_x11.cpp).
-// There is no Qt, no GTK, no WPEPlatformGTK and no WebKitGTK. Web content arrives as shared-memory
-// WPEBuffer frames, is blitted to an X11 pixmap and painted into the host X11 window; X11 input
-// events are translated to WPEEvent objects. One WPE display and one network session per profile
-// are shared by all tabs, and background tabs stay unmapped so they do not render.
+// There is no Qt, no GTK, no WPEPlatformGTK and no WebKitGTK. When the display exposes a DRM
+// device, WPE WebKit renders with the GPU and hands over DMA-BUF frames; this engine imports them
+// as EGLImages, composites them with GLES2 and copies the result into an X11 pixmap. Without GPU
+// sharing it falls back to shared-memory frames blitted directly into the pixmap. The pixmap is
+// painted into the host X11 window; X11 input events are translated to WPEEvent objects. One WPE
+// display and one network session per profile are shared by all tabs, and background tabs stay
+// unmapped so they do not render.
 #ifndef _WIN32
 #ifndef __APPLE__
 
@@ -19,15 +22,21 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace browser {
 
@@ -97,6 +106,245 @@ WebKitNetworkSession* sharedNetworkSession(const EngineOptions& options)
     sessions.emplace(key, session);
     return static_cast<WebKitNetworkSession*>(g_object_ref(session));
 }
+
+// Composites GPU-shared DMA-BUF frames into pixels for the X11 pixmap. Shared per EGLDisplay so
+// all tabs reuse one GL context; rendering happens on the main thread from the WPE render callback.
+class EglCompositor {
+public:
+    static EglCompositor* get(EGLDisplay eglDisplay)
+    {
+        static std::map<EGLDisplay, std::unique_ptr<EglCompositor>> cache;
+        auto it = cache.find(eglDisplay);
+        if (it != cache.end())
+            return it->second.get();
+        auto compositor = std::unique_ptr<EglCompositor>(new EglCompositor());
+        if (!compositor->initialize(eglDisplay)) {
+            std::fprintf(stderr, "gwb: EGL image compositor unavailable; GPU buffers fall back to CPU copies\n");
+            cache.emplace(eglDisplay, nullptr);
+            return nullptr;
+        }
+        EglCompositor* raw = compositor.get();
+        cache.emplace(eglDisplay, std::move(compositor));
+        return raw;
+    }
+
+    // Renders image into out as top-down BGRX pixels (X11 24/32-bit layout).
+    bool compose(EGLImage image, int width, int height, std::vector<guint8>& out)
+    {
+        if (!context_ || !imageTarget_ || width <= 0 || height <= 0)
+            return false;
+        if (!eglMakeCurrent(display_, surface_, surface_, context_))
+            return false;
+        while (glGetError() != GL_NO_ERROR) { }
+        bool ok = false;
+        GLuint texture = 0;
+        guint8* rgba = nullptr;
+        do {
+            if (!ensureFramebuffer(width, height))
+                break;
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            imageTarget_(GL_TEXTURE_2D, image);
+            if (glGetError() != GL_NO_ERROR)
+                break;
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+            glViewport(0, 0, width, height);
+            glUseProgram(program_);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glUniform1i(sampler_, 0);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+            glEnableVertexAttribArray(static_cast<GLuint>(position_));
+            glVertexAttribPointer(static_cast<GLuint>(position_), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(static_cast<GLuint>(position_));
+            rgba = static_cast<guint8*>(std::malloc(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u));
+            if (!rgba || glGetError() != GL_NO_ERROR)
+                break;
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            if (glGetError() != GL_NO_ERROR)
+                break;
+            // FBO row 0 is the bottom row (OpenGL origin is bottom-left) and glReadPixels returns
+            // RGBA bytes; the X11 pixel layout is top-down BGRX on little-endian systems.
+            const size_t rowBytes = static_cast<size_t>(width) * 4u;
+            out.resize(rowBytes * static_cast<size_t>(height));
+            for (int y = 0; y < height; ++y) {
+                const guint8* src = rgba + rowBytes * static_cast<size_t>(height - 1 - y);
+                guint8* dst = out.data() + rowBytes * static_cast<size_t>(y);
+                for (int x = 0; x < width; ++x) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                    src += 4;
+                    dst += 4;
+                }
+            }
+            ok = true;
+        } while (false);
+        if (rgba)
+            std::free(rgba);
+        if (texture)
+            glDeleteTextures(1, &texture);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glUseProgram(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        return ok;
+    }
+
+private:
+    bool initialize(EGLDisplay eglDisplay)
+    {
+        display_ = eglDisplay;
+        const char* extensions = eglQueryString(display_, EGL_EXTENSIONS);
+        if (!extensions || !std::strstr(extensions, "EGL_KHR_image_base"))
+            return false;
+        imageTarget_ = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+        if (!imageTarget_ || !eglBindAPI(EGL_OPENGL_ES_API))
+            return false;
+        EGLint configAttribs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
+        EGLConfig config = nullptr;
+        EGLint count = 0;
+        if (!eglChooseConfig(display_, configAttribs, &config, 1, &count) || count < 1) {
+            EGLint fallbackAttribs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+            if (!eglChooseConfig(display_, fallbackAttribs, &config, 1, &count) || count < 1)
+                return false;
+        }
+        const EGLint contextAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+        context_ = eglCreateContext(display_, config, EGL_NO_CONTEXT, contextAttribs);
+        if (context_ == EGL_NO_CONTEXT)
+            return false;
+        const EGLint surfaceAttribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        surface_ = eglCreatePbufferSurface(display_, config, surfaceAttribs);
+        if (surface_ == EGL_NO_SURFACE)
+            return false;
+        if (!eglMakeCurrent(display_, surface_, surface_, context_))
+            return false;
+        const bool ok = createProgram();
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        return ok;
+    }
+
+    static GLuint compileShader(GLenum type, const char* source)
+    {
+        GLuint shader = glCreateShader(type);
+        if (!shader)
+            return 0;
+        glShaderSource(shader, 1, &source, nullptr);
+        glCompileShader(shader);
+        GLint compiled = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (!compiled) {
+            glDeleteShader(shader);
+            return 0;
+        }
+        return shader;
+    }
+
+    bool createProgram()
+    {
+        static const char* vertexSource =
+            "attribute vec2 a_pos;\n"
+            "varying vec2 v_uv;\n"
+            "void main() {\n"
+            "  v_uv = vec2(0.5 * (a_pos.x + 1.0), 0.5 * (1.0 - a_pos.y));\n"
+            "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+            "}\n";
+        static const char* fragmentSource =
+            "precision mediump float;\n"
+            "varying vec2 v_uv;\n"
+            "uniform sampler2D u_texture;\n"
+            "void main() {\n"
+            "  gl_FragColor = texture2D(u_texture, v_uv);\n"
+            "}\n";
+        GLuint vertexShader = compileShader(GL_VERTEX_SHADER, vertexSource);
+        GLuint fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
+        if (!vertexShader || !fragmentShader) {
+            if (vertexShader) glDeleteShader(vertexShader);
+            if (fragmentShader) glDeleteShader(fragmentShader);
+            return false;
+        }
+        program_ = glCreateProgram();
+        glAttachShader(program_, vertexShader);
+        glAttachShader(program_, fragmentShader);
+        glBindAttribLocation(program_, 0, "a_pos");
+        glLinkProgram(program_);
+        glDeleteShader(vertexShader);
+        glDeleteShader(fragmentShader);
+        GLint linked = 0;
+        glGetProgramiv(program_, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            glDeleteProgram(program_);
+            program_ = 0;
+            return false;
+        }
+        position_ = glGetAttribLocation(program_, "a_pos");
+        sampler_ = glGetUniformLocation(program_, "u_texture");
+        static const GLfloat vertices[] = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
+        glGenBuffers(1, &vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        return position_ >= 0 && sampler_ >= 0;
+    }
+
+    bool ensureFramebuffer(int width, int height)
+    {
+        if (fbo_ && fboWidth_ == width && fboHeight_ == height)
+            return true;
+        if (fboTexture_) {
+            glDeleteTextures(1, &fboTexture_);
+            fboTexture_ = 0;
+        }
+        if (fbo_) {
+            glDeleteFramebuffers(1, &fbo_);
+            fbo_ = 0;
+        }
+        glGenTextures(1, &fboTexture_);
+        glBindTexture(GL_TEXTURE_2D, fboTexture_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTexture_, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &fbo_);
+            fbo_ = 0;
+            glDeleteTextures(1, &fboTexture_);
+            fboTexture_ = 0;
+            fboWidth_ = 0;
+            fboHeight_ = 0;
+            return false;
+        }
+        fboWidth_ = width;
+        fboHeight_ = height;
+        return true;
+    }
+
+    EGLDisplay display_ = EGL_NO_DISPLAY;
+    EGLContext context_ = EGL_NO_CONTEXT;
+    EGLSurface surface_ = EGL_NO_SURFACE;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC imageTarget_ = nullptr;
+    GLuint program_ = 0;
+    GLuint vbo_ = 0;
+    GLuint fbo_ = 0;
+    GLuint fboTexture_ = 0;
+    GLint position_ = -1;
+    GLint sampler_ = -1;
+    int fboWidth_ = 0;
+    int fboHeight_ = 0;
+};
 
 class WpeEngine : public BrowserEngine {
 public:
@@ -800,38 +1048,69 @@ private:
             return FALSE;
         }
 
-        const guint8* pixels = nullptr;
-        guint stride = 0;
-        GBytes* imported = nullptr;
+        bool ok = false;
         if (WPE_IS_BUFFER_SHM(buffer)) {
+            const guint8* pixels = nullptr;
             GBytes* bytes = wpe_buffer_shm_get_data(WPE_BUFFER_SHM(buffer));
             gsize size = 0;
             if (bytes)
                 pixels = static_cast<const guint8*>(g_bytes_get_data(bytes, &size));
-            stride = wpe_buffer_shm_get_stride(WPE_BUFFER_SHM(buffer));
+            guint stride = wpe_buffer_shm_get_stride(WPE_BUFFER_SHM(buffer));
             if (!pixels || stride < static_cast<guint>(width) * 4u) {
                 g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Invalid WPE shared-memory buffer");
                 return FALSE;
             }
+            ok = blitToPixmap(pixels, stride, width, height, damage, nDamage);
         } else {
-            // Without a DRM device WebKit normally uses WPEBufferSHM. If a DMA-BUF arrives anyway,
-            // ask WPE to copy it to pixels so the X11 blit still works (portable, no GPU sharing).
-            imported = wpe_buffer_import_to_pixels(buffer, error);
-            if (!imported)
-                return FALSE;
-            gsize size = 0;
-            pixels = static_cast<const guint8*>(g_bytes_get_data(imported, &size));
-            stride = static_cast<guint>(width) * 4u;
-            if (!pixels) {
-                g_bytes_unref(imported);
-                g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Could not import WPE buffer pixels");
-                return FALSE;
+            // GPU-shared buffer (DMA-BUF). Import it as an EGLImage and composite it with GLES2
+            // into pixels for the X11 pixmap. If EGL import is not possible, fall back to a CPU
+            // copy of the buffer pixels (portable, no GPU presentation).
+            bool usedGpu = false;
+            EGLDisplay eglDisplay = EGL_NO_DISPLAY;
+            if (display_) {
+                GError* displayError = nullptr;
+                eglDisplay = static_cast<EGLDisplay>(wpe_display_get_egl_display(display_, &displayError));
+                if (displayError)
+                    g_error_free(displayError);
+            }
+            EglCompositor* compositor = eglDisplay != EGL_NO_DISPLAY ? EglCompositor::get(eglDisplay) : nullptr;
+            if (compositor) {
+                GError* importError = nullptr;
+                EGLImage image = static_cast<EGLImage>(wpe_buffer_import_to_egl_image(buffer, &importError));
+                if (image) {
+                    std::vector<guint8> pixels;
+                    if (compositor->compose(image, width, height, pixels))
+                        usedGpu = blitToPixmap(pixels.data(), static_cast<guint>(width) * 4u, width, height, nullptr, 0);
+                } else if (importError && std::getenv("WB_DEBUG")) {
+                    std::fprintf(stderr, "gwb: could not import GPU buffer as EGLImage: %s\n", importError->message ? importError->message : "unknown error");
+                }
+                if (importError)
+                    g_error_free(importError);
+            }
+            if (!usedGpu) {
+                GError* pixelError = nullptr;
+                GBytes* imported = wpe_buffer_import_to_pixels(buffer, &pixelError);
+                if (!imported) {
+                    if (error) {
+                        const char* message = pixelError && pixelError->message ? pixelError->message : "Could not import WPE buffer pixels";
+                        g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, message);
+                    }
+                    if (pixelError)
+                        g_error_free(pixelError);
+                    return FALSE;
+                }
+                if (pixelError)
+                    g_error_free(pixelError);
+                gsize size = 0;
+                const guint8* pixels = static_cast<const guint8*>(g_bytes_get_data(imported, &size));
+                // The GBytes is owned by the buffer (transfer none): do not unref it.
+                if (!pixels) {
+                    g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Could not import WPE buffer pixels");
+                    return FALSE;
+                }
+                ok = blitToPixmap(pixels, static_cast<guint>(width) * 4u, width, height, damage, nDamage);
             }
         }
-
-        bool ok = blitToPixmap(pixels, stride, width, height, damage, nDamage);
-        if (imported)
-            g_bytes_unref(imported);
         if (!ok) {
             g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Could not draw the WPE buffer into X11");
             return FALSE;

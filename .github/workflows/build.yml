@@ -6,7 +6,7 @@ name: Build
 #             raw Xlib/cairo frontend; no GTK, no Qt, no WebKitGTK): compile check, core
 #             tests, source tarball for BSD/illumos/Solaris/OpenIndiana and other Unix-like
 #             systems
-#   windows - Windows Server 2022: WebKit WinCairo built from source + Qt 6, browser exe + zip
+#   windows - Windows Server 2022: WebKit WinCairo built from source + native Win32/GDI+ UI, browser exe + zip
 #             Pinned to windows-2022 (Visual Studio 2022 + LLVM 20). windows-latest now
 #             ships Visual Studio 2026, whose MSVC STL 14.52 requires Clang 22 or newer,
 #             while the runner's LLVM is Clang 20 (error STL1000).
@@ -155,7 +155,7 @@ jobs:
           retention-days: 30
 
   windows:
-    name: Windows build (WinCairo + Qt 6)
+    name: Windows build (WinCairo + native Win32 UI)
     needs: select
     if: needs.select.outputs.run_windows == 'true'
     # Visual Studio 2022 + LLVM 20: a compatible pair for upstream WebKit.
@@ -209,12 +209,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Qt 6 and WebKit build tools
+      - name: Install WebKit build tools
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --quiet pywin32 aqtinstall
-          python -m aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O C:/Qt
+          python -m pip install --quiet pywin32
           choco install -y --no-progress gperf || true
           choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build script will use the system Perl"
           if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
@@ -236,7 +235,6 @@ jobs:
           WEBKIT_REPO_URL: https://github.com/WebKit/WebKit.git
           WEBKIT_REF: ${{ github.event.inputs.webkit_ref || 'main' }}
           WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
-          CMAKE_PREFIX_PATH: C:/Qt/6.7.2/msvc2019_64
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-build.log

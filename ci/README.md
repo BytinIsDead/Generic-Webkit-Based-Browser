@@ -57,7 +57,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + X11/cairo/EGL dev packages, build Unix port, run core tests |
 | `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + X11/cairo) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
-| `ci/platforms/windows.sh` | build WebKit WinCairo from source + browser + Windows zip |
+| `ci/platforms/windows.sh` | build WebKit WinCairo from source + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
@@ -65,6 +65,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `.github/workflows/unix.yml` | fast Unix port compile + core tests on `freebuff/**` branches |
 | `.github/workflows/release.yml` | publishes a GitHub Release with the run's artifacts after a green `Build` run for a push to `main` |
 | `.github/workflows/build-webkit-runners.yml` | hosted WebKit-from-source builds (hours) |
+| `.github/workflows/update-webkit-runtime.yml` | daily check of upstream WebKit `main`; rebuilds the Windows WinCairo runtime incrementally and publishes release `gwb-runtime-<sha12>` (only the Windows runtime, never marked latest) |
 
 ## Environment variables
 
@@ -105,6 +106,12 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   next run restores the newest cache by prefix, updates it with git and rebuilds
   incrementally from the files already compiled. A retry that completes a partially cached
   commit saves the finished tree as `-done`, so its progress is persisted.
+* The daily `update-webkit-runtime.yml` workflow shares the same `wincairo-v3-<os>-` cache
+  prefix and the same `ci/platforms/windows.sh` build path. It skips the build when release
+  `gwb-runtime-<sha12>` for the current upstream commit already exists; when upstream moved it
+  updates the cached checkout with git, rebuilds incrementally, repackages the Windows browser
+  with the updated runtime and saves the new `-done` cache entry. Only the Windows runtime is
+  updated by that workflow; the `Release` workflow still publishes normal browser builds.
 * The standalone `build-webkit-runners.yml` workflow uses its own cache prefix
   (`wincairo-plain-v3-...`) because it builds WinCairo without content extensions; it
   must not replace the content-extension-enabled cache used by the browser build.

@@ -56,6 +56,7 @@ struct StartPageData {
     std::string platform = "linux";
     std::map<std::string, std::string> shortcutDisplay; // action -> display text
     std::string extensionSummary;                       // e.g. "2 extensions enabled" (optional)
+    bool lean = false;                                  // omit links to panels this port does not have
 };
 std::string startPageHtml(const StartPageData& data);
 

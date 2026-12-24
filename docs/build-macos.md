@@ -12,7 +12,7 @@ app is a thin native shell over WebKit — no Chromium, no Qt WebEngine, no bund
 
 * macOS 13 (Ventura) or newer. macOS 15.4 or newer is needed for the native
   `WKWebExtension` Manifest V2/V3 extension loader. On older systems the browser's own Manifest V2
-  engine (the same one the Windows/Linux Qt desktop uses) runs the extensions.
+  engine (the shared MV2 core used by the iOS app) runs the extensions.
 * Xcode Command Line Tools (clang, Objective-C++ toolchain, system WebKit framework headers and
   SDK):
 
@@ -69,7 +69,7 @@ links Cocoa, Foundation and WebKit. `desktop/mac/share.mm` provides the native s
 
 ## Command line options
 
-The same Qt desktop options as on Windows are available when you start the binary directly, for example:
+The Qt desktop options are available when you start the binary directly, for example:
 
 ```bash
 "build-cmake/WebKit Browser.app/Contents/MacOS/webkit-browser" --data-dir ~/wb-profile --theme dark
@@ -127,7 +127,7 @@ The CMake build already produces an app bundle. For distribution:
     `<WebKit/WKWebExtension.h>` exists; guarded with `@available(macOS 15.4, *)`).
     `WKWebExtension` accepts both Manifest V2 and V3.
   * Otherwise (or when the host uses the JavaScript bridge): the shared Manifest V2 engine runs
-    the same way as on the Windows Qt desktop — `chrome.*` shim (`resources/js/shim.js`) over the
+    the same way as on the iOS app — `chrome.*` shim (`resources/js/shim.js`) over the
     `window.webkit.messageHandlers.safariExt` message handler and injected content scripts.
 * **Developer extras.** The `developerExtras` engine option is honoured on Unix-like systems
   (WPE WebKit) and Windows (WinCairo). WKWebView has no public API to enable developer extras, so macOS
@@ -135,7 +135,7 @@ The CMake build already produces an app bundle. For distribution:
 
 ## What is verified
 
-The shared C++ core is built and tested on CI; the Windows Qt desktop and the Unix-like WPE +
+The shared C++ core is built and tested on CI; the Unix-like WPE +
 X11/cairo port are built in CI. The Qt UI sources are not compiled on the Linux CI runner anymore.
 Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm` compiled far enough to
 find one fixed error (`WKPreferences.developerExtrasEnabled` is not public API); a complete

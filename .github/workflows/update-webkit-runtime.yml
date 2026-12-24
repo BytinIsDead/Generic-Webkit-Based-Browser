@@ -1,0 +1,199 @@
+name: Update WebKit runtime
+
+# Daily check of upstream WebKit main for the Windows (WinCairo) runtime used by GWB.
+# When upstream has a new commit, the workflow rebuilds WinCairo incrementally from the rolling
+# cache, repackages the native Windows browser with the updated runtime (DLLs + WebKit helper
+# processes) and publishes a runtime release tagged gwb-runtime-<sha12>. Nothing else is rebuilt:
+# Unix, macOS, iOS and Android are not touched. If a release for the current upstream commit
+# already exists, the run stops before building.
+#
+# The workflow can also be started by hand (workflow_dispatch). It never moves the "latest"
+# release of the browser; normal releases are still published by release.yml from Build runs.
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: update-webkit-runtime
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  runtime:
+    name: Daily WinCairo runtime update
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve upstream WebKit revision
+        id: webkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/WebKit/WebKit.git refs/heads/main | awk 'NR==1 { print $1 }')"
+          if [ -z "${sha}" ]; then
+            echo "Could not resolve upstream WebKit main" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "short=${sha:0:12}" >> "${GITHUB_OUTPUT}"
+          echo "Upstream WebKit main is ${sha}"
+
+      - name: Check for an existing runtime release
+        id: existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: gwb-runtime-${{ steps.webkit.outputs.short }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "found=true" >> "${GITHUB_OUTPUT}"
+            echo "Runtime release ${TAG} already exists; nothing to build."
+          else
+            echo "found=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Runtime is already current
+        if: steps.existing.outputs.found == 'true'
+        run: echo "WebKit runtime ${{ steps.webkit.outputs.short }} is already published."
+
+      # Same rolling cache as build.yml: an exact hit means this WebKit commit was already
+      # built; otherwise restore-keys restore the newest cached tree (any commit) and
+      # ci/platforms/windows.sh updates the checkout with git for an incremental rebuild.
+      - name: Restore WebKit WinCairo cache
+        if: steps.existing.outputs.found != 'true'
+        id: webkit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+          restore-keys: |
+            wincairo-v3-${{ runner.os }}-
+
+      - name: Install Python
+        if: steps.existing.outputs.found != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install WebKit build tools
+        if: steps.existing.outputs.found != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pywin32
+          choco install -y --no-progress gperf || true
+          choco install -y --no-progress xampp-81 || echo "::warning::xampp-81 install failed; the build script will use the system Perl"
+          if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            choco install -y --no-progress llvm || true
+          fi
+          git config --global core.autocrlf input
+
+      - name: Build WinCairo runtime and Windows package
+        id: runtime_build
+        if: steps.existing.outputs.found != 'true'
+        shell: bash
+        env:
+          SRC: ${{ github.workspace }}
+          WORKDIR: ${{ github.workspace }}/build-ci
+          ARTIFACTS: ${{ github.workspace }}/artifacts/windows
+          RUN_ID: ${{ github.run_id }}
+          BUILD_TYPE: Release
+          WEBKIT_SRC: C:/webkit-src
+          WEBKIT_BUILD_DIR: C:/webkit-src/WebKitBuild/Release
+          WEBKIT_REPO_URL: https://github.com/WebKit/WebKit.git
+          WEBKIT_REF: main
+          WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
+        run: |
+          set +e
+          bash ci/platforms/windows.sh 2>&1 | tee windows-runtime-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh windows-runtime-build.log 40
+            exit "${code}"
+          fi
+
+      - name: Upload runtime package
+        if: success() && steps.existing.outputs.found != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwb-runtime-windows-${{ steps.webkit.outputs.short }}-${{ github.run_id }}
+          path: artifacts/windows/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure() && steps.existing.outputs.found != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-runtime-build-log-${{ github.run_id }}
+          path: windows-runtime-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save WinCairo cache (partial)
+        if: failure() && steps.runtime_build.outcome == 'failure' && steps.existing.outputs.found != 'true' && steps.webkit-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
+
+      - name: Save WinCairo cache (completed)
+        if: success() && steps.existing.outputs.found != 'true' && steps.webkit-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\webkit-src
+            !C:\webkit-src\WebKitBuild
+            C:\webkit-src\WebKitBuild\Release
+          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+
+      - name: Publish WebKit runtime release
+        if: success() && steps.existing.outputs.found != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: gwb-runtime-${{ steps.webkit.outputs.short }}
+          SHA: ${{ steps.webkit.outputs.sha }}
+          SHORT: ${{ steps.webkit.outputs.short }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p runtime-files
+          while IFS= read -r -d '' file; do
+            cp "${file}" runtime-files/
+          done < <(find artifacts/windows -type f -print0)
+          ls -lh runtime-files
+          [ -n "$(ls -A runtime-files)" ] || { echo "No runtime package found" >&2; exit 1; }
+          cat > release-notes.md <<EOF
+          Daily WebKit runtime update for the Windows browser.
+
+          - Upstream WebKit: [\`${SHORT}\`](${SERVER}/${REPO}/commit/${SHA}) (WinCairo, built from \`main\`)
+          - Workflow run: [#${RUN_ID}](${SERVER}/${REPO}/actions/runs/${RUN_ID})
+          - GPU acceleration: WinCairo GPU process and accelerated compositing (ANGLE / Direct3D 11) enabled by default
+
+          The zip contains the native Win32/GDI+ GWB browser packaged with the updated WebKit runtime (DLLs and helper processes, no debug symbols or test tools). Only the Windows runtime is updated; other platforms and browser releases are not changed by this workflow.
+          EOF
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" runtime-files/* --clobber
+          else
+            gh release create "${TAG}" runtime-files/* --title "WebKit runtime ${SHORT}" --notes-file release-notes.md --latest=false
+          fi

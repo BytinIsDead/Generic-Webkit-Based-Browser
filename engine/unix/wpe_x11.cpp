@@ -3,16 +3,22 @@
 //   WpeX11Display  (WPEDisplay)  - X11 connection and EGLDisplay, creates views and toplevels
 //   WpeX11Toplevel (WPEToplevel) - size/state tracking; the browser window belongs to the frontend
 //   WpeX11View     (WPEView)     - forwards rendered WPEBuffer frames to the engine's callback
-// WebKit renders in its own web process and hands over shared-memory buffers because the display
-// exposes no DRM device. Input events are built and sent by engine/unix/engine_wpe.cpp.
+// WebKit renders in its own web process. When a DRM device is found (the GPU behind the EGL
+// display) the display exposes it through WPEDisplayClass::get_drm_device, so WebKit allocates
+// GPU buffers and hands over DMA-BUF frames. Without a DRM device WebKit uses shared-memory
+// buffers. Input events are built and sent by engine/unix/engine_wpe.cpp.
 #ifndef _WIN32
 #ifndef __APPLE__
 
 #include "wpe_x11.h"
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 GType wpe_x11_view_get_type(void);
 GType wpe_x11_toplevel_get_type(void);
@@ -26,6 +32,8 @@ struct _WpeX11Display {
     WPEDisplay parent;
     Display* xdisplay;
     EGLDisplay egl_display;
+    WPEDRMDevice* drm_device;
+    gboolean drm_checked;
 };
 typedef struct _WpeX11DisplayClass WpeX11DisplayClass;
 struct _WpeX11DisplayClass {
@@ -59,6 +67,56 @@ static void wpe_x11_display_set_property(GObject* object, guint prop_id, const G
     }
 }
 
+// Finds the DRM device that backs the EGL display. Prefer the device reported by EGL
+// (EGL_EXT_device_query); if the EGL implementation cannot report it, fall back to the first
+// usable DRM render node.
+static WPEDRMDevice* wpe_x11_find_drm_device(EGLDisplay egl_display)
+{
+    const char* extensions = eglQueryString(egl_display, EGL_EXTENSIONS);
+    if (extensions && std::strstr(extensions, "EGL_EXT_device_query") && std::strstr(extensions, "EGL_EXT_device_enumeration")) {
+        auto queryDisplayAttrib = reinterpret_cast<PFNEGLQUERYDISPLAYATTRIBEXTPROC>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
+        auto queryDeviceString = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(eglGetProcAddress("eglQueryDeviceStringEXT"));
+        if (queryDisplayAttrib && queryDeviceString) {
+            EGLAttrib device_value = 0;
+            if (queryDisplayAttrib(egl_display, EGL_DEVICE_EXT, &device_value) && device_value) {
+                auto device = reinterpret_cast<EGLDeviceEXT>(device_value);
+                const char* primary = queryDeviceString(device, EGL_DRM_DEVICE_FILE_EXT);
+                const char* render = queryDeviceString(device, EGL_DRM_RENDER_NODE_FILE_EXT);
+                if (primary || render) {
+                    if (WPEDRMDevice* drm = wpe_drm_device_new(primary, render))
+                        return drm;
+                }
+            }
+        }
+    }
+    for (int index = 128; index < 136; ++index) {
+        char path[64];
+        std::snprintf(path, sizeof(path), "/dev/dri/renderD%d", index);
+        if (access(path, R_OK | W_OK) != 0)
+            continue;
+        if (WPEDRMDevice* drm = wpe_drm_device_new(nullptr, path))
+            return drm;
+    }
+    return nullptr;
+}
+
+static void wpe_x11_display_ensure_drm_device(WpeX11Display* self)
+{
+    if (self->drm_checked)
+        return;
+    self->drm_checked = TRUE;
+    if (self->egl_display == EGL_NO_DISPLAY)
+        return;
+    self->drm_device = wpe_x11_find_drm_device(self->egl_display);
+    if (self->drm_device) {
+        const char* primary = wpe_drm_device_get_primary_node(self->drm_device);
+        const char* render = wpe_drm_device_get_render_node(self->drm_device);
+        std::fprintf(stderr, "gwb: WebKit GPU buffer sharing enabled (%s%s%s)\n", primary ? primary : "", primary && render ? ", " : "", render ? render : "DRM device");
+    } else {
+        std::fprintf(stderr, "gwb: no DRM device found; WebKit uses shared-memory frames (no GPU buffer sharing)\n");
+    }
+}
+
 static gboolean wpe_x11_display_connect(WPEDisplay* display, GError** error)
 {
     WpeX11Display* self = WPE_X11_DISPLAY(display);
@@ -79,7 +137,15 @@ static gboolean wpe_x11_display_connect(WPEDisplay* display, GError** error)
         self->egl_display = EGL_NO_DISPLAY;
         return FALSE;
     }
+    wpe_x11_display_ensure_drm_device(self);
     return TRUE;
+}
+
+static WPEDRMDevice* wpe_x11_display_get_drm_device(WPEDisplay* display)
+{
+    WpeX11Display* self = WPE_X11_DISPLAY(display);
+    wpe_x11_display_ensure_drm_device(self);
+    return self->drm_device;
 }
 
 static gpointer wpe_x11_display_get_egl_display(WPEDisplay* display, GError** error)
@@ -103,10 +169,18 @@ static WPEToplevel* wpe_x11_display_create_toplevel(WPEDisplay* display, guint m
     return WPE_TOPLEVEL(g_object_new(wpe_x11_toplevel_get_type(), "display", display, "max-views", max_views, nullptr));
 }
 
+static void wpe_x11_display_dispose(GObject* object)
+{
+    WpeX11Display* self = WPE_X11_DISPLAY(object);
+    g_clear_pointer(&self->drm_device, wpe_drm_device_unref);
+    G_OBJECT_CLASS(wpe_x11_display_parent_class)->dispose(object);
+}
+
 static void wpe_x11_display_class_init(WpeX11DisplayClass* klass)
 {
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
     object_class->set_property = wpe_x11_display_set_property;
+    object_class->dispose = wpe_x11_display_dispose;
 
     g_object_class_install_property(object_class, DISPLAY_PROP_XDISPLAY,
         g_param_spec_pointer("xdisplay", nullptr, nullptr,
@@ -114,6 +188,7 @@ static void wpe_x11_display_class_init(WpeX11DisplayClass* klass)
 
     WPEDisplayClass* display_class = WPE_DISPLAY_CLASS(klass);
     display_class->connect = wpe_x11_display_connect;
+    display_class->get_drm_device = wpe_x11_display_get_drm_device;
     display_class->get_egl_display = wpe_x11_display_get_egl_display;
     display_class->create_view = wpe_x11_display_create_view;
     display_class->create_toplevel = wpe_x11_display_create_toplevel;
@@ -123,6 +198,8 @@ static void wpe_x11_display_init(WpeX11Display* self)
 {
     self->xdisplay = nullptr;
     self->egl_display = EGL_NO_DISPLAY;
+    self->drm_device = nullptr;
+    self->drm_checked = FALSE;
 }
 
 // ---------------------------------------------------------------------------------------------

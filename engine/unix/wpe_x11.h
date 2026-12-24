@@ -1,6 +1,8 @@
 // Custom WPEPlatform display backend for plain X11 (Xlib), used by the Unix-like port.
-// It replaces WPEPlatformGTK and GTK entirely: no GTK, no Qt. Web content arrives as WPEBufferSHM frames and
-// input is delivered as WPEEvent objects built from X11 events by engine/unix/engine_wpe.cpp.
+// It replaces WPEPlatformGTK and GTK entirely: no GTK, no Qt. The display exposes the DRM device behind
+// the EGL display so WPE WebKit renders with the GPU and hands over DMA-BUF buffers; without a DRM device
+// WebKit falls back to WPEBufferSHM frames. Input is delivered as WPEEvent objects built from X11 events
+// by engine/unix/engine_wpe.cpp.
 #pragma once
 
 #include <wpe/wpe-platform.h>

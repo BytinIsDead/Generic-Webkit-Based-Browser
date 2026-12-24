@@ -8,7 +8,8 @@ project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
 #       WPE WebKit 2.54 (wpe-webkit-2.0 + wpe-platform-2.0) with a small in-tree WPEPlatform
 #       X11 backend (engine/unix/wpe_x11.cpp) and a raw Xlib + cairo window — no GTK, no Qt,
 #       no WebKitGTK, no WPEPlatformGTK.
-#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + Qt 6
+#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + native Win32/GDI+
+#             frontend (no Qt)
 #   macOS   : WKWebView (system WebKit, AppKit) + Qt 6
 #   iOS     : WKWebView + WKWebExtension (Swift, Xcode project)
 #   Android : WPE WebKit through WPEView (Gradle project)
@@ -114,6 +115,9 @@ if(WIN32)
     target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
     target_include_directories(browser_engine PRIVATE "${WEBKIT_WINCAIRO_INCLUDE_DIR}")
     target_compile_definitions(browser_engine PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(browser_engine PRIVATE /utf-8)
+    endif()
     target_link_libraries(browser_engine PUBLIC
         browser_core
         "${WEBKIT_WINCAIRO_WEBKIT2_LIBRARY}"
@@ -145,6 +149,7 @@ else()
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
     pkg_check_modules(CAIROX11 REQUIRED IMPORTED_TARGET cairo-xlib)
     pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+    pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
     pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 
     set(WB_ENGINE_SOURCES
@@ -159,7 +164,8 @@ else()
         PkgConfig::WPEWEBKIT
         PkgConfig::WPEPLATFORM
         PkgConfig::X11
-        PkgConfig::EGL)
+        PkgConfig::EGL
+        PkgConfig::GLESV2)
 
     # Size/RAM/CPU optimizations: size-optimized code, one section per function/data so the linker
     # drops unused code (core is static and only a subset is used), optional LTO.
@@ -174,13 +180,30 @@ endif()
 # ------------------------------------------------------------------------------------------------
 # Application
 # ------------------------------------------------------------------------------------------------
-if(WIN32 OR APPLE)
-    # Desktop Qt 6 frontend (kept for Windows and macOS only).
-    find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
-    if(WIN32)
-        # QtSql lets the desktop host write imported Firefox cookies into the WinCairo cookie database.
-        find_package(Qt6 6.2 REQUIRED COMPONENTS Sql)
+if(WIN32)
+    # Native Windows frontend: Win32 + GDI+ (no Qt). The browser chrome (tabs in the title bar,
+    # toolbar, panels, dialogs) is drawn on the parent HWND; the page is an embedded WinCairo
+    # WKView and one native EDIT control handles the address bar, settings fields and prompts.
+    file(GLOB WB_WINDOWS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/windows/src/*.cpp")
+
+    add_executable(webkit-browser WIN32 ${WB_WINDOWS_SOURCES})
+    target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/windows/src")
+    target_link_libraries(webkit-browser PRIVATE
+        browser_core
+        browser_engine
+        gdiplus winhttp comctl32 shell32 ole32 user32 gdi32)
+    target_compile_definitions(webkit-browser PRIVATE
+        WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources"
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        # Size-optimized release build; drop unused functions and data at link time.
+        target_compile_options(webkit-browser PRIVATE /utf-8 /O1 /Gy /Gw)
+        target_link_options(webkit-browser PRIVATE /OPT:REF /OPT:ICF)
+        set_property(TARGET webkit-browser PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
+elseif(APPLE)
+    # Desktop Qt 6 frontend (macOS only; Windows uses the native Win32/GDI+ frontend above).
+    find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 
     file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
 
@@ -190,23 +213,16 @@ if(WIN32 OR APPLE)
     target_compile_definitions(webkit-browser PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
 
-    if(WIN32)
-        target_link_libraries(webkit-browser PRIVATE Qt6::Sql)
-        set_target_properties(webkit-browser PROPERTIES WIN32_EXECUTABLE TRUE)
-    endif()
-
-    if(APPLE)
-        target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
-        set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        set_target_properties(webkit-browser PROPERTIES
-            MACOSX_BUNDLE TRUE
-            MACOSX_BUNDLE_BUNDLE_NAME "GWB"
-            MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
-            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-            MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
-            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
-    endif()
+    target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
+    set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_target_properties(webkit-browser PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_BUNDLE_NAME "GWB"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
 else()
     # Lean Unix-like frontend: raw Xlib + cairo Firefox-style window, WPE WebKit pages, no Qt,
     # no GTK. The browser chrome (tabs in the title bar, toolbar, menus, dialogs) is drawn with
@@ -249,7 +265,8 @@ elseif(APPLE)
     install(TARGETS webkit-browser BUNDLE DESTINATION ".")
 elseif(WIN32)
     install(TARGETS webkit-browser RUNTIME DESTINATION ".")
-    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/" DESTINATION "resources")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/resources/content-blocker.json" DESTINATION "resources")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/filters/" DESTINATION "resources/filters" PATTERN "*.md" EXCLUDE)
 endif()
 
 # ------------------------------------------------------------------------------------------------

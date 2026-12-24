@@ -214,9 +214,11 @@ h2 { font-size: 21px; letter-spacing: -0.01em; margin: 0 0 16px 2px; font-weight
     };
     html += "<div class=\"bar\">";
     html += link("history", "History", "showHistory");
-    html += link("bookmarks", "Bookmarks", "showBookmarks");
-    html += link("reading-list", "Reading List", "showReadingList");
-    html += link("downloads", "Downloads", "showDownloads");
+    if (!data.lean) {
+        html += link("bookmarks", "Bookmarks", "showBookmarks");
+        html += link("reading-list", "Reading List", "showReadingList");
+        html += link("downloads", "Downloads", "showDownloads");
+    }
     html += link("settings", "Settings", "preferences");
     html += link("private-tab", "New Private Tab", "newPrivateTab");
     html += "</div>";

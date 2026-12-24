@@ -2,8 +2,10 @@
 
 On Windows the browser uses the **WebKit Windows port (WinCairo)** — the same WebKit engine as
 the other platforms, built from source from the official WebKit repository. There is **no
-Chromium/Blink fallback**: the Qt 6 Widgets chrome embeds a WinCairo `WKView` into its window
-through `engine/windows/engine_wincairo.cpp` (WebKit C API).
+Chromium/Blink fallback** and **no Qt**: the native Win32 + GDI+ frontend
+(`windows/src/main.cpp`) embeds a WinCairo `WKView` into its own `HWND` through
+`engine/windows/engine_wincairo.cpp` (WebKit C API). Pages are rendered with GPU acceleration
+by WinCairo's GPU process (ANGLE on Direct3D 11).
 
 The work happens in two stages:
 
@@ -155,39 +157,38 @@ executable when packaging. Older trees used `lib64`/`bin64`; both layout variant
 
 Prerequisites for this stage:
 
+* Visual Studio 2022 with the **Desktop development with C++** workload (MSVC compiler and
+  Windows SDK).
 * CMake ≥ 3.21 (in `PATH`), Python 3 (in `PATH`, for `tools/embed_scripts.py`).
-* Qt 6 for MSVC 64-bit, e.g. installed with the Qt Online Installer to
-  `C:\Qt\6.7.2\msvc2019_64` (Qt 6.2+; the open-source `qtbase` with Widgets is enough).
+* **No Qt** is needed. The Windows target is a native Win32 + GDI+ application; it links
+  Windows system libraries only (`gdiplus`, `winhttp`, `comctl32`, `shell32`, `ole32`, `user32`,
+  `gdi32`) and uses the static MSVC runtime.
 
 From the repository root in PowerShell:
 
 ```powershell
-.\scripts\build-windows.ps1 `
-    -WebKitBuildDir C:\WebKit\WebKitBuild\Release `
-    -Qt6Dir C:\Qt\6.7.2\msvc2019_64
+.\scripts\build-windows.ps1 -WebKitBuildDir C:\WebKit\WebKitBuild\Release
 ```
 
 The script:
 
 1. checks that `WebKit\Headers\WebKit\WKBase.h` (or `include\WebKit\WKBase.h`) and
    `WebKit2.lib` exist under `-WebKitBuildDir`;
-2. runs `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DWEBKIT_WINCAIRO_INCLUDE_DIR=... -DWEBKIT_WINCAIRO_LIBRARY_DIR=... -DCMAKE_PREFIX_PATH=<Qt6Dir>`;
+2. runs `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DWEBKIT_WINCAIRO_ROOT=... -DWEBKIT_WINCAIRO_INCLUDE_DIR=... -DWEBKIT_WINCAIRO_LIBRARY_DIR=...` (picking the default MSVC toolchain);
 3. runs `cmake --build build-cmake --config Release`;
-4. copies the WinCairo runtime files from `bin` (or `bin64` on older trees) next to `webkit-browser.exe`.
+4. copies the WinCairo runtime files (`.dll`, `.exe`, `.dat`, `.pak`, without `.pdb`) from `bin` (or `bin64` on older trees) next to `webkit-browser.exe`.
 
-The result is `build-cmake\Release\webkit-browser.exe`. Run `windeployqt --release
-build-cmake\Release\webkit-browser.exe` once to copy the Qt DLLs and `platforms\qwindows.dll`
-next to the executable, or keep Qt's `bin` folder on `PATH`. The WinCairo `bin` files must be
-next to the exe or on `PATH`. The CI package (`ci/platforms/windows.sh`) does all of this
-automatically.
+The result is `build-cmake\Release\webkit-browser.exe`. No Qt deployment step is needed. The
+WinCairo `bin` files must be next to the exe or on `PATH`. The CI package
+(`ci/platforms/windows.sh`) does all of this automatically and additionally strips debug symbols,
+import libraries and WebKit's own test/developer tools.
 
-Equivalent manual commands:
+Equivalent manual commands (from an x64 Native Tools Command Prompt for VS 2022):
 
 ```bat
 cmake -S . -B build-cmake -A x64 ^
   -DCMAKE_BUILD_TYPE=Release ^
-  -DWEBKIT_WINCAIRO_ROOT=C:\WebKit\WebKitBuild\Release ^
-  -DCMAKE_PREFIX_PATH=C:\Qt\6.7.2\msvc2019_64
+  -DWEBKIT_WINCAIRO_ROOT=C:\WebKit\WebKitBuild\Release
 cmake --build build-cmake --config Release
 ```
 
@@ -198,7 +199,6 @@ CMake variables:
 | `WEBKIT_WINCAIRO_ROOT` | WinCairo build output directory (`WebKit\Headers\WebKit` or `include\WebKit`, and `lib\WebKit2.lib`; older trees use `lib64` and `bin64`). |
 | `WEBKIT_WINCAIRO_INCLUDE_DIR` | Directory that contains the `WebKit` header folder (overrides detection). |
 | `WEBKIT_WINCAIRO_LIBRARY_DIR` | Directory that contains `WebKit2.lib` (overrides detection). |
-| `CMAKE_PREFIX_PATH` / `Qt6_DIR` | Qt 6 installation prefix. |
 | `WB_ENABLE_ASAN` | Builds with AddressSanitizer (MSVC: not supported by this flag; use GCC/Clang on other platforms). |
 
 If CMake reports `WebKit WinCairo was not found`, the paths above are wrong: point
@@ -213,22 +213,61 @@ executable):
 
 ```powershell
 .\build-cmake\Release\webkit-browser.exe
+.\build-cmake\Release\webkit-browser.exe https://example.com
 ```
 
-Command line flags are the same as on Linux: `--data-dir <dir>`, `--theme light|dark`,
-`--private`, `--install-extension <folder>`, `--screenshot <file>`, `--exit-after <ms>`, and URLs
-or search text as positional arguments (see `docs/build-linux.md`).
+The native Windows frontend accepts one optional positional argument (a URL or search text); it
+starts with the start page when no argument is given. The lean Windows frontend keeps the feature
+set small: tabs, private tabs, navigation/address/search, start page with Top Sites, history,
+settings (search engine, homepage, custom user agent, JavaScript, popup blocking, cross-site
+tracking, Shield), GWB Shield with native WebKit content filters and filter-list downloads,
+downloads to `%USERPROFILE%\Downloads`, JavaScript dialogs, popup blocking, crash auto-reload and
+session restore. It omits the MV2 extension host, bookmarks/reading-list UI, Find, Reader,
+autofill, Firefox cookie import and share, like the lean Unix frontend.
+
+Data is stored under `%LOCALAPPDATA%\GWB` (settings, history, session, filter lists, WebKit data
+and content-filter cache). The frontend looks for `resources\` next to the executable, its parent
+folder or the repository root.
+
+## GPU acceleration
+
+WinCairo is built with WebKit's GPU acceleration enabled by upstream defaults
+(`Source/cmake/OptionsWin.cmake`): `ENABLE_GPU_PROCESS=ON`, `USE_ANGLE=ON`,
+`USE_ANGLE_EGL=ON`, `USE_GRAPHICS_LAYER_TEXTURE_MAPPER=ON` and WebGL. No extra CMake flags are
+needed in `ci/platforms/windows.sh` or `scripts/build-windows.ps1`.
+
+* Web content is rendered and composited in `WebKitGPUProcess.exe` using ANGLE on Direct3D 11,
+  and frames are presented in the browser window through the texture mapper / GPU process path
+  instead of CPU-only rendering. The package must keep `WebKitGPUProcess.exe` and the ANGLE
+  DLLs (`libEGL.dll`, `libGLESv2.dll`) next to the browser; the CI packaging does.
+* WebKit selects software rendering automatically when no usable Direct3D device is present
+  (for example in a VM or Remote Desktop session).
+* The native frontend draws its own chrome (tabs, toolbar, overlays) with GDI+ and does not
+  block the message loop while WebKit renders; GPU compositing removes the slow CPU path that
+  made the start page and scrolling stutter on Windows.
+
+## Daily WebKit runtime update
+
+`.github/workflows/update-webkit-runtime.yml` runs every day at 04:23 UTC (and on manual
+dispatch). It resolves the current upstream `WebKit/WebKit.git` `main` commit, checks whether a
+release tagged `gwb-runtime-<sha12>` already exists, and stops when the runtime is current.
+Otherwise it restores the same rolling WinCairo cache as the Build workflow, rebuilds WinCairo
+incrementally with `ci/platforms/windows.sh`, repackages the native Windows browser with the
+updated runtime, saves the cache as `wincairo-v3-<os>-<sha>-done` and publishes release
+`gwb-runtime-<sha12>` (not marked latest) with the runtime zip. Only the Windows runtime is
+updated; other platforms and normal browser releases are not changed.
 
 ## Windows engine notes
 
 * **Embedding.** `WKViewCreate` creates the WebKit view in a hidden owner window; it is then
-  reparented into the HWND of the Qt `WebViewHost` widget. Resize and visibility follow the Qt
-  widget through `WKViewSetFrame` / `ShowWindow`.
+  reparented into the content-area `HWND` of the native Win32 frontend. Resize and visibility
+  follow the content area through `WKViewSetFrame` / `ShowWindow`.
 * **Policies, dialogs, downloads.** Navigation policy goes through the navigation client to the
   shared `onNavigationPolicy` callback (pop-ups are blocked unless there is a user gesture; new
-  windows become tabs). JavaScript dialogs use `onScriptDialog` (native task dialogs / message
-  boxes). Downloads are created from the navigation response and saved through
-  `onDownloadRequested` with progress from the download client.
+  windows become tabs). JavaScript dialogs use `onScriptDialog` (native message boxes owned by
+  the browser window, run as a nested loop so WebKit gets its answer synchronously). Downloads
+  are created from the navigation response and saved through `onDownloadRequested` to
+  `%USERPROFILE%\Downloads` with progress from the download client.
 * **Custom schemes.** The WinCairo C API has no `WKURLSchemeHandler`. `safari-start://` and
   `safari-ext://` URLs are resolved through the engine's `onSchemeRequest` callback and loaded
   with `WKPageLoadHTMLString` (generated pages) or as files for real extension resources. A page
@@ -240,24 +279,25 @@ or search text as positional arguments (see `docs/build-linux.md`).
   `WKUserContentControllerAddUserContentFilter`. The first navigation waits for the compile.
   If the WebKit build has no content extensions the compile fails and the CSS fallback from
   `resources/content-blocker.json` is still injected.
-* **Cookies and Firefox import.** All persistent engines share one `WKWebsiteDataStore` per
-  profile directory whose cookie storage is `<profile>/webkit-data/cookies.sqlite`. File › Import
-  Cookies from Firefox… writes the imported cookies into that SQLite database with QtSql
-  (WebKit curl CookieJarDB schema v2, expiry in milliseconds, session cookies stored as
-  `session = 1` and removed by WebKit when the database next opens). The Windows build links
-  `Qt6::Sql` for this.
-* **Manifest V2 extensions.** WinCairo has no `WKWebExtension`. The browser's own Manifest V2
-  engine runs on Windows exactly as on Linux: manifest parsing in the shared core, `chrome.*`
-  shim (`resources/js/shim.js`) over the `safariExt` script-message handler, background pages
-  hosted in hidden views, and content scripts injected as user scripts.
-* **Share.** The share button copies a share summary to the clipboard on Windows.
+* **Cookies.** All persistent engines share one `WKWebsiteDataStore` per profile directory
+  whose cookie storage is `<profile>/webkit-data/cookies.sqlite` (WebKit curl CookieJarDB
+  schema v2). The shared cookie reader in `core/src/cookies.cpp` and the Firefox cookie import
+  dialog (QtSql) are only used by the macOS Qt desktop app; the lean native Windows frontend
+  does not include the import dialog.
+* **Manifest V2 extensions.** WinCairo has no `WKWebExtension`. The shared core has the
+  browser's own Manifest V2 engine, but the lean native Windows frontend does not include the
+extension host (same as the lean Unix frontend). The macOS Qt desktop app still hosts MV2
+  extensions.
 
 ## What is verified
 
-The shared C++ core, the Qt UI, and the CMake project are built and tested on Linux.
-The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from source
-with `ENABLE_CONTENT_EXTENSIONS=ON`, compiles and links `engine/windows/engine_wincairo.cpp`
-against the WinCairo C API, deploys Qt with `windeployqt` and uploads
-`webkit-browser-windows-<run-id>.zip`. The content-extension compile and the cookie import
-have not been run interactively on Windows in this sandbox; run the browser on a Windows
+The shared C++ core, the Unix frontend and the CMake project are built and tested on Linux.
+The native Windows frontend (`windows/src/main.cpp`, `windows/src/shield.cpp`) and the shared
+core sources were also compile- and link-checked locally with MinGW-w64 against stubbed engine
+symbols. The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from
+source with `ENABLE_CONTENT_EXTENSIONS=ON`, compiles and links the native Win32/GDI+ frontend
+and `engine/windows/engine_wincairo.cpp` against the WinCairo C API with MSVC, strips debug
+symbols/import libraries/test tools from the package and uploads
+`webkit-browser-windows-<run-id>.zip`. The GUI has not been run on Windows in this sandbox:
+verify the window, GPU rendering, dialogs, Shield and downloads locally on a Windows 10/11
 machine and report any issues.

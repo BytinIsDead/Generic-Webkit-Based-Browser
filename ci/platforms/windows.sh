@@ -266,7 +266,7 @@ else
 
         echo "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- incremental when a previous build tree exists, a cold build can take hours"
         (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
-        # The browser links against Qt's MSVC libraries; let CMake pick the default MSVC compiler.
+        # The browser is built with CMake; let CMake pick the default MSVC compiler.
         unset CC CXX
         mkdir -p "${WEBKIT_BUILD_DIR}" 2>/dev/null || true
         printf '%s\n' "${BUILD_ID}" > "${BUILD_MARKER}" 2>/dev/null || true
@@ -327,24 +327,21 @@ cp -f "${BIN}" "${PKG}/bin/"
 if [[ -d "${WEBKIT_BIN_DIR}" ]]; then
     cp -a "${WEBKIT_BIN_DIR}/." "${PKG}/bin/"
 fi
-# Qt runtime DLLs and platform plugin (windeployqt from the Qt used for the build).
-WINDEPLOYQT=""
-for qt_path in ${CMAKE_PREFIX_PATH:-} C:/Qt/6.7.2/msvc2019_64; do
-    for cand in "${qt_path}/bin/windeployqt.exe" "${qt_path}/bin/windeployqt" "/c/${qt_path#C:/}/bin/windeployqt.exe"; do
-        if [[ -f "${cand}" ]]; then
-            WINDEPLOYQT="${cand}"
-            break 2
-        fi
-    done
-done
-if [[ -n "${WINDEPLOYQT}" ]]; then
-    echo "[windows] running windeployqt"
-    PKG_BIN_WIN="$(cygpath -w "${PKG}/bin/webkit-browser.exe" 2>/dev/null || echo "${PKG}/bin/webkit-browser.exe")"
-    "${WINDEPLOYQT}" --release --no-translations "${PKG_BIN_WIN}" || echo "[windows] warning: windeployqt failed; add Qt's bin folder to PATH to run"
-else
-    echo "[windows] warning: windeployqt not found; add Qt's bin folder to PATH to run"
+# Strip debug symbols, import libraries and WebKit's own test/developer tools: the package only
+# needs the browser exe, the WinCairo runtime DLLs/helper processes and ICU data.
+find "${PKG}/bin" -type f \( -name '*.pdb' -o -name '*.lib' -o -name '*.exp' -o -name '*.ilk' \) -delete
+find "${PKG}/bin" -maxdepth 1 -type f \( -iname 'MiniBrowser*' -o -iname 'TestWebKitAPI*' -o -iname 'WebKitTestRunner*' \
+    -o -iname 'DumpRenderTree*' -o -iname 'WebKitWebDriver*' -o -iname 'jsc*' \) -delete
+# Only the runtime resources the native frontend reads: the built-in content blocker rules and
+# the bundled filter lists. Extensions and the old Qt desktop resources are not shipped.
+if [[ -f "${SRC}/resources/content-blocker.json" ]]; then
+    mkdir -p "${PKG}/resources/filters"
+    cp -f "${SRC}/resources/content-blocker.json" "${PKG}/resources/"
+    if [[ -d "${SRC}/resources/filters" ]]; then
+        cp -a "${SRC}/resources/filters/." "${PKG}/resources/filters/"
+        find "${PKG}/resources/filters" -type f -name '*.md' -delete
+    fi
 fi
-[[ -d "${SRC}/resources" ]] && cp -r "${SRC}/resources" "${PKG}/"
 printf '%s\n' "${RUN_ID:-}" > "${PKG}/RUN_ID"
 ZIP_BASE="webkit-browser-windows-${RUN_ID:-local}"
 if command -v zip >/dev/null 2>&1; then

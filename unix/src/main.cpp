@@ -989,6 +989,7 @@ private:
         data.privateMode = tab.privateMode;
         data.searchEngine = shield_.settings.searchEngine;
         data.platform = "unix";
+        data.lean = true;
         if (!tab.privateMode)
             data.topSites = history_.topSites(12);
         data.shortcutDisplay["newTab"] = "Ctrl+T";
