@@ -1,4 +1,4 @@
-// GWB Shield for the Unix-like (WPE WebKit + GTK4) port: settings, native content blocker
+// GWB Shield for the Unix-like (WPE WebKit + X11/cairo) port: settings, native content blocker
 // rules and filter-list downloads. Uses only the shared core plus libsoup 3 for downloads.
 #pragma once
 

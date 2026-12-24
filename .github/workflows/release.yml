@@ -130,11 +130,11 @@ jobs:
 
           ## Downloads
 
-          - **Unix-like (FreeBSD, OpenBSD, NetBSD, illumos/Solaris/OpenIndiana, other Unix)** — \`webkit-browser-unix-*.tar.gz\` (source package: WPE WebKit 2.54 + WPEPlatformGTK + native GTK4 window, no Qt, no WebKitGTK; see \`docs/build-unix.md\`)
+          - **Unix-like (FreeBSD, OpenBSD, NetBSD, illumos/Solaris/OpenIndiana, other Unix)** — \`webkit-browser-unix-*.tar.gz\` (source package: WPE WebKit 2.54 + in-tree WPEPlatform X11 backend + raw Xlib/cairo window, no GTK, no Qt, no WebKitGTK; see \`docs/build-unix.md\`)
           - **Windows** — \`webkit-browser-windows-*.zip\` (WinCairo + Qt 6 desktop browser)
           - **Android** — \`webkit-browser-android-debug.apk\` (debug APK, WPEView)
 
-          The release assets are the same artifacts uploaded by this build run. Core tests passed in its Unix job (WPE WebKit + GTK4 compile check) before this release was created.
+          The release assets are the same artifacts uploaded by this build run. Core tests passed in its Unix job (WPE WebKit + X11 + cairo compile check) before this release was created.
           EOF
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
               gh release upload "$RELEASE_TAG" release-files/* --clobber

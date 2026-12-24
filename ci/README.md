@@ -1,6 +1,6 @@
 # CI: GitHub-hosted builds (plus optional SSH + `screen` hosts)
 
-`.github/workflows/build.yml` builds the active Unix-like (WPE WebKit 2.54 + GTK4, compiled in a
+`.github/workflows/build.yml` builds the active Unix-like (WPE WebKit 2.54 + Xlib/cairo, compiled in a
 Debian sid container), Windows and Android targets directly on GitHub-hosted runners (the macOS
 and iOS jobs are temporarily disabled). `.github/workflows/unix.yml` runs the same Unix compile
 check on `freebuff/**` feature branches. No SSH
@@ -54,8 +54,8 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/scripts/trigger.sh` | convenience one-shot: remote-build + poll + fetch |
 | `ci/scripts/list-screens.sh` | list `webkit-build*` screen sessions on a host |
 | `ci/scripts/attach.sh` | attach to a screen session or `tail -f` its remote log |
-| `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + GTK4, build pinned WPEPlatformGTK, build Unix port, run core tests |
-| `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + GTK4) + tests + Unix source tarball |
+| `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + X11/cairo/EGL dev packages, build Unix port, run core tests |
+| `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + X11/cairo) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
 | `ci/platforms/windows.sh` | build WebKit WinCairo from source + browser + Windows zip |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |

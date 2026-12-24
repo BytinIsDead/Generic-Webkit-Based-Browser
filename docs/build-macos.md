@@ -136,7 +136,7 @@ The CMake build already produces an app bundle. For distribution:
 ## What is verified
 
 The shared C++ core is built and tested on CI; the Windows Qt desktop and the Unix-like WPE +
-GTK4 port are built in CI. The Qt UI sources are not compiled on the Linux CI runner anymore.
+X11/cairo port are built in CI. The Qt UI sources are not compiled on the Linux CI runner anymore.
 Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm` compiled far enough to
 find one fixed error (`WKPreferences.developerExtrasEnabled` is not public API); a complete
 macOS build and run has not been verified yet. Build it on a Mac with the commands above.

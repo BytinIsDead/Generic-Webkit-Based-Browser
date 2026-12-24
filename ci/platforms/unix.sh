@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local/remote build script for Unix-like hosts (BSD, illumos/Solaris/OpenIndiana, other Unix).
-# Builds the WPE WebKit + GTK4 port, runs the shared-core tests and packages the source tarball.
+# Builds the WPE WebKit + X11/cairo port, runs the shared-core tests and packages the source tarball.
 # Environment: BUILD_DIR, BUILD_TYPE, JOBS, WB_UNIX_LTO, BUILD_ARGS, RUN_ID, PACKAGE.
 set -euo pipefail
 

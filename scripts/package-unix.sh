@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages the source tree for Unix-like systems (FreeBSD, OpenBSD, NetBSD, illumos/Solaris/
 # OpenIndiana and other Unix). A source tarball is used instead of a binary built on one Linux
-# runner because each BSD/illumos system links against its own GTK4/WPE WebKit build.
+# runner because each BSD/illumos system links against its own WPE WebKit and X11/cairo build.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

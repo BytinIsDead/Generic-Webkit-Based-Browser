@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds GWB for Unix-like systems (BSD, illumos/Solaris/OpenIndiana, other Unix):
-# WPE WebKit 2.54 + WPEPlatformGTK + GTK4, no Qt and no WebKitGTK.
+# WPE WebKit 2.54 + in-tree WPEPlatform X11 backend + raw Xlib/cairo frontend.
+# No GTK, no Qt, no WebKitGTK, no WPEPlatformGTK.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,20 +22,20 @@ check_module() {
         missing=1
     fi
 }
-check_module "gtk4 >= 4.16" "GTK4 development files, version 4.16 or newer"
 check_module "wpe-webkit-2.0 >= 2.54" "WPE WebKit 2.54 or newer development files"
-check_module "wpe-platform-gtk-1.0" "WPEPlatformGTK (build it with scripts/build-wpe-platform-gtk.sh)"
+check_module "wpe-platform-2.0" "WPEPlatform headers (normally shipped with WPE WebKit 2.54)"
+check_module "glib-2.0" "GLib 2 development files"
+check_module "x11" "X11 client library development files"
+check_module "cairo-xlib" "cairo with Xlib surface support"
+check_module "egl" "EGL development files"
 check_module "libsoup-3.0" "libsoup 3 development files"
 
 if [ "${missing}" -ne 0 ]; then
     cat >&2 <<'EOF'
 
-Install the missing packages with your system package manager. WPEPlatformGTK is not packaged
-by most systems yet; build and install it first (needs GTK4 >= 4.16, WPE WebKit >= 2.54 and
-epoxy, plus meson and ninja):
-
-    sudo bash scripts/build-wpe-platform-gtk.sh
-    sudo ldconfig        # when installing into /usr/local
+Install the missing packages with your system package manager (for example build-essential,
+libwpewebkit-2.0-dev, libx11-dev, libcairo2-dev, libegl-dev, libgl-dev and libsoup-3.0-dev on
+Debian/Ubuntu). WPE WebKit 2.54 or newer is required.
 
 See docs/build-unix.md for package names on FreeBSD, OpenBSD, NetBSD, OpenIndiana/Solaris
 and other Unix-like systems.

@@ -2,9 +2,10 @@ name: Build
 
 # Active platforms build directly on GitHub-hosted runners. No SSH, no self-hosted
 # runner, no secrets or repository variables are needed.
-#   unix    - Debian sid container (WPE WebKit 2.54 + WPEPlatformGTK + GTK4, no Qt, no
-#             WebKitGTK): compile check, core tests, source tarball for BSD/illumos/Solaris/
-#             OpenIndiana and other Unix-like systems
+#   unix    - Debian sid container (WPE WebKit 2.54 + in-tree WPEPlatform X11 backend +
+#             raw Xlib/cairo frontend; no GTK, no Qt, no WebKitGTK): compile check, core
+#             tests, source tarball for BSD/illumos/Solaris/OpenIndiana and other Unix-like
+#             systems
 #   windows - Windows Server 2022: WebKit WinCairo built from source + Qt 6, browser exe + zip
 #             Pinned to windows-2022 (Visual Studio 2022 + LLVM 20). windows-latest now
 #             ships Visual Studio 2026, whose MSVC STL 14.52 requires Clang 22 or newer,
@@ -103,7 +104,7 @@ jobs:
           printf 'Selected: %s\n' "${selected[*]}"
 
   unix:
-    name: Unix-like build (WPE WebKit + GTK4) + tests
+    name: Unix-like build (WPE WebKit + X11 + cairo) + tests
     needs: select
     if: needs.select.outputs.run_unix == 'true'
     runs-on: ubuntu-24.04
@@ -114,7 +115,7 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.ref }}
 
-      - name: Build and test in Debian sid (WPE WebKit 2.54 + GTK4)
+      - name: Build and test in Debian sid (WPE WebKit 2.54 + X11 + cairo)
         shell: bash
         run: |
           set +e

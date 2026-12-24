@@ -5,8 +5,9 @@ project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
 # ------------------------------------------------------------------------------------------------
 # WebKit Browser — a Safari-style browser built only on WebKit ports.
 #   Unix-like (FreeBSD/OpenBSD/NetBSD, illumos/Solaris/OpenIndiana, other Unix):
-#       WPE WebKit 2.54 (wpe-webkit-2.0 + WPEPlatform 2.54) rendered through
-#       WPEPlatformGTK (wpe-platform-gtk-1.0) in a native GTK4 window — no Qt, no WebKitGTK.
+#       WPE WebKit 2.54 (wpe-webkit-2.0 + wpe-platform-2.0) with a small in-tree WPEPlatform
+#       X11 backend (engine/unix/wpe_x11.cpp) and a raw Xlib + cairo window — no GTK, no Qt,
+#       no WebKitGTK, no WPEPlatformGTK.
 #   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + Qt 6
 #   macOS   : WKWebView (system WebKit, AppKit) + Qt 6
 #   iOS     : WKWebView + WKWebExtension (Swift, Xcode project)
@@ -30,7 +31,7 @@ endif()
 
 option(WB_ENABLE_ASAN "Build with AddressSanitizer (GCC/Clang)" OFF)
 option(WB_BUILD_TESTS "Build the shared-core test program when core/tests/core_tests.cpp exists" ON)
-option(WB_UNIX_LTO "Link-time optimization for the Unix-like (WPE + GTK4) port" ON)
+option(WB_UNIX_LTO "Link-time optimization for the Unix-like (WPE + X11 + cairo) port" ON)
 
 if(WB_ENABLE_ASAN AND NOT MSVC)
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
@@ -131,26 +132,34 @@ elseif(APPLE)
         "-framework WebKit")
 
 else()
-    # --- Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): WPE WebKit + GTK4 ---------------
-    # WPE WebKit 2.54 provides the engine; WPEPlatformGTK embeds its view into a plain GTK4 widget.
-    # Qt and WebKitGTK are not used on this target. WPEPlatformGTK is not packaged by most distros
-    # yet; scripts/build-unix.sh and docs/build-unix.md show how to build it from source.
+    # --- Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): WPE WebKit + X11 + cairo ------
+    # WPE WebKit 2.54 provides the engine. The in-tree WPEPlatform X11 display backend
+    # (engine/unix/wpe_x11.cpp) maps WebKit views to plain X11 windows, and the frontend draws
+    # Firefox-style browser chrome with Xlib + cairo. No GTK, no Qt, no WebKitGTK, no
+    # WPEPlatformGTK. EGL is used only by the UI process to initialize the WPE display.
     set(WB_UNIX_PORT TRUE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.16)
     pkg_check_modules(WPEWEBKIT REQUIRED IMPORTED_TARGET wpe-webkit-2.0>=2.54)
-    pkg_check_modules(WPEPLATFORMGTK REQUIRED IMPORTED_TARGET wpe-platform-gtk-1.0)
+    pkg_check_modules(WPEPLATFORM REQUIRED IMPORTED_TARGET wpe-platform-2.0)
+    pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0 gio-2.0)
+    pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+    pkg_check_modules(CAIROX11 REQUIRED IMPORTED_TARGET cairo-xlib)
+    pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
     pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 
-    set(WB_ENGINE_SOURCES engine/unix/engine_wpe.cpp)
+    set(WB_ENGINE_SOURCES
+        engine/unix/engine_wpe.cpp
+        engine/unix/wpe_x11.cpp)
     add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
     target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_include_directories(browser_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/unix")
     target_compile_definitions(browser_engine PRIVATE WB_UNIX_PORT=1)
     target_link_libraries(browser_engine PUBLIC
         browser_core
         PkgConfig::WPEWEBKIT
-        PkgConfig::WPEPLATFORMGTK
-        PkgConfig::GTK4)
+        PkgConfig::WPEPLATFORM
+        PkgConfig::X11
+        PkgConfig::EGL)
 
     # Size/RAM/CPU optimizations: size-optimized code, one section per function/data so the linker
     # drops unused code (core is static and only a subset is used), optional LTO.
@@ -199,17 +208,20 @@ if(WIN32 OR APPLE)
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
     endif()
 else()
-    # Lean Unix-like frontend: native GTK4 Firefox-style window, WPE WebKit pages, no Qt.
+    # Lean Unix-like frontend: raw Xlib + cairo Firefox-style window, WPE WebKit pages, no Qt,
+    # no GTK. The browser chrome (tabs in the title bar, toolbar, menus, dialogs) is drawn with
+    # cairo directly onto an X11 window; web frames are blitted by the engine.
     file(GLOB WB_UNIX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unix/src/*.cpp")
     add_executable(webkit-browser ${WB_UNIX_SOURCES})
     target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unix/src")
     target_link_libraries(webkit-browser PRIVATE
         browser_core
         browser_engine
-        PkgConfig::GTK4
-        PkgConfig::WPEWEBKIT
-        PkgConfig::WPEPLATFORMGTK
-        PkgConfig::LIBSOUP)
+        PkgConfig::GLIB
+        PkgConfig::X11
+        PkgConfig::CAIROX11
+        PkgConfig::LIBSOUP
+        PkgConfig::WPEWEBKIT)
     target_compile_definitions(webkit-browser PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
     target_compile_options(webkit-browser PRIVATE ${WB_UNIX_OPT_FLAGS})

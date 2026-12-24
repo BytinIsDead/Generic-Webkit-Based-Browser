@@ -1,7 +1,8 @@
 // BrowserEngine: the common abstraction over every WebKit port used by the browser.
 //
 //   Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): engine/unix/engine_wpe.cpp
-//             WPE WebKit 2.54 + WPEPlatformGTK inside a native GTK4 window (no Qt, no WebKitGTK)
+//             WPE WebKit 2.54 + a custom WPEPlatform X11 display (WPEBuffer SHM) inside a raw
+//             Xlib + cairo Firefox-style window (no Qt, no GTK, no WebKitGTK)
 //   Windows -> engine/windows/engine_wincairo.cpp   (WebKit Windows port, WKView in an HWND)
 //   macOS   -> engine/apple/engine_wkwebview.mm     (WKWebView from the system WebKit)
 //   iOS     -> ios/Sources/...                      (WKWebView + WKWebExtension, Swift)
@@ -61,6 +62,8 @@ struct EngineCallbacks {
     // The user interacted with the page content (for example a mouse click), so the host can move
     // keyboard focus back to the web view.
     std::function<void()> onPageFocused;
+    // Unix-like X11: a new frame or layout state is ready and the host should repaint.
+    std::function<void()> onNeedsRepaint;
     // Custom URL schemes. Return true and fill mime/body to serve the request.
     std::function<bool(const std::string& url, std::string& mime, std::string& body)> onSchemeRequest;
     std::function<void(const std::string& reason)> onProcessTerminated;
@@ -75,10 +78,11 @@ struct EngineOptions {
     std::string dataDirectory;      // profile directory (cookies, cache); ignored in private mode
     std::string userAgent;          // empty = default user agent of the WebKit port
     std::string contentBlockerJson; // WebKit content blocker JSON array ("" = none); native filtering where supported
+    void* nativeDisplay = nullptr;  // Unix-like X11: Xlib Display* opened by the host (shared with the engine)
 };
 
 // Native view handle of the container that the engine embeds into:
-//   Unix-like: GtkBox* of the tab page (the WPE GTK widget is appended to it)
+//   Unix-like: pointer to an X11NativeHandle (the browser X11 window)
 //   Windows: HWND   macOS: NSView*
 struct NativeHandle {
     void* value = nullptr;
@@ -88,6 +92,13 @@ struct NativeHandle {
     {
     }
     bool isValid() const { return value != nullptr; }
+};
+
+// Unix-like X11 native window description used with attachTo(), paintNative() and handleNativeEvent().
+// display is an Xlib Display* and window an Xlib Window.
+struct X11NativeHandle {
+    void* display = nullptr;
+    unsigned long window = 0;
 };
 
 class BrowserEngine {
@@ -100,6 +111,12 @@ public:
     virtual void setBounds(int x, int y, int width, int height) = 0;
     virtual void setVisible(bool visible) = 0;
     virtual void setFocus() = 0;
+    // Optional native hooks (Unix-like X11 WPE port). They are no-ops on the other ports.
+    // paintNative copies the last presented page frame into the target window at the bounds set
+    // with setBounds(). handleNativeEvent forwards an X11 XEvent* (pointer, key, scroll) to the page.
+    virtual void paintNative(NativeHandle target) { (void)target; }
+    virtual bool handleNativeEvent(void* nativeEvent) { (void)nativeEvent; return false; }
+    virtual void releaseFocus() {}
 
     virtual void loadUrl(const std::string& url) = 0;
     virtual void loadHtml(const std::string& html, const std::string& baseUrl) = 0;

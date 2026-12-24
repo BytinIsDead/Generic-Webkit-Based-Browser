@@ -1,7 +1,7 @@
 name: Unix port check
 
-# Fast compile + core-test check for the Unix-like port (WPE WebKit 2.54 + WPEPlatformGTK +
-# GTK4, no Qt, no WebKitGTK) on feature branches. The main Build workflow runs the same
+# Fast compile + core-test check for the Unix-like port (WPE WebKit 2.54 + in-tree WPEPlatform
+# X11 backend + raw Xlib/cairo frontend; no GTK, no Qt, no WebKitGTK) on feature branches. The main Build workflow runs the same
 # container script on pushes to main; this workflow gives quick feedback on branches.
 
 on:
@@ -25,7 +25,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build and test in Debian sid (WPE WebKit 2.54 + GTK4)
+      - name: Build and test in Debian sid (WPE WebKit 2.54 + X11 + cairo)
         shell: bash
         run: |
           set +e

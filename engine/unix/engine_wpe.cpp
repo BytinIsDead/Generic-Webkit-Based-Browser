@@ -1,8 +1,9 @@
 // Unix-like engine: WPE WebKit 2.54 (wpe-webkit-2.0 + WPEPlatform 2.54) rendered into a plain
-// GTK4 widget through WPEPlatformGTK (wpe-platform-gtk-1.0). There is no Qt and no WebKitGTK,
-// and no X11 embedding: the host GTK window hands the engine a GtkBox container and the engine
-// appends the WPE view widget to it, sharing one WPE display and one network session per profile
-// between all tabs.
+// X11 window through a custom WPEPlatform display implementation (engine/unix/wpe_x11.cpp).
+// There is no Qt, no GTK, no WPEPlatformGTK and no WebKitGTK. Web content arrives as shared-memory
+// WPEBuffer frames, is blitted to an X11 pixmap and painted into the host X11 window; X11 input
+// events are translated to WPEEvent objects. One WPE display and one network session per profile
+// are shared by all tabs, and background tabs stay unmapped so they do not render.
 #ifndef _WIN32
 #ifndef __APPLE__
 
@@ -11,13 +12,15 @@
 #include "browser/shortcuts.hpp"
 #include "browser/url.hpp"
 #include "browser/util.hpp"
+#include "wpe_x11.h"
 
 #include <jsc/jsc.h>
 #include <wpe/webkit.h>
-#include <wpe-view-gtk.h>
-#include <wpe-display-gtk.h>
-#include <wpe-toplevel-gtk.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -30,22 +33,26 @@ namespace browser {
 
 namespace {
 
-// One WPE display and one network session per profile are shared by every tab. This keeps a
-// single compositor connection, a single set of caches and one network process per profile
-// instead of duplicating them per tab.
-WPEDisplay* sharedWpeDisplay()
+// One WPE X11 display and one network session per profile are shared by every tab. This keeps a
+// single EGL connection, a single set of caches and one network process per profile instead of
+// duplicating them per tab.
+WPEDisplay* sharedWpeDisplay(Display* xdisplay)
 {
     static WPEDisplay* display = nullptr;
     static bool attempted = false;
     if (attempted)
         return display;
     attempted = true;
-    display = wpe_display_gtk_new();
-    if (!display) {
-        std::fprintf(stderr, "gwb: could not create the WPE GTK display\n");
+    if (!xdisplay) {
+        std::fprintf(stderr, "gwb: no X11 display available for WPE\n");
         return nullptr;
     }
-    // Views are attached to a WPEToplevel created for the host browser window in attachTo().
+    display = wpe_x11_display_new(xdisplay);
+    if (!display) {
+        std::fprintf(stderr, "gwb: could not create the WPE X11 display\n");
+        return nullptr;
+    }
+    // The engine attaches each WPE view to its own toplevel in the constructor.
     wpe_settings_set_boolean(wpe_display_get_settings(display), WPE_SETTING_CREATE_VIEWS_WITH_A_TOPLEVEL, FALSE,
         WPE_SETTINGS_SOURCE_APPLICATION, nullptr);
     GError* error = nullptr;
@@ -54,7 +61,9 @@ WPEDisplay* sharedWpeDisplay()
         g_clear_error(&error);
         g_object_unref(display);
         display = nullptr;
+        return nullptr;
     }
+    wpe_display_set_primary(display);
     return display;
 }
 
@@ -94,9 +103,15 @@ public:
     explicit WpeEngine(const EngineOptions& options)
         : options_(options)
     {
-        display_ = sharedWpeDisplay();
+        xdisplay_ = static_cast<Display*>(options_.nativeDisplay);
+        ownsXDisplay_ = false;
+        if (!xdisplay_) {
+            xdisplay_ = XOpenDisplay(nullptr);
+            ownsXDisplay_ = xdisplay_ != nullptr;
+        }
+        display_ = sharedWpeDisplay(xdisplay_);
         if (!display_)
-            throw std::runtime_error("WPE display is not available (is a graphical session running?)");
+            throw std::runtime_error("WPE X11 display is not available (is an X11 display with EGL running?)");
 
         session_ = sharedNetworkSession(options_);
         webkit_network_session_set_itp_enabled(session_, options_.blockCrossSiteTracking ? TRUE : FALSE);
@@ -130,18 +145,16 @@ public:
             nullptr));
         g_object_ref_sink(webView_);
 
-        WPEView* wpeView = webkit_web_view_get_wpe_view(webView_);
-        if (wpeView && WPE_IS_VIEW_GTK(wpeView)) {
-            widget_ = wpe_view_gtk_get_widget(WPE_VIEW_GTK(wpeView));
-            if (widget_) {
-                // Keep our own reference so reparenting and teardown are deterministic.
-                g_object_ref_sink(widget_);
-                g_object_add_weak_pointer(G_OBJECT(widget_), reinterpret_cast<gpointer*>(&widget_));
-                gtk_widget_set_hexpand(widget_, TRUE);
-                gtk_widget_set_vexpand(widget_, TRUE);
-                gtk_widget_set_focusable(widget_, TRUE);
-            }
+        wpeView_ = webkit_web_view_get_wpe_view(webView_);
+        if (!wpeView_ || !wpe_x11_view_set_render_func(wpeView_, &WpeEngine::renderBufferCallback, this)) {
+            g_object_unref(webView_);
+            webView_ = nullptr;
+            wpeView_ = nullptr;
+            throw std::runtime_error("WPE WebKit did not create a WPE X11 view");
         }
+        toplevel_ = wpe_x11_toplevel_new(display_);
+        if (toplevel_)
+            wpe_view_set_toplevel(wpeView_, toplevel_);
 
         g_signal_connect(webView_, "load-changed", G_CALLBACK(&WpeEngine::loadChanged), this);
         g_signal_connect(webView_, "load-failed", G_CALLBACK(&WpeEngine::loadFailed), this);
@@ -163,18 +176,12 @@ public:
     {
         alive_->store(false);
         callbacks_ = {};
-        if (webView_) {
-            WPEView* wpeView = webkit_web_view_get_wpe_view(webView_);
-            if (wpeView && toplevel_)
-                wpe_view_set_toplevel(wpeView, nullptr);
-        }
-        if (widget_) {
-            g_object_remove_weak_pointer(G_OBJECT(widget_), reinterpret_cast<gpointer*>(&widget_));
-            if (gtk_widget_get_parent(widget_))
-                gtk_widget_unparent(widget_);
-            g_object_unref(widget_);
-            widget_ = nullptr;
-        }
+        attached_ = false;
+        visible_ = false;
+        if (webView_)
+            g_signal_handlers_disconnect_by_data(webView_, this);
+        if (wpeView_ && toplevel_)
+            wpe_view_set_toplevel(wpeView_, nullptr);
         if (toplevel_) {
             g_object_unref(toplevel_);
             toplevel_ = nullptr;
@@ -182,6 +189,15 @@ public:
         if (webView_) {
             g_object_unref(webView_);
             webView_ = nullptr;
+        }
+        wpeView_ = nullptr;
+        if (gc_ && xdisplay_) {
+            XFreeGC(xdisplay_, gc_);
+            gc_ = 0;
+        }
+        if (pixmap_ && xdisplay_) {
+            XFreePixmap(xdisplay_, pixmap_);
+            pixmap_ = 0;
         }
         if (docStartScript_) {
             webkit_user_script_unref(docStartScript_);
@@ -207,50 +223,145 @@ public:
             g_object_unref(session_);
             session_ = nullptr;
         }
+        if (ownsXDisplay_ && xdisplay_) {
+            XCloseDisplay(xdisplay_);
+            xdisplay_ = nullptr;
+        }
     }
 
     void setCallbacks(EngineCallbacks callbacks) override { callbacks_ = std::move(callbacks); }
 
-    // parent.value is the GtkBox of the tab page. The WPE widget is appended to it and the WPE
-    // toplevel is bound to the GtkWindow that contains the box (Firefox-style client-side window).
+    // parent.value is an X11NativeHandle* describing the host browser window.
     void attachTo(NativeHandle parent) override
     {
-        if (!widget_ || !parent.isValid())
+        if (!parent.isValid() || !xdisplay_)
             return;
-        GtkWidget* container = GTK_WIDGET(parent.value);
-        if (!GTK_IS_BOX(container)) {
-            std::fprintf(stderr, "gwb: engine attachTo expects a GtkBox container\n");
+        auto* handle = static_cast<X11NativeHandle*>(parent.value);
+        if (!handle || !handle->display || !handle->window)
+            return;
+        if (static_cast<Display*>(handle->display) != xdisplay_) {
+            std::fprintf(stderr, "gwb: engine attachTo requires the X11 display passed in EngineOptions::nativeDisplay\n");
             return;
         }
-        if (gtk_widget_get_parent(widget_) != container) {
-            if (gtk_widget_get_parent(widget_))
-                gtk_widget_unparent(widget_);
-            gtk_box_append(GTK_BOX(container), widget_);
-        }
+        xwindow_ = static_cast<Window>(handle->window);
+        if (!gc_)
+            gc_ = XCreateGC(xdisplay_, xwindow_, 0, nullptr);
         attached_ = true;
-        ensureToplevel();
-        gtk_widget_set_visible(widget_, visible_ ? TRUE : FALSE);
+        if (boundW_ > 0 && boundH_ > 0)
+            ensurePixmap(boundW_, boundH_);
+        syncGeometry();
     }
 
-    void setBounds(int, int, int, int) override
+    void setBounds(int x, int y, int width, int height) override
     {
-        // GTK allocation drives the WPE widget through the tab page container.
+        if (width < 0)
+            width = 0;
+        if (height < 0)
+            height = 0;
+        bool sizeChanged = width != boundW_ || height != boundH_;
+        boundX_ = x;
+        boundY_ = y;
+        boundW_ = width;
+        boundH_ = height;
+        if (sizeChanged && attached_ && width > 0 && height > 0)
+            ensurePixmap(width, height);
+        if (attached_)
+            syncGeometry();
     }
 
     void setVisible(bool visible) override
     {
         visible_ = visible;
-        if (widget_)
-            gtk_widget_set_visible(widget_, visible ? TRUE : FALSE);
-        if (visible)
-            ensureToplevel();
+        if (!attached_)
+            return;
+        if (visible_) {
+            syncGeometry();
+        } else {
+            pointerInside_ = false;
+            if (wpeView_)
+                wpe_view_unmap(wpeView_);
+        }
     }
 
     void setFocus() override
     {
-        ensureToplevel();
-        if (widget_)
-            gtk_widget_grab_focus(widget_);
+        if (!wpeView_ || !attached_ || !visible_)
+            return;
+        if (focused_)
+            return;
+        focused_ = true;
+        wpe_view_focus_in(wpeView_);
+        if (toplevel_)
+            wpe_toplevel_state_changed(toplevel_, static_cast<WPEToplevelState>(wpe_toplevel_get_state(toplevel_) | WPE_TOPLEVEL_STATE_ACTIVE));
+    }
+
+    void releaseFocus() override
+    {
+        if (!focused_)
+            return;
+        focused_ = false;
+        if (wpeView_)
+            wpe_view_focus_out(wpeView_);
+        if (toplevel_)
+            wpe_toplevel_state_changed(toplevel_, static_cast<WPEToplevelState>(wpe_toplevel_get_state(toplevel_) & ~WPE_TOPLEVEL_STATE_ACTIVE));
+    }
+
+    // Paint the last presented page frame into the target browser window. The frame is kept in
+    // an X11 pixmap, so repainting the chrome or exposing the window never waits for WebKit.
+    void paintNative(NativeHandle target) override
+    {
+        if (!pixmap_ || !xdisplay_ || !target.isValid())
+            return;
+        auto* handle = static_cast<X11NativeHandle*>(target.value);
+        if (!handle || !handle->display || !handle->window)
+            return;
+        int width = std::min(boundW_, pixmapWidth_);
+        int height = std::min(boundH_, pixmapHeight_);
+        if (width <= 0 || height <= 0 || boundX_ < 0 || boundY_ < 0)
+            return;
+        Display* display = static_cast<Display*>(handle->display);
+        Window window = static_cast<Window>(handle->window);
+        GC gc = gc_;
+        bool ownGc = false;
+        if (display != xdisplay_ || !gc) {
+            gc = XCreateGC(display, window, 0, nullptr);
+            ownGc = true;
+        }
+        XCopyArea(display, pixmap_, window, gc, 0, 0, static_cast<unsigned int>(width), static_cast<unsigned int>(height),
+            boundX_, boundY_);
+        if (ownGc)
+            XFreeGC(display, gc);
+    }
+
+    // Forward an Xlib XEvent* from the host window to the web page (pointer, wheel, keyboard).
+    bool handleNativeEvent(void* nativeEvent) override
+    {
+        if (!wpeView_ || !attached_ || !visible_ || !nativeEvent || !xdisplay_)
+            return false;
+        XEvent* event = static_cast<XEvent*>(nativeEvent);
+        switch (event->type) {
+        case MotionNotify:
+            handleMotion(event->xmotion);
+            return true;
+        case LeaveNotify:
+            if (pointerInside_)
+                sendPointerLeave(lastPointerX_, lastPointerY_, 0);
+            return true;
+        case ButtonPress:
+            handleButton(event->xbutton, true);
+            return true;
+        case ButtonRelease:
+            handleButton(event->xbutton, false);
+            return true;
+        case KeyPress:
+            handleKey(event->xkey, true);
+            return true;
+        case KeyRelease:
+            handleKey(event->xkey, false);
+            return true;
+        default:
+            return false;
+        }
     }
 
     void loadUrl(const std::string& url) override
@@ -431,7 +542,7 @@ public:
         return true;
     }
 
-    std::string engineName() const override { return "WPE WebKit"; }
+    std::string engineName() const override { return "WPE WebKit (X11)"; }
 
     // ---- signal handlers ----
 
@@ -605,20 +716,294 @@ private:
         uint64_t generation;
     };
 
-    void ensureToplevel()
+    static gboolean renderBufferCallback(WPEView* view, WPEBuffer* buffer, const WPERectangle* damage,
+        guint nDamage, GError** error, gpointer userData)
     {
-        if (toplevel_ || !widget_ || !webView_ || !display_ || !WPE_IS_DISPLAY_GTK(display_))
+        return static_cast<WpeEngine*>(userData)->presentBuffer(view, buffer, damage, nDamage, error);
+    }
+
+    static WPEModifiers x11Modifiers(unsigned int state)
+    {
+        int mods = 0;
+        if (state & ControlMask)
+            mods |= WPE_MODIFIER_KEYBOARD_CONTROL;
+        if (state & ShiftMask)
+            mods |= WPE_MODIFIER_KEYBOARD_SHIFT;
+        if (state & Mod1Mask)
+            mods |= WPE_MODIFIER_KEYBOARD_ALT;
+        if (state & Mod4Mask)
+            mods |= WPE_MODIFIER_KEYBOARD_META;
+        if (state & LockMask)
+            mods |= WPE_MODIFIER_KEYBOARD_CAPS_LOCK;
+        return static_cast<WPEModifiers>(mods);
+    }
+
+    void ensurePixmap(int width, int height)
+    {
+        if (!xdisplay_ || width <= 0 || height <= 0)
             return;
-        // Only attach the toplevel once the widget is inside the host window hierarchy, so the
-        // WPEPlatformGTK view is not moved out of its tab container.
-        GtkRoot* root = gtk_widget_get_root(widget_);
-        if (!root || !GTK_IS_WINDOW(root))
+        if (pixmap_ && pixmapWidth_ == width && pixmapHeight_ == height)
             return;
-        toplevel_ = wpe_toplevel_gtk_new(WPE_DISPLAY_GTK(display_), 0, GTK_WINDOW(root));
-        if (toplevel_) {
-            WPEView* wpeView = webkit_web_view_get_wpe_view(webView_);
-            if (wpeView)
-                wpe_view_set_toplevel(wpeView, toplevel_);
+        if (pixmap_) {
+            XFreePixmap(xdisplay_, pixmap_);
+            pixmap_ = 0;
+        }
+        int screen = DefaultScreen(xdisplay_);
+        Drawable drawable = xwindow_ ? xwindow_ : RootWindow(xdisplay_, screen);
+        pixmap_ = XCreatePixmap(xdisplay_, drawable, static_cast<unsigned int>(width), static_cast<unsigned int>(height),
+            static_cast<unsigned int>(DefaultDepth(xdisplay_, screen)));
+        pixmapWidth_ = width;
+        pixmapHeight_ = height;
+        if (pixmap_ && gc_) {
+            XSetForeground(xdisplay_, gc_, WhitePixel(xdisplay_, screen));
+            XFillRectangle(xdisplay_, pixmap_, gc_, 0, 0, static_cast<unsigned int>(width), static_cast<unsigned int>(height));
+        }
+    }
+
+    void syncGeometry()
+    {
+        if (!wpeView_ || !attached_)
+            return;
+        if (boundW_ > 0 && boundH_ > 0) {
+            if (toplevel_)
+                wpe_toplevel_resized(toplevel_, boundW_, boundH_);
+            wpe_view_resized(wpeView_, boundW_, boundH_);
+        }
+        if (visible_ && boundW_ > 0 && boundH_ > 0) {
+            wpe_view_map(wpeView_);
+            if (focused_)
+                wpe_view_focus_in(wpeView_);
+        } else {
+            wpe_view_unmap(wpeView_);
+        }
+    }
+
+    gboolean presentBuffer(WPEView* view, WPEBuffer* buffer, const WPERectangle* damage, guint nDamage, GError** error)
+    {
+        if (!buffer || !wpeView_) {
+            g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Invalid WPE buffer");
+            return FALSE;
+        }
+        int width = wpe_buffer_get_width(buffer);
+        int height = wpe_buffer_get_height(buffer);
+        if (width <= 0 || height <= 0 || !attached_ || !xwindow_ || !xdisplay_) {
+            wpe_view_buffer_rendered(wpeView_, buffer);
+            wpe_view_buffer_released(wpeView_, buffer);
+            return TRUE;
+        }
+        if (!pixmap_ || pixmapWidth_ != width || pixmapHeight_ != height)
+            ensurePixmap(width, height);
+        if (!pixmap_ || !gc_) {
+            g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "No X11 pixmap for the WPE view");
+            return FALSE;
+        }
+
+        const guint8* pixels = nullptr;
+        guint stride = 0;
+        GBytes* imported = nullptr;
+        if (WPE_IS_BUFFER_SHM(buffer)) {
+            GBytes* bytes = wpe_buffer_shm_get_data(WPE_BUFFER_SHM(buffer));
+            gsize size = 0;
+            if (bytes)
+                pixels = static_cast<const guint8*>(g_bytes_get_data(bytes, &size));
+            stride = wpe_buffer_shm_get_stride(WPE_BUFFER_SHM(buffer));
+            if (!pixels || stride < static_cast<guint>(width) * 4u) {
+                g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Invalid WPE shared-memory buffer");
+                return FALSE;
+            }
+        } else {
+            // Without a DRM device WebKit normally uses WPEBufferSHM. If a DMA-BUF arrives anyway,
+            // ask WPE to copy it to pixels so the X11 blit still works (portable, no GPU sharing).
+            imported = wpe_buffer_import_to_pixels(buffer, error);
+            if (!imported)
+                return FALSE;
+            gsize size = 0;
+            pixels = static_cast<const guint8*>(g_bytes_get_data(imported, &size));
+            stride = static_cast<guint>(width) * 4u;
+            if (!pixels) {
+                g_bytes_unref(imported);
+                g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Could not import WPE buffer pixels");
+                return FALSE;
+            }
+        }
+
+        bool ok = blitToPixmap(pixels, stride, width, height, damage, nDamage);
+        if (imported)
+            g_bytes_unref(imported);
+        if (!ok) {
+            g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "Could not draw the WPE buffer into X11");
+            return FALSE;
+        }
+        wpe_view_buffer_rendered(view, buffer);
+        wpe_view_buffer_released(view, buffer);
+        if (callbacks_.onNeedsRepaint)
+            callbacks_.onNeedsRepaint();
+        return TRUE;
+    }
+
+    bool blitToPixmap(const guint8* pixels, guint stride, int width, int height, const WPERectangle* damage, guint nDamage)
+    {
+        if (!pixmap_ || !gc_ || !xdisplay_)
+            return false;
+        int screen = DefaultScreen(xdisplay_);
+        int depth = DefaultDepth(xdisplay_, screen);
+        if (depth < 24) {
+            // The lean port expects a 24/32-bit TrueColor X visual (the default on modern X servers).
+            return false;
+        }
+        XImage* image = XCreateImage(xdisplay_, DefaultVisual(xdisplay_, screen), static_cast<unsigned int>(depth), ZPixmap, 0,
+            const_cast<char*>(reinterpret_cast<const char*>(pixels)), static_cast<unsigned int>(width),
+            static_cast<unsigned int>(height), 32, stride);
+        if (!image)
+            return false;
+        auto blitRect = [&](int rx, int ry, int rw, int rh) {
+            int x0 = std::max(0, rx);
+            int y0 = std::max(0, ry);
+            int x1 = std::min(width, rx + rw);
+            int y1 = std::min(height, ry + rh);
+            if (x1 <= x0 || y1 <= y0)
+                return;
+            XPutImage(xdisplay_, pixmap_, gc_, image, x0, y0, x0, y0,
+                static_cast<unsigned int>(x1 - x0), static_cast<unsigned int>(y1 - y0));
+        };
+        bool hadDamage = damage && nDamage > 0;
+        if (hadDamage) {
+            for (guint i = 0; i < nDamage; ++i)
+                blitRect(damage[i].x, damage[i].y, damage[i].width, damage[i].height);
+        } else {
+            blitRect(0, 0, width, height);
+        }
+        // The pixels are owned by WPE (or by the GBytes above), so do not let XDestroyImage free them.
+        image->data = nullptr;
+        XDestroyImage(image);
+        return true;
+    }
+
+    void sendPointerLeave(double x, double y, guint32 time)
+    {
+        if (!wpeView_)
+            return;
+        WPEEvent* event = wpe_event_pointer_move_new(WPE_EVENT_POINTER_LEAVE, wpeView_, WPE_INPUT_SOURCE_MOUSE, time, static_cast<WPEModifiers>(0),
+            x, y, 0, 0);
+        if (event) {
+            wpe_view_event(wpeView_, event);
+            wpe_event_unref(event);
+        }
+        pointerInside_ = false;
+    }
+
+    void handleMotion(const XMotionEvent& motion)
+    {
+        if (!wpeView_ || !attached_ || boundW_ <= 0 || boundH_ <= 0)
+            return;
+        double x = motion.x - boundX_;
+        double y = motion.y - boundY_;
+        bool inside = x >= 0 && y >= 0 && x < boundW_ && y < boundH_;
+        WPEModifiers mods = x11Modifiers(motion.state);
+        if (inside) {
+            if (!pointerInside_) {
+                WPEEvent* enter = wpe_event_pointer_move_new(WPE_EVENT_POINTER_ENTER, wpeView_, WPE_INPUT_SOURCE_MOUSE, motion.time, mods, x, y, 0, 0);
+                if (enter) {
+                    wpe_view_event(wpeView_, enter);
+                    wpe_event_unref(enter);
+                }
+                pointerInside_ = true;
+                hasPointerPosition_ = true;
+                lastPointerX_ = x;
+                lastPointerY_ = y;
+            }
+            double deltaX = hasPointerPosition_ ? x - lastPointerX_ : 0;
+            double deltaY = hasPointerPosition_ ? y - lastPointerY_ : 0;
+            WPEEvent* move = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, wpeView_, WPE_INPUT_SOURCE_MOUSE, motion.time, mods, x, y, deltaX, deltaY);
+            if (move) {
+                wpe_view_event(wpeView_, move);
+                wpe_event_unref(move);
+            }
+            lastPointerX_ = x;
+            lastPointerY_ = y;
+            hasPointerPosition_ = true;
+        } else if (pointerInside_) {
+            sendPointerLeave(lastPointerX_, lastPointerY_, motion.time);
+        }
+    }
+
+    void handleButton(const XButtonEvent& button, bool press)
+    {
+        if (!wpeView_ || !attached_ || boundW_ <= 0 || boundH_ <= 0)
+            return;
+        double x = button.x - boundX_;
+        double y = button.y - boundY_;
+        bool inside = x >= 0 && y >= 0 && x < boundW_ && y < boundH_;
+        WPEModifiers mods = x11Modifiers(button.state);
+        if (press && button.button >= Button4 && button.button <= 7) {
+            if (!inside)
+                return;
+            double deltaX = 0;
+            double deltaY = 0;
+            if (button.button == Button4)
+                deltaY = 1;
+            else if (button.button == Button5)
+                deltaY = -1;
+            else if (button.button == 6)
+                deltaX = 1;
+            else
+                deltaX = -1;
+            WPEEvent* event = wpe_event_scroll_new(wpeView_, WPE_INPUT_SOURCE_MOUSE, button.time, mods, deltaX, deltaY, FALSE, FALSE, x, y);
+            if (event) {
+                wpe_view_event(wpeView_, event);
+                wpe_event_unref(event);
+            }
+            return;
+        }
+        // Deliver releases even when the pointer left the view while the button was held.
+        if (!inside && press)
+            return;
+        guint wpeButtonNumber = button.button;
+        if (button.button == Button1)
+            wpeButtonNumber = WPE_BUTTON_PRIMARY;
+        else if (button.button == Button2)
+            wpeButtonNumber = WPE_BUTTON_MIDDLE;
+        else if (button.button == Button3)
+            wpeButtonNumber = WPE_BUTTON_SECONDARY;
+        if (press && !pointerInside_) {
+            WPEEvent* enter = wpe_event_pointer_move_new(WPE_EVENT_POINTER_ENTER, wpeView_, WPE_INPUT_SOURCE_MOUSE, button.time, mods, x, y, 0, 0);
+            if (enter) {
+                wpe_view_event(wpeView_, enter);
+                wpe_event_unref(enter);
+            }
+            pointerInside_ = true;
+        }
+        guint pressCount = 0;
+        if (press) {
+            pressCount = wpe_view_compute_press_count(wpeView_, x, y, wpeButtonNumber, button.time);
+            if (!pressCount)
+                pressCount = 1;
+        }
+        WPEEvent* event = wpe_event_pointer_button_new(press ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP, wpeView_,
+            WPE_INPUT_SOURCE_MOUSE, button.time, mods, wpeButtonNumber, x, y, pressCount);
+        if (event) {
+            wpe_view_event(wpeView_, event);
+            wpe_event_unref(event);
+        }
+        lastPointerX_ = x;
+        lastPointerY_ = y;
+        hasPointerPosition_ = true;
+    }
+
+    void handleKey(const XKeyEvent& key, bool press)
+    {
+        if (!wpeView_)
+            return;
+        XKeyEvent copy = key;
+        int level = (key.state & ShiftMask) ? 1 : 0;
+        KeySym keysym = XLookupKeysym(&copy, level);
+        if (keysym == NoSymbol)
+            keysym = XLookupKeysym(&copy, 0);
+        WPEEvent* event = wpe_event_keyboard_new(press ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP, wpeView_,
+            WPE_INPUT_SOURCE_KEYBOARD, key.time, x11Modifiers(key.state), key.keycode, static_cast<guint>(keysym));
+        if (event) {
+            wpe_view_event(wpeView_, event);
+            wpe_event_unref(event);
         }
     }
 
@@ -731,13 +1116,24 @@ private:
 
     EngineOptions options_;
     EngineCallbacks callbacks_;
+    Display* xdisplay_ = nullptr;
+    bool ownsXDisplay_ = false;
+    Window xwindow_ = 0;
+    GC gc_ = 0;
+    Pixmap pixmap_ = 0;
+    int pixmapWidth_ = 0;
+    int pixmapHeight_ = 0;
+    int boundX_ = 0;
+    int boundY_ = 0;
+    int boundW_ = 0;
+    int boundH_ = 0;
     WPEDisplay* display_ = nullptr;
     WebKitNetworkSession* session_ = nullptr;
     WebKitWebContext* context_ = nullptr;
     WebKitUserContentManager* ucm_ = nullptr;
     WebKitSettings* settings_ = nullptr;
     WebKitWebView* webView_ = nullptr;
-    GtkWidget* widget_ = nullptr;
+    WPEView* wpeView_ = nullptr;
     WPEToplevel* toplevel_ = nullptr;
     WebKitUserScript* docStartScript_ = nullptr;
     WebKitUserContentFilterStore* filterStore_ = nullptr;
@@ -751,7 +1147,12 @@ private:
     std::string pendingHtml_;
     std::string pendingHtmlBase_;
     bool attached_ = false;
-    bool visible_ = true;
+    bool visible_ = false;
+    bool focused_ = false;
+    bool pointerInside_ = false;
+    bool hasPointerPosition_ = false;
+    double lastPointerX_ = 0;
+    double lastPointerY_ = 0;
 };
 
 } // namespace
