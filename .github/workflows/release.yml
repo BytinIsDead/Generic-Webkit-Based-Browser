@@ -103,18 +103,21 @@ jobs:
           RUN_SHA: ${{ steps.build.outputs.run_sha }}
           RUN_BRANCH: ${{ steps.build.outputs.run_branch }}
         run: |
-          set -euo pipefail
-          mkdir -p release-files
-          while IFS= read -r -d '' file; do
-            cp "$file" release-files/
-          done < <(find release-assets -type f -print0)
-          if [ -f release-files/app-debug.apk ]; then
-            mv release-files/app-debug.apk release-files/webkit-browser-android-debug.apk
-          fi
-          ls -lh release-files
-          [ -n "$(ls -A release-files)" ] || { echo "No release assets found" >&2; exit 1; }
-          short_sha="${RUN_SHA::7}"
-          cat > release-notes.md <<EOF
+          set -uo pipefail
+          log="$(mktemp)"
+          {
+            set -e
+            mkdir -p release-files
+            while IFS= read -r -d '' file; do
+              cp "$file" release-files/
+            done < <(find release-assets -type f -print0)
+            if [ -f release-files/app-debug.apk ]; then
+              mv release-files/app-debug.apk release-files/webkit-browser-android-debug.apk
+            fi
+            ls -lh release-files
+            [ -n "$(ls -A release-files)" ] || { echo "No release assets found" >&2; exit 1; }
+            short_sha="${RUN_SHA::7}"
+            cat > release-notes.md <<EOF
           Automated GWB release from a green push to \`${RUN_BRANCH}\`.
 
           - Commit: [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${RUN_SHA})
@@ -129,9 +132,17 @@ jobs:
 
           The release assets are the same artifacts uploaded by this build run. Core tests passed in its Linux job before this release was created.
           EOF
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-files/* --clobber
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
-          else
-            gh release create "$RELEASE_TAG" release-files/* --target "$RUN_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_TAG" release-files/* --clobber
+              gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+            else
+              gh release create "$RELEASE_TAG" release-files/* --target "$RUN_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+            fi
+          } 2>&1 | tee "${log}"
+          code="${PIPESTATUS[0]}"
+          if [ "${code}" -ne 0 ]; then
+            while IFS= read -r line; do
+              printf '::error title=Release publish failed::%s\n' "${line}"
+            done < <(tail -n 25 "${log}")
           fi
+          exit "${code}"
