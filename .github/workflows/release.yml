@@ -103,6 +103,9 @@ jobs:
           RUN_SHA: ${{ steps.build.outputs.run_sha }}
           RUN_BRANCH: ${{ steps.build.outputs.run_branch }}
         run: |
+          # The runner enables -e for bash steps; turn it off so a failure reaches the
+          # annotation handler below. The inner group enables -e for the publish commands.
+          set +e
           set -uo pipefail
           log="$(mktemp)"
           {
@@ -142,7 +145,7 @@ jobs:
           code="${PIPESTATUS[0]}"
           if [ "${code}" -ne 0 ]; then
             while IFS= read -r line; do
-              printf '::error title=Release publish failed::%s\n' "${line}"
+              printf '::error::Release publish failed: %s\n' "${line}"
             done < <(tail -n 25 "${log}")
           fi
           exit "${code}"
