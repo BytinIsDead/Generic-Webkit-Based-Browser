@@ -1,0 +1,49 @@
+name: Unix port check
+
+# Fast compile + core-test check for the Unix-like port (WPE WebKit 2.54 + WPEPlatformGTK +
+# GTK4, no Qt, no WebKitGTK) on feature branches. The main Build workflow runs the same
+# container script on pushes to main; this workflow gives quick feedback on branches.
+
+on:
+  push:
+    branches: ['freebuff/**']
+  workflow_dispatch:
+
+concurrency:
+  group: unix-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unix-check:
+    name: Unix port compile + core tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and test in Debian sid (WPE WebKit 2.54 + GTK4)
+        shell: bash
+        run: |
+          set +e
+          BUILD_DIR=/tmp/build-unix BUILD_TYPE=Release docker run --rm \
+            --volume "${GITHUB_WORKSPACE}:/src" --workdir /src \
+            --env BUILD_DIR=/tmp/build-unix --env BUILD_TYPE=Release \
+            debian:sid bash -lc 'bash ci/unix-container.sh' 2>&1 | tee unix-build.log
+          code=${PIPESTATUS[0]}
+          if [ "${code}" -ne 0 ]; then
+            bash ci/annotate-log.sh unix-build.log 40
+            exit "${code}"
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unix-check-log-${{ github.run_id }}
+          path: unix-build.log
+          if-no-files-found: ignore
+          retention-days: 7

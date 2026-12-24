@@ -1,13 +1,14 @@
 // BrowserEngine: the common abstraction over every WebKit port used by the browser.
 //
-//   Linux   -> engine/linux/engine_webkitgtk.cpp    (WebKitGTK, WebKitWebView embedded in the window)
+//   Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): engine/unix/engine_wpe.cpp
+//             WPE WebKit 2.54 + WPEPlatformGTK inside a native GTK4 window (no Qt, no WebKitGTK)
 //   Windows -> engine/windows/engine_wincairo.cpp   (WebKit Windows port, WKView in an HWND)
 //   macOS   -> engine/apple/engine_wkwebview.mm     (WKWebView from the system WebKit)
 //   iOS     -> ios/Sources/...                      (WKWebView + WKWebExtension, Swift)
 //   Android -> android/app/src/main/...             (WPE WebKit through org.wpewebkit.wpeview)
 //
-// The UI layer only talks to this interface, so tabs, history, bookmarks, downloads, settings,
-// extensions and the start page behave the same on every platform.
+// The UI layer only talks to this interface, so tabs, history, settings and the start page
+// behave the same on every platform.
 #pragma once
 
 #include "browser/cookies.hpp"
@@ -77,7 +78,8 @@ struct EngineOptions {
 };
 
 // Native view handle of the container that the engine embeds into:
-//   Linux: X11 Window id (XID) of the Qt widget   Windows: HWND   macOS: NSView*
+//   Unix-like: GtkBox* of the tab page (the WPE GTK widget is appended to it)
+//   Windows: HWND   macOS: NSView*
 struct NativeHandle {
     void* value = nullptr;
     NativeHandle() = default;
@@ -145,8 +147,5 @@ public:
 // Implemented by the platform engine translation unit (one per platform).
 std::unique_ptr<BrowserEngine> createBrowserEngine(const EngineOptions& options);
 
-// Linux/WebKitGTK: processes pending GTK and WebKit events. The Qt UI calls this from a timer
-// because Qt owns the main loop while WebKitGTK needs its GLib main context pumped.
-void linuxPumpGtkEvents();
 
 } // namespace browser

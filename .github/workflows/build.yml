@@ -2,7 +2,9 @@ name: Build
 
 # Active platforms build directly on GitHub-hosted runners. No SSH, no self-hosted
 # runner, no secrets or repository variables are needed.
-#   linux   - Ubuntu 24.04: Qt 6 + WebKitGTK, core tests, tar.gz package
+#   unix    - Debian sid container (WPE WebKit 2.54 + WPEPlatformGTK + GTK4, no Qt, no
+#             WebKitGTK): compile check, core tests, source tarball for BSD/illumos/Solaris/
+#             OpenIndiana and other Unix-like systems
 #   windows - Windows Server 2022: WebKit WinCairo built from source + Qt 6, browser exe + zip
 #             Pinned to windows-2022 (Visual Studio 2022 + LLVM 20). windows-latest now
 #             ships Visual Studio 2026, whose MSVC STL 14.52 requires Clang 22 or newer,
@@ -37,7 +39,7 @@ on:
         required: false
         default: ''
       platform:
-        description: Platforms to build (all = linux, windows, android; macOS and iOS are temporarily disabled)
+        description: Platforms to build (all = unix, windows, android; macOS and iOS are temporarily disabled)
         required: false
         default: all
       webkit_ref:
@@ -58,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       ref: ${{ steps.matrix.outputs.ref }}
-      run_linux: ${{ steps.matrix.outputs.run_linux }}
+      run_unix: ${{ steps.matrix.outputs.run_unix }}
       run_windows: ${{ steps.matrix.outputs.run_windows }}
       run_android: ${{ steps.matrix.outputs.run_android }}
     steps:
@@ -72,14 +74,14 @@ jobs:
           set -euo pipefail
           ref="${INPUT_REF}"
           if [[ -z "${ref}" ]]; then ref="${GITHUB_SHA}"; fi
-          all=(linux windows android)
+          all=(unix windows android)
           declare -A known=(
-            [linux]=run_linux
+            [unix]=run_unix
             [windows]=run_windows
             [android]=run_android
           )
           declare -A flags=(
-            [run_linux]=false
+            [run_unix]=false
             [run_windows]=false
             [run_android]=false
           )
@@ -95,74 +97,59 @@ jobs:
             flags[${known[$p]}]=true
           done
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
-          for k in run_linux run_windows run_android; do
+          for k in run_unix run_windows run_android; do
             echo "${k}=${flags[$k]}" >> "${GITHUB_OUTPUT}"
           done
           printf 'Selected: %s\n' "${selected[*]}"
 
-  linux:
-    name: Linux build + tests
+  unix:
+    name: Unix-like build (WPE WebKit + GTK4) + tests
     needs: select
-    if: needs.select.outputs.run_linux == 'true'
+    if: needs.select.outputs.run_unix == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.select.outputs.ref }}
 
-      - name: Install build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config python3 \
-            qt6-base-dev libwebkit2gtk-4.1-dev libx11-dev libgl1-mesa-dev
-
-      - name: Build
+      - name: Build and test in Debian sid (WPE WebKit 2.54 + GTK4)
         shell: bash
         run: |
           set +e
-          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" BUILD_TYPE=Release bash scripts/build-linux.sh 2>&1 | tee linux-build.log
+          BUILD_DIR=/tmp/build-unix BUILD_TYPE=Release docker run --rm \
+            --volume "${GITHUB_WORKSPACE}:/src" --workdir /src \
+            --env BUILD_DIR=/tmp/build-unix --env BUILD_TYPE=Release \
+            debian:sid bash -lc 'bash ci/unix-container.sh' 2>&1 | tee unix-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
-            bash ci/annotate-log.sh linux-build.log 40
+            bash ci/annotate-log.sh unix-build.log 40
             exit "${code}"
           fi
 
-      - name: Run core tests
-        shell: bash
-        run: |
-          set +e
-          ./build-cmake/core_tests 2>&1 | tee linux-tests.log
-          code=${PIPESTATUS[0]}
-          if [ "${code}" -ne 0 ]; then
-            bash ci/annotate-log.sh linux-tests.log 30
-            exit "${code}"
-          fi
-
-      - name: Package
+      - name: Package Unix source (BSD, illumos/Solaris/OpenIndiana, other Unix)
         shell: bash
         run: |
           set -euo pipefail
-          BUILD_DIR="${GITHUB_WORKSPACE}/build-cmake" bash scripts/package-linux.sh --no-build
+          PACKAGE_SUFFIX="${GITHUB_RUN_ID}" bash scripts/package-unix.sh
 
-      - name: Upload Linux build logs
+      - name: Upload Unix build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: linux-build-log-${{ github.run_id }}
+          name: unix-build-log-${{ github.run_id }}
           path: "*.log"
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload Linux package
+      - name: Upload Unix source package
         uses: actions/upload-artifact@v4
         with:
-          name: webkit-browser-linux-${{ github.run_id }}
-          path: dist/webkit-browser-linux-*.tar.gz
+          name: webkit-browser-unix-${{ github.run_id }}
+          path: |
+            dist/webkit-browser-unix-*.tar.gz
+            dist/webkit-browser-unix-*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 30
 

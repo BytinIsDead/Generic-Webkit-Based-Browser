@@ -1,7 +1,8 @@
 name: Release
 
-# Publishes a GitHub Release with the Linux tar.gz, Windows zip and Android APK produced by
-# a successful Build workflow run for a push to main. Running as a separate workflow keeps
+# Publishes a GitHub Release with the Unix source tar.gz (BSD/illumos/Solaris/OpenIndiana),
+# Windows zip and Android APK produced by a successful Build workflow run for a push to main.
+# Running as a separate workflow keeps
 # release uploads out of the Build workflow's cancel-in-progress concurrency group.
 #   workflow_run     - normal path: after each successful Build run for a push to main
 #   push (this file) - republishes the newest successful Build run after a release change
@@ -67,11 +68,11 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "Publishing artifacts from Build run ${run_number} (${run_sha})"
 
-      - name: Download Linux package
+      - name: Download Unix source package
         uses: actions/download-artifact@v4
         with:
-          name: webkit-browser-linux-${{ steps.build.outputs.run_id }}
-          path: release-assets/linux
+          name: webkit-browser-unix-${{ steps.build.outputs.run_id }}
+          path: release-assets/unix
           run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
@@ -129,11 +130,11 @@ jobs:
 
           ## Downloads
 
-          - **Linux** — \`webkit-browser-linux-*.tar.gz\` (Qt 6 + WebKitGTK desktop browser)
+          - **Unix-like (FreeBSD, OpenBSD, NetBSD, illumos/Solaris/OpenIndiana, other Unix)** — \`webkit-browser-unix-*.tar.gz\` (source package: WPE WebKit 2.54 + WPEPlatformGTK + native GTK4 window, no Qt, no WebKitGTK; see \`docs/build-unix.md\`)
           - **Windows** — \`webkit-browser-windows-*.zip\` (WinCairo + Qt 6 desktop browser)
           - **Android** — \`webkit-browser-android-debug.apk\` (debug APK, WPEView)
 
-          The release assets are the same artifacts uploaded by this build run. Core tests passed in its Linux job before this release was created.
+          The release assets are the same artifacts uploaded by this build run. Core tests passed in its Unix job (WPE WebKit + GTK4 compile check) before this release was created.
           EOF
             if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
               gh release upload "$RELEASE_TAG" release-files/* --clobber

@@ -12,7 +12,7 @@ app is a thin native shell over WebKit — no Chromium, no Qt WebEngine, no bund
 
 * macOS 13 (Ventura) or newer. macOS 15.4 or newer is needed for the native
   `WKWebExtension` Manifest V2/V3 extension loader. On older systems the browser's own Manifest V2
-  engine (the same one Linux uses) runs the extensions.
+  engine (the same one the Windows/Linux Qt desktop uses) runs the extensions.
 * Xcode Command Line Tools (clang, Objective-C++ toolchain, system WebKit framework headers and
   SDK):
 
@@ -69,14 +69,14 @@ links Cocoa, Foundation and WebKit. `desktop/mac/share.mm` provides the native s
 
 ## Command line options
 
-The same options as on Linux are available when you start the binary directly, for example:
+The same Qt desktop options as on Windows are available when you start the binary directly, for example:
 
 ```bash
 "build-cmake/WebKit Browser.app/Contents/MacOS/webkit-browser" --data-dir ~/wb-profile --theme dark
 ```
 
 `--private`, `--install-extension <folder>`, `--screenshot <file>`, `--exit-after <ms>` and URL /
-search arguments work the same way as documented in `docs/build-linux.md`.
+search arguments work the same way as documented in the README Qt desktop notes.
 
 ## Tests
 
@@ -127,15 +127,16 @@ The CMake build already produces an app bundle. For distribution:
     `<WebKit/WKWebExtension.h>` exists; guarded with `@available(macOS 15.4, *)`).
     `WKWebExtension` accepts both Manifest V2 and V3.
   * Otherwise (or when the host uses the JavaScript bridge): the shared Manifest V2 engine runs
-    the same way as on Linux — `chrome.*` shim (`resources/js/shim.js`) over the
+    the same way as on the Windows Qt desktop — `chrome.*` shim (`resources/js/shim.js`) over the
     `window.webkit.messageHandlers.safariExt` message handler and injected content scripts.
-* **Developer extras.** The `developerExtras` engine option is honoured on Linux (WebKitGTK)
-  and Windows (WinCairo). WKWebView has no public API to enable developer extras, so macOS
+* **Developer extras.** The `developerExtras` engine option is honoured on Unix-like systems
+  (WPE WebKit) and Windows (WinCairo). WKWebView has no public API to enable developer extras, so macOS
   leaves the option off.
 
 ## What is verified
 
-The shared C++ core, the Qt UI sources and the CMake project are built and tested on Linux.
+The shared C++ core is built and tested on CI; the Windows Qt desktop and the Unix-like WPE +
+GTK4 port are built in CI. The Qt UI sources are not compiled on the Linux CI runner anymore.
 Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm` compiled far enough to
 find one fixed error (`WKPreferences.developerExtrasEnabled` is not public API); a complete
 macOS build and run has not been verified yet. Build it on a Mac with the commands above.

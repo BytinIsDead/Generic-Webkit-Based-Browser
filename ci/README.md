@@ -1,7 +1,9 @@
 # CI: GitHub-hosted builds (plus optional SSH + `screen` hosts)
 
-`.github/workflows/build.yml` now builds the active Linux, Windows and Android targets
-directly on GitHub-hosted runners (the macOS and iOS jobs are temporarily disabled). No SSH
+`.github/workflows/build.yml` builds the active Unix-like (WPE WebKit 2.54 + GTK4, compiled in a
+Debian sid container), Windows and Android targets directly on GitHub-hosted runners (the macOS
+and iOS jobs are temporarily disabled). `.github/workflows/unix.yml` runs the same Unix compile
+check on `freebuff/**` feature branches. No SSH
 key, host variable or self-hosted runner is needed.
 `.github/workflows/build-webkit-runners.yml` runs the long WebKit-from-source targets
 (`windows-wincairo`, `android-wpe`) on GitHub-hosted runners as well.
@@ -52,13 +54,15 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/scripts/trigger.sh` | convenience one-shot: remote-build + poll + fetch |
 | `ci/scripts/list-screens.sh` | list `webkit-build*` screen sessions on a host |
 | `ci/scripts/attach.sh` | attach to a screen session or `tail -f` its remote log |
-| `ci/platforms/linux.sh` | CMake build + tests + Linux tar.gz package |
+| `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + GTK4, build pinned WPEPlatformGTK, build Unix port, run core tests |
+| `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + GTK4) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
 | `ci/platforms/windows.sh` | build WebKit WinCairo from source + browser + Windows zip |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
-| `.github/workflows/build.yml` | hosted builds for linux, windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) |
+| `.github/workflows/build.yml` | hosted builds for unix (Debian sid container), windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) |
+| `.github/workflows/unix.yml` | fast Unix port compile + core tests on `freebuff/**` branches |
 | `.github/workflows/release.yml` | publishes a GitHub Release with the run's artifacts after a green `Build` run for a push to `main` |
 | `.github/workflows/build-webkit-runners.yml` | hosted WebKit-from-source builds (hours) |
 

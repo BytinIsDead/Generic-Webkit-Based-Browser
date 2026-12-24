@@ -4,9 +4,13 @@ project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
 
 # ------------------------------------------------------------------------------------------------
 # WebKit Browser — a Safari-style browser built only on WebKit ports.
-#   Linux   : WebKitGTK (webkit2gtk-4.1) embedded via X11 in the Qt 6 window
-#   macOS   : WKWebView (system WebKit, AppKit)
-#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit)
+#   Unix-like (FreeBSD/OpenBSD/NetBSD, illumos/Solaris/OpenIndiana, other Unix):
+#       WPE WebKit 2.54 (wpe-webkit-2.0 + WPEPlatform 2.54) rendered through
+#       WPEPlatformGTK (wpe-platform-gtk-1.0) in a native GTK4 window — no Qt, no WebKitGTK.
+#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + Qt 6
+#   macOS   : WKWebView (system WebKit, AppKit) + Qt 6
+#   iOS     : WKWebView + WKWebExtension (Swift, Xcode project)
+#   Android : WPE WebKit through WPEView (Gradle project)
 # There is no Chromium/Blink code and no Rust anywhere in this build.
 # ------------------------------------------------------------------------------------------------
 
@@ -26,6 +30,7 @@ endif()
 
 option(WB_ENABLE_ASAN "Build with AddressSanitizer (GCC/Clang)" OFF)
 option(WB_BUILD_TESTS "Build the shared-core test program when core/tests/core_tests.cpp exists" ON)
+option(WB_UNIX_LTO "Link-time optimization for the Unix-like (WPE + GTK4) port" ON)
 
 if(WB_ENABLE_ASAN AND NOT MSVC)
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
@@ -65,6 +70,7 @@ target_compile_definitions(browser_core PUBLIC
 # Platform engine (one WebKit port per platform, behind browser::BrowserEngine)
 # ------------------------------------------------------------------------------------------------
 set(WB_ENGINE_SOURCES "")
+set(WB_UNIX_PORT FALSE)
 
 if(WIN32)
     # --- Windows: WebKit Windows port (WinCairo) -------------------------------------------------
@@ -125,53 +131,92 @@ elseif(APPLE)
         "-framework WebKit")
 
 else()
-    # --- Linux (and other Unix): WebKitGTK embedded through X11 ---------------------------------
+    # --- Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): WPE WebKit + GTK4 ---------------
+    # WPE WebKit 2.54 provides the engine; WPEPlatformGTK embeds its view into a plain GTK4 widget.
+    # Qt and WebKitGTK are not used on this target. WPEPlatformGTK is not packaged by most distros
+    # yet; scripts/build-unix.sh and docs/build-unix.md show how to build it from source.
+    set(WB_UNIX_PORT TRUE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
-    find_package(X11 REQUIRED)
+    pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.16)
+    pkg_check_modules(WPEWEBKIT REQUIRED IMPORTED_TARGET wpe-webkit-2.0>=2.54)
+    pkg_check_modules(WPEPLATFORMGTK REQUIRED IMPORTED_TARGET wpe-platform-gtk-1.0)
+    pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 
-    set(WB_ENGINE_SOURCES engine/linux/engine_webkitgtk.cpp)
+    set(WB_ENGINE_SOURCES engine/unix/engine_wpe.cpp)
     add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
     target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_compile_definitions(browser_engine PRIVATE WB_UNIX_PORT=1)
     target_link_libraries(browser_engine PUBLIC
         browser_core
-        PkgConfig::WEBKIT2GTK
-        X11::X11)
+        PkgConfig::WPEWEBKIT
+        PkgConfig::WPEPLATFORMGTK
+        PkgConfig::GTK4)
+
+    # Size/RAM/CPU optimizations: size-optimized code, one section per function/data so the linker
+    # drops unused code (core is static and only a subset is used), optional LTO.
+    set(WB_UNIX_OPT_FLAGS -Os -ffunction-sections -fdata-sections)
+    if(WB_UNIX_LTO)
+        list(APPEND WB_UNIX_OPT_FLAGS -flto)
+    endif()
+    target_compile_options(browser_core PRIVATE ${WB_UNIX_OPT_FLAGS})
+    target_compile_options(browser_engine PRIVATE ${WB_UNIX_OPT_FLAGS})
 endif()
 
 # ------------------------------------------------------------------------------------------------
-# Desktop application (Qt 6 Widgets; maps every platform's native WebKit view into its window)
+# Application
 # ------------------------------------------------------------------------------------------------
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
-if(WIN32)
-    # QtSql lets the desktop host write imported Firefox cookies into the WinCairo cookie database.
-    find_package(Qt6 6.2 REQUIRED COMPONENTS Sql)
-endif()
+if(WIN32 OR APPLE)
+    # Desktop Qt 6 frontend (kept for Windows and macOS only).
+    find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
+    if(WIN32)
+        # QtSql lets the desktop host write imported Firefox cookies into the WinCairo cookie database.
+        find_package(Qt6 6.2 REQUIRED COMPONENTS Sql)
+    endif()
 
-file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
+    file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
 
-add_executable(webkit-browser ${WB_DESKTOP_SOURCES})
-target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src")
-target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets Qt6::Network)
-target_compile_definitions(webkit-browser PRIVATE
-    WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+    add_executable(webkit-browser ${WB_DESKTOP_SOURCES})
+    target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src")
+    target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets Qt6::Network)
+    target_compile_definitions(webkit-browser PRIVATE
+        WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
 
-if(WIN32)
-    target_link_libraries(webkit-browser PRIVATE Qt6::Sql)
-    set_target_properties(webkit-browser PROPERTIES WIN32_EXECUTABLE TRUE)
-endif()
+    if(WIN32)
+        target_link_libraries(webkit-browser PRIVATE Qt6::Sql)
+        set_target_properties(webkit-browser PROPERTIES WIN32_EXECUTABLE TRUE)
+    endif()
 
-if(APPLE)
-    target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
-    set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    set_target_properties(webkit-browser PROPERTIES
-        MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_BUNDLE_NAME "GWB"
-        MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
-        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+    if(APPLE)
+        target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
+        set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set_target_properties(webkit-browser PROPERTIES
+            MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_BUNDLE_NAME "GWB"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "com.webkitbrowser.macos"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+    endif()
+else()
+    # Lean Unix-like frontend: native GTK4 Firefox-style window, WPE WebKit pages, no Qt.
+    file(GLOB WB_UNIX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unix/src/*.cpp")
+    add_executable(webkit-browser ${WB_UNIX_SOURCES})
+    target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unix/src")
+    target_link_libraries(webkit-browser PRIVATE
+        browser_core
+        browser_engine
+        PkgConfig::GTK4
+        PkgConfig::WPEWEBKIT
+        PkgConfig::WPEPLATFORMGTK
+        PkgConfig::LIBSOUP)
+    target_compile_definitions(webkit-browser PRIVATE
+        WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+    target_compile_options(webkit-browser PRIVATE ${WB_UNIX_OPT_FLAGS})
+    target_link_options(webkit-browser PRIVATE -Wl,--gc-sections)
+    if(WB_UNIX_LTO)
+        target_link_options(webkit-browser PRIVATE -flto)
+    endif()
 endif()
 
 # ------------------------------------------------------------------------------------------------
@@ -181,9 +226,9 @@ include(GNUInstallDirs)
 
 if(UNIX AND NOT APPLE)
     install(TARGETS webkit-browser RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/webkit-browser.desktop"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/unix/webkit-browser.desktop"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/webkit-browser.svg"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/unix/webkit-browser.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/webkit-browser/resources"
