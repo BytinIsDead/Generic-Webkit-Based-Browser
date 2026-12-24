@@ -139,7 +139,11 @@ jobs:
               gh release upload "$RELEASE_TAG" release-files/* --clobber
               gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
             else
-              gh release create "$RELEASE_TAG" release-files/* --target "$RUN_SHA" --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
+              # Do not pass --target: a tag pointing at an older commit whose .github/workflows
+              # files differ from the default branch needs workflows: write, which GITHUB_TOKEN
+              # cannot have (HTTP 403 Resource not accessible by integration). Without --target
+              # the tag is created at the default branch tip, and the notes name the built commit.
+              gh release create "$RELEASE_TAG" release-files/* --title "$RELEASE_TITLE" --notes-file release-notes.md --latest
             fi
           } 2>&1 | tee "${log}"
           code="${PIPESTATUS[0]}"
