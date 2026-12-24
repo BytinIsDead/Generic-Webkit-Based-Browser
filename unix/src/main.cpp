@@ -348,6 +348,7 @@ public:
         removeSource(openIdle_);
         removeSource(actionIdle_);
         removeSource(redrawIdle_);
+        removeSource(shutdownIdle_);
         for (auto& tab : tabs_) {
             removeSource(tab->crashTimer);
         }
@@ -1141,12 +1142,17 @@ private:
         g_main_loop_unref(dialog_.loop);
         dialog_.loop = nullptr;
         dialog_.active = false;
-        if (!closing_) {
-            overlay_ = Overlay::NoOverlay;
-            focus_ = Focus::Web;
-            if (activeTab() && activeTab()->engine)
-                activeTab()->engine->setFocus();
+        if (pendingShutdown_ || closing_) {
+            // The host asked to close the window while the dialog was open. The idle callback
+            // scheduled by requestClose shuts down after WebKit's dialog callback returns.
+            accepted = false;
+            response.clear();
+            return false;
         }
+        overlay_ = Overlay::NoOverlay;
+        focus_ = Focus::Web;
+        if (activeTab() && activeTab()->engine)
+            activeTab()->engine->setFocus();
         requestRedraw();
         return true;
     }
@@ -1327,6 +1333,8 @@ private:
             commitSettingsField();
         overlay_ = Overlay::NoOverlay;
         settingsField_ = SettingField::NoField;
+        if (focus_ == Focus::Web && activeTab() && activeTab()->engine)
+            activeTab()->engine->setFocus();
         requestRedraw();
     }
 
@@ -1515,12 +1523,30 @@ private:
         if (closing_)
             return;
         if (dialog_.active) {
+            // A script dialog runs a nested main loop inside a WebKit callback; tear the engine
+            // down from an idle callback only after that callback has unwound.
+            pendingShutdown_ = true;
             finishDialog(false);
             dialog_.accepted = false;
+            if (!shutdownIdle_)
+                shutdownIdle_ = g_idle_add(&BrowserWindow::onShutdownIdle, this);
+            return;
         }
         prepareForExit();
         if (loop_)
             g_main_loop_quit(loop_);
+    }
+
+    static gboolean onShutdownIdle(gpointer data)
+    {
+        auto* self = static_cast<BrowserWindow*>(data);
+        self->shutdownIdle_ = 0;
+        if (self->pendingShutdown_ && !self->closing_) {
+            self->prepareForExit();
+            if (self->loop_)
+                g_main_loop_quit(self->loop_);
+        }
+        return G_SOURCE_REMOVE;
     }
 
     void prepareForExit()
@@ -1748,7 +1774,38 @@ private:
         if (button.window != win_)
             return;
 
+        // Wheel buttons scroll the page or the history list; they must never activate overlay
+        // buttons or rows (a wheel event carries a button number just like a click).
+        if (button.button >= Button4 && button.button <= 7) {
+            if (overlay_ == Overlay::History && (button.button == Button4 || button.button == Button5)) {
+                computeHistoryLayout();
+                if (historyPanelR_.contains(button.x, button.y))
+                    handleHistoryScroll(button.button == Button4 ? -1 : 1);
+            } else if (overlay_ == Overlay::NoOverlay && contentR_.contains(button.x, button.y)) {
+                focusWebOnContentClick();
+                Tab* tab = activeTab();
+                if (tab && tab->engine)
+                    tab->engine->handleNativeEvent(&event);
+            }
+            return;
+        }
+
         if (overlay_ == Overlay::Dialog) {
+            if (csd_ && tabBarR_.contains(button.x, button.y)) {
+                if (closeR_.contains(button.x, button.y)) {
+                    requestClose();
+                    return;
+                }
+                if (maxR_.contains(button.x, button.y)) {
+                    toggleMaximize();
+                    return;
+                }
+                if (minR_.contains(button.x, button.y)) {
+                    XIconifyWindow(dpy_, win_, screen_);
+                    XFlush(dpy_);
+                    return;
+                }
+            }
             computeDialogLayout();
             if (dialog_.field && dialogFieldR_.contains(button.x, button.y)) {
                 focus_ = Focus::DialogField;
@@ -1878,15 +1935,6 @@ private:
             return;
         }
 
-        if (button.button >= Button4 && button.button <= 7) {
-            if (contentR_.contains(button.x, button.y)) {
-                focusWebOnContentClick();
-                Tab* tab = activeTab();
-                if (tab && tab->engine)
-                    tab->engine->handleNativeEvent(&event);
-            }
-            return;
-        }
         if (button.button != Button1 && button.button != Button2 && button.button != Button3)
             return;
 
@@ -2038,6 +2086,10 @@ private:
     void handleDialogKey(const XKeyEvent& key, KeySym keysym, const char* buffer, int length, bool ctrl, bool alt)
     {
         (void)key;
+        if (ctrl && keysym == XK_q) {
+            requestClose();
+            return;
+        }
         if (dialog_.field) {
             if (ctrl && keysym == XK_a) {
                 dialog_.text.clear();
@@ -2238,15 +2290,24 @@ private:
         }
 
         XKeyEvent copy = key;
-        KeySym keysym = XLookupKeysym(&copy, (key.state & ShiftMask) ? 1 : 0);
-        if (keysym == NoSymbol)
-            keysym = XLookupKeysym(&copy, 0);
-        KeySym dummy = NoSymbol;
         char buffer[16];
         std::memset(buffer, 0, sizeof(buffer));
-        int length = XLookupString(&copy, buffer, static_cast<int>(sizeof(buffer) - 1), &dummy, nullptr);
+        KeySym translated = NoSymbol;
+        int length = XLookupString(&copy, buffer, static_cast<int>(sizeof(buffer) - 1), &translated, nullptr);
         if (length < 0)
             length = 0;
+        // XLookupString applies Shift, Caps Lock, AltGr (Mode_switch) and dead keys through XKB.
+        KeySym keysym = translated;
+        if (keysym == NoSymbol)
+            keysym = XLookupKeysym(&copy, (key.state & ShiftMask) ? 1 : 0);
+        if (keysym == NoSymbol)
+            keysym = XLookupKeysym(&copy, 0);
+        // Normalise shifted symbols so Ctrl+Shift+P, Ctrl+Shift+R and Ctrl+Shift+Tab match the
+        // unshifted shortcut table; text insertion uses the translated buffer above.
+        if (keysym >= XK_A && keysym <= XK_Z)
+            keysym = static_cast<KeySym>(keysym - XK_A + XK_a);
+        else if (keysym == XK_ISO_Left_Tab)
+            keysym = XK_Tab;
         bool ctrl = (key.state & ControlMask) != 0;
         bool shift = (key.state & ShiftMask) != 0;
         bool alt = (key.state & Mod1Mask) != 0;
@@ -2774,7 +2835,8 @@ private:
     {
         computeDialogLayout();
         setColor(cr, 0x000000, 0.38);
-        cairo_rectangle(cr, 0, 0, width_, height_);
+        int scrimTop = (csd_ && tabBarR_.valid()) ? tabBarR_.y + tabBarR_.h : 0;
+        cairo_rectangle(cr, 0, scrimTop, width_, height_ - scrimTop);
         cairo_fill(cr);
         drawPanel(cr, dialogPanelR_);
         Rect titleRect { dialogPanelR_.x + 20, dialogPanelR_.y + 12, dialogPanelR_.w - 40, 22 };
@@ -2810,8 +2872,10 @@ private:
     GMainLoop* loop_ = nullptr;
     GSource* watchSource_ = nullptr;
     guint redrawIdle_ = 0;
+    guint shutdownIdle_ = 0;
     bool needRedraw_ = false;
     bool closing_ = false;
+    bool pendingShutdown_ = false;
     bool csd_ = false;
     bool maximized_ = false;
     bool windowFocused_ = false;

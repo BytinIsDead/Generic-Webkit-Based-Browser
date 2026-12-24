@@ -277,6 +277,8 @@ public:
         if (visible_) {
             syncGeometry();
         } else {
+            if (focused_)
+                releaseFocus();
             pointerInside_ = false;
             if (wpeView_)
                 wpe_view_unmap(wpeView_);
@@ -995,8 +997,11 @@ private:
         if (!wpeView_)
             return;
         XKeyEvent copy = key;
-        int level = (key.state & ShiftMask) ? 1 : 0;
-        KeySym keysym = XLookupKeysym(&copy, level);
+        char buffer[16];
+        KeySym keysym = NoSymbol;
+        XLookupString(&copy, buffer, static_cast<int>(sizeof(buffer)), &keysym, nullptr);
+        if (keysym == NoSymbol)
+            keysym = XLookupKeysym(&copy, (key.state & ShiftMask) ? 1 : 0);
         if (keysym == NoSymbol)
             keysym = XLookupKeysym(&copy, 0);
         WPEEvent* event = wpe_event_keyboard_new(press ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP, wpeView_,
