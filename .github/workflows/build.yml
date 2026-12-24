@@ -10,7 +10,8 @@ name: Build
 #   android - Ubuntu: Gradle + Android SDK, WPEView APK
 # Publishing a GitHub Release with those artifacts is done by release.yml, triggered when
 # this workflow completes successfully for a push to main (separate concurrency group, so a
-# new push cannot cancel an in-flight release upload).
+# new push cannot cancel an in-flight release upload). Pushes that change only docs or
+# workflow files do not start an app build.
 # macOS and iOS CI jobs are TEMPORARILY DISABLED. Their source code, local build scripts
 # (scripts/build-macos.sh, ci/platforms/macos.sh, ci/platforms/ios.sh) and docs stay in the repo.
 # The WinCairo build on Windows is the longest job; its WebKit checkout and Release build
@@ -22,6 +23,11 @@ name: Build
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '.github/workflows/**'
+      - 'README.md'
+      - 'ci/README.md'
+      - 'resources/filters/README.md'
   pull_request:
     branches: [main]
   workflow_dispatch:

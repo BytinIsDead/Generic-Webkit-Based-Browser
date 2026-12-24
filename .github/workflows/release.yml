@@ -3,11 +3,19 @@ name: Release
 # Publishes a GitHub Release with the Linux tar.gz, Windows zip and Android APK produced by
 # a successful Build workflow run for a push to main. Running as a separate workflow keeps
 # release uploads out of the Build workflow's cancel-in-progress concurrency group.
+#   workflow_run     - normal path: after each successful Build run for a push to main
+#   push (this file) - republishes the newest successful Build run after a release change
+#   workflow_dispatch - manual retry for the newest successful Build run
 on:
   workflow_run:
     workflows: ["Build"]
     types: [completed]
     branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -20,44 +28,80 @@ concurrency:
 jobs:
   release:
     name: GitHub Release
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Resolve build run
+        id: build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          WF_ID: ${{ github.event.workflow_run.id }}
+          WF_NUMBER: ${{ github.event.workflow_run.run_number }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            run_id="${WF_ID}"
+            run_number="${WF_NUMBER}"
+            run_sha="${WF_SHA}"
+            run_branch="${WF_BRANCH}"
+          else
+            # Release workflow changes and manual runs publish the newest successful push build on main.
+            line="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?branch=main&event=push&status=success&per_page=1"               --jq '.workflow_runs[0] | "\(.id) \(.run_number) \(.head_sha) \(.head_branch)"')"
+            if [ -z "${line}" ] || [ "${line}" = "null" ]; then
+              echo "No successful Build workflow run for main was found" >&2
+              exit 1
+            fi
+            read -r run_id run_number run_sha run_branch <<< "${line}"
+          fi
+          {
+            echo "run_id=${run_id}"
+            echo "run_number=${run_number}"
+            echo "run_sha=${run_sha}"
+            echo "run_branch=${run_branch}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Publishing artifacts from Build run ${run_number} (${run_sha})"
+
       - name: Download Linux package
         uses: actions/download-artifact@v4
         with:
-          name: webkit-browser-linux-${{ github.event.workflow_run.id }}
+          name: webkit-browser-linux-${{ steps.build.outputs.run_id }}
           path: release-assets/linux
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Download Windows package
         uses: actions/download-artifact@v4
         with:
-          name: webkit-browser-windows-${{ github.event.workflow_run.id }}
+          name: webkit-browser-windows-${{ steps.build.outputs.run_id }}
           path: release-assets/windows
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
-          name: webkit-browser-android-${{ github.event.workflow_run.id }}
+          name: webkit-browser-android-${{ steps.build.outputs.run_id }}
           path: release-assets/android
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: gwb-build-${{ github.event.workflow_run.run_number }}
-          RELEASE_TITLE: GWB build ${{ github.event.workflow_run.run_number }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: gwb-build-${{ steps.build.outputs.run_number }}
+          RELEASE_TITLE: GWB build ${{ steps.build.outputs.run_number }}
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+          RUN_NUMBER: ${{ steps.build.outputs.run_number }}
+          RUN_SHA: ${{ steps.build.outputs.run_sha }}
+          RUN_BRANCH: ${{ steps.build.outputs.run_branch }}
         run: |
           set -euo pipefail
           mkdir -p release-files
