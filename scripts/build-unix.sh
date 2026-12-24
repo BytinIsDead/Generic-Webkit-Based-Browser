@@ -28,14 +28,15 @@ check_module "glib-2.0" "GLib 2 development files"
 check_module "x11" "X11 client library development files"
 check_module "cairo-xlib" "cairo with Xlib surface support"
 check_module "egl" "EGL development files"
+check_module "glesv2" "OpenGL ES 2 development files (GLES2 GPU compositor)"
 check_module "libsoup-3.0" "libsoup 3 development files"
 
 if [ "${missing}" -ne 0 ]; then
     cat >&2 <<'EOF'
 
 Install the missing packages with your system package manager (for example build-essential,
-libwpewebkit-2.0-dev, libx11-dev, libcairo2-dev, libegl-dev, libgl-dev and libsoup-3.0-dev on
-Debian/Ubuntu). WPE WebKit 2.54 or newer is required.
+libwpewebkit-2.0-dev, libx11-dev, libcairo2-dev, libegl-dev, libgl-dev, libgles-dev and
+libsoup-3.0-dev on Debian/Ubuntu). WPE WebKit 2.54 or newer is required.
 
 See docs/build-unix.md for package names on FreeBSD, OpenBSD, NetBSD, OpenIndiana/Solaris
 and other Unix-like systems.

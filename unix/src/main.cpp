@@ -773,7 +773,12 @@ private:
         tab->id = nextTabId_++;
         tab->privateMode = privateMode;
         tab->zoom = shield_.settings.defaultZoom > 0.1 ? shield_.settings.defaultZoom : 1.0;
-        tab->pendingUrl = url.empty() ? std::string(kStartPageUrl) : url;
+        std::string target = url;
+        if (!target.empty() && !isStartPageUrl(target)) {
+            AddressInput input = classifyInput(target, shield_.settings.searchEngine);
+            target = input.kind == InputKind::StartPage || input.url.empty() ? std::string(kStartPageUrl) : input.url;
+        }
+        tab->pendingUrl = target.empty() ? std::string(kStartPageUrl) : target;
         tab->url = tab->pendingUrl;
         tab->title = isStartPageUrl(tab->url) ? std::string("Start Page") : hostFromUrl(tab->url);
         int index = static_cast<int>(tabs_.size());

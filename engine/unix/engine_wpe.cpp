@@ -119,6 +119,7 @@ public:
             return it->second.get();
         auto compositor = std::unique_ptr<EglCompositor>(new EglCompositor());
         if (!compositor->initialize(eglDisplay)) {
+            compositor->destroy();
             std::fprintf(stderr, "gwb: EGL image compositor unavailable; GPU buffers fall back to CPU copies\n");
             cache.emplace(eglDisplay, nullptr);
             return nullptr;
@@ -294,6 +295,28 @@ private:
         glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         return position_ >= 0 && sampler_ >= 0;
+    }
+
+    // Releases partial EGL/GL state after a failed initialize().
+    void destroy()
+    {
+        if (display_ == EGL_NO_DISPLAY)
+            return;
+        if (context_ != EGL_NO_CONTEXT) {
+            if (surface_ != EGL_NO_SURFACE && eglMakeCurrent(display_, surface_, surface_, context_) == EGL_TRUE) {
+                if (fbo_) glDeleteFramebuffers(1, &fbo_);
+                if (fboTexture_) glDeleteTextures(1, &fboTexture_);
+                if (vbo_) glDeleteBuffers(1, &vbo_);
+                if (program_) glDeleteProgram(program_);
+                eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            }
+            if (surface_ != EGL_NO_SURFACE)
+                eglDestroySurface(display_, surface_);
+            eglDestroyContext(display_, context_);
+            surface_ = EGL_NO_SURFACE;
+            context_ = EGL_NO_CONTEXT;
+        }
+        display_ = EGL_NO_DISPLAY;
     }
 
     bool ensureFramebuffer(int width, int height)
