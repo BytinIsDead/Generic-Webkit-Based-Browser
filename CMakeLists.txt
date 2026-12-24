@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.21)
 
 project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
 
+if(MSVC)
+    # Static MSVC runtime for every target (core, WinCairo engine and the native Windows frontend),
+    # so the stripped Windows package does not need the Visual C++ redistributable DLLs.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # ------------------------------------------------------------------------------------------------
 # WebKit Browser — a Safari-style browser built only on WebKit ports.
 #   Unix-like (FreeBSD/OpenBSD/NetBSD, illumos/Solaris/OpenIndiana, other Unix):
@@ -199,7 +205,6 @@ if(WIN32)
         # Size-optimized release build; drop unused functions and data at link time.
         target_compile_options(webkit-browser PRIVATE /utf-8 /O1 /Gy /Gw)
         target_link_options(webkit-browser PRIVATE /OPT:REF /OPT:ICF)
-        set_property(TARGET webkit-browser PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
 elseif(APPLE)
     # Desktop Qt 6 frontend (macOS only; Windows uses the native Win32/GDI+ frontend above).
