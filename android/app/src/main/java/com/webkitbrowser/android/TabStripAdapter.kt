@@ -1,5 +1,6 @@
 package com.webkitbrowser.android
 
+import android.content.res.ColorStateList
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -8,7 +9,7 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 
-/** Horizontal tab strip: favicon, title, close button per tab. */
+/** Old Safari tab strip: close box on the left, favicon and title per tab. */
 class TabStripAdapter(
     private val favicons: FaviconStore,
     private val onClick: (Int) -> Unit,
@@ -39,8 +40,12 @@ class TabStripAdapter(
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val tab = items[position]
-        holder.itemView.isSelected = tab.id == activeId
+        val selected = tab.id == activeId
+        holder.itemView.isSelected = selected
         holder.title.text = tab.displayTitle()
+        val ink = holder.itemView.context.getColor(if (selected) R.color.ios_top_ink else R.color.ios_icon)
+        holder.title.setTextColor(ink)
+        holder.close.imageTintList = ColorStateList.valueOf(ink)
         val bmp = if (tab.faviconKey.isNotEmpty()) favicons.loadCached(tab.faviconKey) else null
         if (bmp != null) holder.favicon.setImageBitmap(bmp) else holder.favicon.setImageResource(R.drawable.ic_globe)
         holder.itemView.setOnClickListener { onClick(tab.id) }

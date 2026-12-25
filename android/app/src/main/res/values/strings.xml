@@ -30,5 +30,7 @@
     <string name="action_zoom_reset">Actual Size</string>
     <string name="action_find">Find on Page</string>
     <string name="action_more">More</string>
+    <string name="action_tabs">Tabs</string>
+    <string name="title_pages">Pages</string>
     <string name="action_extensions">Extensions</string>
 </resources>

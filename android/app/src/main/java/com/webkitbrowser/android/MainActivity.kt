@@ -1,6 +1,7 @@
 package com.webkitbrowser.android
 
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
@@ -17,6 +18,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -27,8 +29,10 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.snackbar.Snackbar
 
 /**
- * Main browser screen: Safari-style smart search field, tab strip, find bar, page container,
- * status link preview and bottom toolbar. Browser logic lives in [BrowserController].
+ * Main browser screen in the old iPhone Safari style: two-row steel-blue top bar (page title,
+ * "+", URL field, reload), tab strip below it with 2+ tabs, find bar, page container, status link
+ * preview and the glossy bottom toolbar (Back, Forward, Share, Bookmarks, Pages, Menu). Browser
+ * logic lives in [BrowserController].
  */
 class MainActivity : AppCompatActivity(), BrowserController.Listener {
     private lateinit var repo: BrowserRepository
@@ -36,7 +40,8 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
     private lateinit var tabAdapter: TabStripAdapter
 
     private lateinit var root: View
-    private lateinit var toolbarRow: View
+    private lateinit var topChrome: View
+    private lateinit var pageTitle: TextView
     private lateinit var addressEdit: EditText
     private lateinit var securityIcon: ImageView
     private lateinit var reloadButton: ImageButton
@@ -58,8 +63,8 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
     private lateinit var backButton: ImageButton
     private lateinit var forwardButton: ImageButton
     private lateinit var bookmarksButton: ImageButton
-    private lateinit var downloadsButton: ImageButton
-    private lateinit var historyButton: ImageButton
+    private lateinit var tabsButton: ImageButton
+    private lateinit var tabCount: TextView
     private lateinit var menuButton: ImageButton
 
     private var fullscreenMode = false
@@ -102,7 +107,8 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
 
     private fun bindViews() {
         root = findViewById(R.id.root)
-        toolbarRow = findViewById(R.id.toolbarRow)
+        topChrome = findViewById(R.id.topChrome)
+        pageTitle = findViewById(R.id.pageTitle)
         addressEdit = findViewById(R.id.addressEdit)
         securityIcon = findViewById(R.id.securityIcon)
         reloadButton = findViewById(R.id.reloadButton)
@@ -124,8 +130,8 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
         backButton = findViewById(R.id.backButton)
         forwardButton = findViewById(R.id.forwardButton)
         bookmarksButton = findViewById(R.id.bookmarksButton)
-        downloadsButton = findViewById(R.id.downloadsButton)
-        historyButton = findViewById(R.id.historyButton)
+        tabsButton = findViewById(R.id.tabsButton)
+        tabCount = findViewById(R.id.tabCount)
         menuButton = findViewById(R.id.menuButton)
     }
 
@@ -181,9 +187,9 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
         backButton.setOnClickListener { controller.goBack() }
         forwardButton.setOnClickListener { controller.goForward() }
         bookmarksButton.setOnClickListener { launchScreen(BookmarksActivity::class.java, null) }
-        downloadsButton.setOnClickListener { launchScreen(DownloadsActivity::class.java, null) }
-        historyButton.setOnClickListener { launchScreen(HistoryActivity::class.java, null) }
+        tabsButton.setOnClickListener { showTabsDialog() }
         menuButton.setOnClickListener { showOverflowMenu() }
+        applyChromeTints()
 
         findEdit.doAfterTextChanged { text ->
             if (suppressFindEvents) return@doAfterTextChanged
@@ -284,11 +290,25 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
     private fun refreshChrome() {
         val tab = controller.activeTab()
         tabAdapter.submit(controller.tabs, controller.activeTabId)
+        updateTopChrome(tab)
         syncAddressBar()
         updateSecurityIcon(tab)
         updateReaderButton(tab)
         updateNavButtons(tab)
         updateProgress(tab)
+    }
+
+    /** Old iOS Safari chrome: page title, tab count badge and the tab strip (shown with 2+ tabs). */
+    private fun updateTopChrome(tab: BrowserTab?) {
+        pageTitle.text = tab?.displayTitle() ?: "Start Page"
+        tabStripRow.visibility = if (controller.tabs.size > 1) View.VISIBLE else View.GONE
+        tabCount.text = controller.tabs.size.coerceAtLeast(1).toString()
+    }
+
+    private fun applyChromeTints() {
+        val tint = ColorStateList.valueOf(getColor(R.color.ios_icon))
+        val buttons = listOf(newTabButton, reloadButton, backButton, forwardButton, shareButton, bookmarksButton, tabsButton, menuButton)
+        for (button in buttons) button.imageTintList = tint
     }
 
     private fun syncAddressBar() {
@@ -362,6 +382,7 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
 
     override fun onTabsChanged() {
         tabAdapter.submit(controller.tabs, controller.activeTabId)
+        updateTopChrome(controller.activeTab())
     }
 
     override fun onActiveTabChanged(tab: BrowserTab?) {
@@ -377,6 +398,7 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
             updateNavButtons(tab)
             updateProgress(tab)
         }
+        updateTopChrome(controller.activeTab())
         tabAdapter.submit(controller.tabs, controller.activeTabId)
     }
 
@@ -433,7 +455,7 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
         fullscreenMode = entered
         val controllerInsets = WindowCompat.getInsetsController(window, root)
         if (entered && customView != null) {
-            toolbarRow.visibility = View.GONE
+            topChrome.visibility = View.GONE
             tabStripRow.visibility = View.GONE
             findBar.visibility = View.GONE
             progressBar.visibility = View.GONE
@@ -443,8 +465,7 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
             (customView.parent as? ViewGroup)?.removeView(customView)
             contentContainer.addView(customView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         } else {
-            toolbarRow.visibility = View.VISIBLE
-            tabStripRow.visibility = View.VISIBLE
+            topChrome.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
             if (customView != null) {
                 (customView.parent as? ViewGroup)?.removeView(customView)
@@ -506,6 +527,25 @@ class MainActivity : AppCompatActivity(), BrowserController.Listener {
         controller.clearFind()
         hideKeyboard()
         controller.activeTab()?.view?.requestFocus()
+    }
+
+    /** Old iOS Safari Pages button: choose any open tab, like the page grid. */
+    private fun showTabsDialog() {
+        val tabs = controller.tabs.toList()
+        if (tabs.isEmpty()) return
+        val titles = tabs.map { tab ->
+            (if (tab.privateMode) "Private · " else "") + tab.displayTitle()
+        }.toTypedArray()
+        val activeIndex = tabs.indexOfFirst { it.id == controller.activeTabId }
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.title_pages))
+            .setSingleChoiceItems(titles, activeIndex) { dialog, which ->
+                tabs.getOrNull(which)?.let { controller.selectTab(it) }
+                dialog.dismiss()
+            }
+            .setNeutralButton("New Tab") { _, _ -> controller.newTab() }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun shareCurrentPage() {

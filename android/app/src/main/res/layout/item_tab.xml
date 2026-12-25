@@ -2,17 +2,28 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content"
     android:layout_height="34dp"
-    android:layout_marginEnd="6dp"
+    android:layout_marginEnd="4dp"
     android:background="@drawable/bg_tab_chip"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="8dp"
-    android:paddingEnd="2dp">
+    android:paddingStart="2dp"
+    android:paddingEnd="8dp">
+
+    <!-- Classic Mac/iPad Safari tab: close box on the left edge. -->
+    <ImageButton
+        android:id="@+id/tabClose"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/action_close_tab"
+        android:padding="5dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_close" />
 
     <ImageView
         android:id="@+id/tabFavicon"
-        android:layout_width="16dp"
-        android:layout_height="16dp"
+        android:layout_width="14dp"
+        android:layout_height="14dp"
         android:contentDescription="@null"
         android:src="@drawable/ic_globe" />
 
@@ -20,19 +31,10 @@
         android:id="@+id/tabTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="6dp"
+        android:layout_marginStart="5dp"
         android:ellipsize="end"
-        android:maxWidth="132dp"
+        android:maxWidth="124dp"
         android:singleLine="true"
-        android:textColor="?android:attr/textColorPrimary"
+        android:textColor="@color/ios_top_ink"
         android:textSize="12sp" />
-
-    <ImageButton
-        android:id="@+id/tabClose"
-        android:layout_width="26dp"
-        android:layout_height="26dp"
-        android:background="?attr/selectableItemBackgroundBorderless"
-        android:contentDescription="@string/action_close_tab"
-        android:scaleType="centerInside"
-        android:src="@drawable/ic_close" />
 </LinearLayout>

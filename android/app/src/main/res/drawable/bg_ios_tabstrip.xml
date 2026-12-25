@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Old iOS Safari (iPad) tab bar background. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#FF8BA8C2"
+        android:centerColor="#FF7190AC"
+        android:endColor="#FF5F83A1" />
+</shape>

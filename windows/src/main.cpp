@@ -1,4 +1,4 @@
-// Windows frontend: a native Win32 (GDI+) window with a Safari-style brushed-metal toolbar and
+// Windows frontend: a native Win32 (GDI+) window with a Safari 2-style brushed-metal toolbar and
 // a tab strip below it (the tab strip appears when two or more tabs are open).
 // No Qt. Every page is a WebKit Windows port (WinCairo) view from engine/windows/engine_wincairo.cpp
 // embedded as a child HWND. The browser chrome (tabs, toolbar, menus, panels, dialogs) is drawn
@@ -300,6 +300,21 @@ void drawTabGlobe(Gdiplus::Graphics& g, const Rect& area, unsigned int rgb)
     g.DrawLine(&pen, cx - 5.0f * u, cy, cx + 5.0f * u, cy);
 }
 
+// Safari 2 separate Google search field icon.
+void drawSearchIcon(Gdiplus::Graphics& g, const Rect& area, unsigned int rgb)
+{
+    if (!area.valid())
+        return;
+    float u = static_cast<float>(S(1));
+    float cx = static_cast<float>(area.x) + static_cast<float>(area.w) / 2.0f;
+    float cy = static_cast<float>(area.y) + static_cast<float>(area.h) / 2.0f;
+    Gdiplus::Pen pen(colorOf(rgb), std::max(1.0f, 1.6f * u));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawEllipse(&pen, cx - 5.0f * u, cy - 5.4f * u, 8.0f * u, 8.0f * u);
+    g.DrawLine(&pen, cx + 1.8f * u, cy + 2.0f * u, cx + 5.6f * u, cy + 5.8f * u);
+}
+
 Gdiplus::FontFamily* uiFontFamily()
 {
     static Gdiplus::FontFamily* family = new Gdiplus::FontFamily(L"Segoe UI");
@@ -591,9 +606,9 @@ constexpr ULONGLONG kSleepPressureIdleMs = 10ULL * 1000ULL;
 class BrowserWindow {
 public:
     enum class Overlay { NoOverlay, Menu, Shield, Settings, History, Dialog };
-    enum class Focus { Web, Address, SettingsField, DialogField };
+    enum class Focus { Web, Address, Search, SettingsField, DialogField };
     enum class SettingField { NoField, Homepage, UserAgent };
-    enum class EditMode { None, Address, SettingsHomepage, SettingsUserAgent, DialogPrompt };
+    enum class EditMode { None, Address, Search, SettingsHomepage, SettingsUserAgent, DialogPrompt };
     enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit, UnloadTabs };
 
     static constexpr int kSettingRows = 10;
@@ -865,7 +880,6 @@ private:
     {
         const int toolbarHeight = S(44);
         toolbarR_ = { 0, 0, width_, toolbarHeight };
-        progressR_ = { 0, toolbarHeight - S(3), width_, S(3) };
         bool showTabs = tabs_.size() > 1;
         tabBarR_ = { 0, toolbarHeight, width_, showTabs ? S(29) : 0 };
         int chromeBottom = toolbarHeight + tabBarR_.h;
@@ -874,22 +888,29 @@ private:
         int contentY = chromeBottom + bannerHeight;
         contentR_ = { 0, contentY, width_, std::max(0, height_ - contentY) };
 
-        // Safari toolbar: conjoined back/forward capsule, centered smart search field, + and menu.
+        // Safari 2 toolbar: conjoined back/forward capsule, Stop/Reload and "+" glossy squares,
+        // a rectangular address field with a blue load fill, a separate pill-shaped search field,
+        // then the Shield and menu buttons.
         int buttonY = (toolbarHeight - S(28)) / 2;
         backR_ = { S(10), buttonY, S(34), S(28) };
         forwardR_ = { backR_.x + backR_.w, buttonY, S(34), S(28) };
+        reloadR_ = { forwardR_.x + forwardR_.w + S(8), buttonY, S(30), S(28) };
+        newTabR_ = { reloadR_.x + reloadR_.w + S(6), buttonY, S(28), S(28) };
         menuR_ = { width_ - S(10) - S(30), buttonY, S(30), S(28) };
-        newTabR_ = { menuR_.x - S(6) - S(30), buttonY, S(30), S(28) };
-        int fieldLeft = forwardR_.x + forwardR_.w + S(14);
-        int fieldRight = newTabR_.x - S(14);
-        int fieldAvailable = std::max(S(120), fieldRight - fieldLeft);
-        int fieldWidth = std::min(fieldAvailable, S(760));
-        int fieldX = fieldLeft + (fieldAvailable - fieldWidth) / 2;
-        addressR_ = { fieldX, buttonY, fieldWidth, S(28) };
-        shieldR_ = { addressR_.x + addressR_.w - S(58), addressR_.y + S(2), S(26), S(24) };
-        reloadR_ = { addressR_.x + addressR_.w - S(30), addressR_.y + S(2), S(26), S(24) };
+        shieldR_ = { menuR_.x - S(6) - S(28), buttonY, S(28), S(28) };
+        int fieldsLeft = newTabR_.x + newTabR_.w + S(8);
+        int fieldsRight = shieldR_.x - S(8);
+        int fieldsAvailable = std::max(S(230), fieldsRight - fieldsLeft);
+        int searchWidth = std::min(S(200), std::max(S(104), fieldsAvailable / 3));
+        searchR_ = { fieldsRight - searchWidth, buttonY, searchWidth, S(28) };
+        int addressWidth = std::max(S(120), searchR_.x - S(8) - fieldsLeft);
+        addressR_ = { fieldsLeft, buttonY, addressWidth, S(28) };
+        // Safari 2 fills the address field with blue while a page loads, so progress repaints only
+        // the address field.
+        progressR_ = addressR_;
 
-        // Old-Safari tab strip: below the toolbar, shown when two or more tabs are open.
+        // Old-Safari tab strip: below the toolbar, shown when two or more tabs are open. Classic
+        // Mac Safari 2 tabs have the close box on the left.
         tabRects_.clear();
         if (showTabs) {
             int count = static_cast<int>(tabs_.size());
@@ -901,7 +922,7 @@ private:
             int x = tabsX;
             for (const auto& tab : tabs_) {
                 Rect rect { x, tabBarR_.y, tabWidth, tabBarR_.h };
-                Rect close { x + tabWidth - S(22), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
+                Rect close { x + S(4), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
                 tabRects_.push_back(TabRect { rect, close, tab->id });
                 x += tabWidth;
             }
@@ -1022,9 +1043,16 @@ private:
 
     Rect addressEditRect() const
     {
-        int left = addressR_.x + S(27);
-        int right = addressR_.x + addressR_.w - S(60);
+        int left = addressR_.x + S(24);
+        int right = addressR_.x + addressR_.w - S(24);
         return Rect { left, addressR_.y + S(5), std::max(S(10), right - left), std::max(S(10), addressR_.h - S(10)) };
+    }
+
+    Rect searchEditRect() const
+    {
+        int left = searchR_.x + S(24);
+        int right = searchR_.x + searchR_.w - S(8);
+        return Rect { left, searchR_.y + S(5), std::max(S(10), right - left), std::max(S(10), searchR_.h - S(10)) };
     }
 
     Rect settingsEditRect(int index) const
@@ -1046,6 +1074,7 @@ private:
         Rect r;
         switch (editMode_) {
         case EditMode::Address: r = addressEditRect(); break;
+        case EditMode::Search: r = searchEditRect(); break;
         case EditMode::SettingsHomepage: r = settingsEditRect(0); break;
         case EditMode::SettingsUserAgent: r = settingsEditRect(1); break;
         case EditMode::DialogPrompt: r = dialogEditRect(); break;
@@ -1132,6 +1161,19 @@ private:
             }
             if (vk == VK_ESCAPE) {
                 cancelAddressEdit();
+                return 0;
+            }
+            if (tryEditBrowserShortcut(vk))
+                return 0;
+            return DefSubclassProc(hwnd, WM_KEYDOWN, vk, lParam);
+        }
+        if (editMode_ == EditMode::Search) {
+            if (vk == VK_RETURN) {
+                commitSearchEdit();
+                return 0;
+            }
+            if (vk == VK_ESCAPE) {
+                cancelSearchEdit();
                 return 0;
             }
             if (tryEditBrowserShortcut(vk))
@@ -1990,6 +2032,56 @@ private:
         focusWeb();
     }
 
+    // Safari 2 has a separate Google search field next to the address field. It always searches
+    // with the configured search engine, even if the text looks like a URL.
+    void focusSearchBar()
+    {
+        if (overlay_ == Overlay::Dialog || closing_)
+            return;
+        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
+            commitSettingsField();
+        overlay_ = Overlay::NoOverlay;
+        settingsField_ = SettingField::NoField;
+        focus_ = Focus::Search;
+        Tab* tab = activeTab();
+        if (tab && tab->engine) {
+            setEngineShown(true);
+            tab->engine->releaseFocus();
+        }
+        searchText_.clear();
+        layout();
+        showEdit(EditMode::Search, searchText_, searchEditRect(), true);
+        invalidate();
+    }
+
+    void commitSearchEdit()
+    {
+        if (editMode_ != EditMode::Search)
+            return;
+        std::string text = util::trim(readEditText());
+        hideEdit();
+        focus_ = Focus::Web;
+        if (text.empty()) {
+            focusWeb();
+            return;
+        }
+        searchText_ = text;
+        Tab* tab = activeTab();
+        if (tab)
+            navigateTab(*tab, searchUrl(shield_.settings.searchEngine, text));
+        focusWeb();
+    }
+
+    void cancelSearchEdit()
+    {
+        if (editMode_ != EditMode::Search)
+            return;
+        hideEdit();
+        searchText_.clear();
+        focus_ = Focus::Web;
+        focusWeb();
+    }
+
     void focusWeb()
     {
         if (overlay_ == Overlay::Dialog || closing_)
@@ -2043,7 +2135,7 @@ private:
             SetWindowTextW(hwnd_, L"GWB");
             return;
         }
-        if (focus_ != Focus::Address && editMode_ != EditMode::Address)
+        if (focus_ != Focus::Address && focus_ != Focus::Search && editMode_ != EditMode::Address && editMode_ != EditMode::Search)
             addressText_ = currentAddressText();
         std::string title = tab->title.empty() ? hostFromUrl(tab->url) : tab->title;
         if (title.empty())
@@ -2474,7 +2566,7 @@ private:
             }
             return false;
         }
-        if (focus_ == Focus::Address)
+        if (focus_ == Focus::Address || focus_ == Focus::Search)
             return false;
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -2680,17 +2772,19 @@ private:
             else if (forwardR_.contains(x, y))
                 goForward();
             else if (reloadR_.contains(x, y)) {
-                if (editMode_ == EditMode::Address) {
+                if (editMode_ == EditMode::Address || editMode_ == EditMode::Search) {
                     hideEdit();
                     focus_ = Focus::Web;
                 }
                 reloadActive();
-            } else if (shieldR_.contains(x, y))
+            } else if (newTabR_.contains(x, y))
+                newTabAction(false);
+            else if (shieldR_.contains(x, y))
                 toggleOverlay(Overlay::Shield);
             else if (addressR_.contains(x, y))
                 focusAddressBar();
-            else if (newTabR_.contains(x, y))
-                newTabAction(false);
+            else if (searchR_.contains(x, y))
+                focusSearchBar();
             else if (menuR_.contains(x, y))
                 toggleOverlay(Overlay::Menu);
             return;
@@ -2811,20 +2905,21 @@ private:
                 Gdiplus::Pen border(colorOf(0x4a4a4a, 0.32f), static_cast<float>(std::max(1, S(1))));
                 g.DrawPath(&border, &tabPath);
             }
-            Rect globe { tabRect.rect.x + S(8), tabRect.rect.y + (tabRect.rect.h - S(16)) / 2, S(16), S(16) };
+            Rect globe { tabRect.rect.x + S(25), tabRect.rect.y + (tabRect.rect.h - S(16)) / 2, S(16), S(16) };
             drawTabGlobe(g, globe, isCurrent ? 0x4a4a4f : kMuted);
             std::string label = tab.title;
             if (label.empty())
                 label = isStartPageUrl(tab.url) || tab.url.empty() ? (tab.privateMode ? "New Private Tab" : "New Tab") : hostFromUrl(tab.url);
             if (tab.privateMode)
                 label = "Private " + std::string(u8"\u00B7") + " " + label;
-            int titleLeft = tabRect.rect.x + S(25);
-            int titleRight = tabRect.close.x - (tab.suspended ? S(20) : S(2));
+            int titleLeft = tabRect.rect.x + S(45);
+            int titleRight = tabRect.rect.x + tabRect.rect.w - (tab.suspended ? S(20) : S(6));
             Rect titleArea { titleLeft, tabRect.rect.y, std::max(S(8), titleRight - titleLeft), tabRect.rect.h };
             unsigned int titleColor = tab.suspended ? 0x8a8a8e : (isCurrent ? 0x1a1a1a : 0x3c3d3f);
             drawTextEllipsized(g, titleArea, label, 12.5, false, tab.privateMode, titleColor, 0);
             if (tab.suspended)
-                drawTextCentered(g, Rect { tabRect.close.x - S(19), tabRect.rect.y, S(14), tabRect.rect.h }, "z", 11.0, true, kMuted);
+                drawTextCentered(g, Rect { tabRect.rect.x + tabRect.rect.w - S(20), tabRect.rect.y, S(14), tabRect.rect.h }, "z", 11.0, true, kMuted);
+            // Classic Mac Safari 2 tab: the close box sits on the left edge.
             drawTextCentered(g, tabRect.close, u8"\u00D7", 15.0, false, isCurrent ? 0x3c3d3f : kMuted);
         }
 
@@ -2836,9 +2931,21 @@ private:
         drawChromeButton(g, backR_, 0, backColor);
         drawChromeButton(g, forwardR_, 1, forwardColor);
 
-        // New Tab "+" and menu buttons (glossy Aqua squares).
+        // Safari 2 Stop/Reload button: a separate glossy Aqua square next to the capsule.
+        fillGlossRect(g, reloadR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        if (active && active->loading)
+            drawTextCentered(g, reloadR_, u8"\u00D7", 15.0, false, kInk);
+        else
+            drawChromeButton(g, reloadR_, 2, kInk);
+
+        // New Tab "+", Shield and menu buttons (glossy Aqua squares).
         fillGlossRect(g, newTabR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
         drawTextCentered(g, newTabR_, "+", 20.0, false, kInk);
+        fillGlossRect(g, shieldR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        bool web = active && !hostFromUrl(active->url).empty() && (isHttpUrl(active->url) || isHttpsUrl(active->url));
+        bool https = active && isHttpsUrl(active->url);
+        bool shieldOff = (web && shield_.hostAllowed(hostFromUrl(active->url))) || !shield_.settings.enableContentBlocker;
+        drawShieldIcon(g, shieldR_, shieldOff);
         fillGlossRect(g, menuR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
         {
             float u = static_cast<float>(S(1));
@@ -2849,38 +2956,58 @@ private:
             }
         }
 
-        // Smart search field (Safari 15-style: lock icon, shield and reload inside the field).
+        // Safari 2 address field: rectangular white field with a page icon, a padlock/warning on the
+        // right and a Safari-blue fill that grows with page load progress.
         bool addressFocused = focus_ == Focus::Address && editMode_ == EditMode::Address;
-        fillGlossRect(g, addressR_, 9, 0xffffff, 0xf3f3f3, addressFocused ? kFocusRing : 0x6d6e6f);
+        fillGlossRect(g, addressR_, 5, 0xffffff, 0xf4f4f4, addressFocused ? kFocusRing : 0x8a8b8c);
+        if (active && active->loading) {
+            double fraction = std::max(0.03, std::min(1.0, active->progress > 0.0 ? active->progress : 0.1));
+            Gdiplus::GraphicsPath clipPath;
+            addRoundRect(clipPath, addressR_, static_cast<float>(S(5)));
+            Gdiplus::GraphicsState clipState = g.Save();
+            g.SetClip(&clipPath, Gdiplus::CombineModeIntersect);
+            Gdiplus::LinearGradientBrush loadFill(Gdiplus::Point(addressR_.x, addressR_.y),
+                Gdiplus::Point(addressR_.x, addressR_.y + addressR_.h), colorOf(0xb9d6ff), colorOf(0x7db1f5));
+            g.FillRectangle(&loadFill, addressR_.x, addressR_.y, static_cast<int>(addressR_.w * fraction), addressR_.h);
+            g.Restore(clipState);
+        }
         if (addressFocused) {
             Gdiplus::GraphicsPath focusPath;
-            addRoundRect(focusPath, addressR_, static_cast<float>(S(9)));
+            addRoundRect(focusPath, addressR_, static_cast<float>(S(5)));
             Gdiplus::Pen focusPen(colorOf(kFocusRing), static_cast<float>(std::max(2, S(2))));
             g.DrawPath(&focusPen, &focusPath);
         }
-        bool web = active && !hostFromUrl(active->url).empty() && (isHttpUrl(active->url) || isHttpsUrl(active->url));
-        bool https = active && isHttpsUrl(active->url);
-        drawSecurityIcon(g, Rect { addressR_.x + S(5), addressR_.y, S(18), addressR_.h }, web ? (https ? 1 : 2) : 0);
-        int textLeft = addressR_.x + S(25);
-        int textWidth = std::max(S(10), addressR_.w - S(25) - S(60));
+        drawTabGlobe(g, Rect { addressR_.x + S(6), addressR_.y, S(16), addressR_.h }, web ? 0x4a4a4f : 0x8a8a8e);
+        drawSecurityIcon(g, Rect { addressR_.x + addressR_.w - S(22), addressR_.y, S(18), addressR_.h }, web ? (https ? 1 : 2) : 0);
+        int addressTextLeft = addressR_.x + S(25);
+        int addressTextWidth = std::max(S(10), addressR_.w - S(25) - S(24));
         if (editMode_ == EditMode::Address) {
             // The native EDIT control draws the text.
         } else if (active && !addressText_.empty()) {
-            drawTextEllipsized(g, Rect { textLeft, addressR_.y, textWidth, addressR_.h }, addressText_, 13.0, false, false, 0x111111, 0);
+            drawTextEllipsized(g, Rect { addressTextLeft, addressR_.y, addressTextWidth, addressR_.h }, addressText_, 13.0, false, false, 0x111111, 0);
         } else if (active) {
-            drawTextEllipsized(g, Rect { textLeft, addressR_.y, textWidth, addressR_.h }, "Search or enter website name", 13.0, false, false, 0x7a7a7e, 0);
+            drawTextEllipsized(g, Rect { addressTextLeft, addressR_.y, addressTextWidth, addressR_.h }, "Address", 13.0, false, false, 0x7a7a7e, 0);
         }
-        bool shieldOff = (web && shield_.hostAllowed(hostFromUrl(active->url))) || !shield_.settings.enableContentBlocker;
-        drawShieldIcon(g, shieldR_, shieldOff);
-        if (active && active->loading)
-            drawTextCentered(g, reloadR_, u8"\u00D7", 16.0, false, kInk);
-        else
-            drawChromeButton(g, reloadR_, 2, kInk);
 
-        // Loading progress line (Safari blue).
-        if (active && active->loading) {
-            double fraction = std::max(0.03, std::min(1.0, active->progress > 0.0 ? active->progress : 0.1));
-            fillRect(g, Rect { progressR_.x, progressR_.y, static_cast<int>(progressR_.w * fraction), progressR_.h }, kAccent);
+        // Safari 2 Google search field: a separate pill-shaped white field to the right of the
+        // address field.
+        bool searchFocused = focus_ == Focus::Search && editMode_ == EditMode::Search;
+        fillGlossRect(g, searchR_, searchR_.h / 2, 0xffffff, 0xf4f4f4, searchFocused ? kFocusRing : 0x8a8b8c);
+        if (searchFocused) {
+            Gdiplus::GraphicsPath focusPath;
+            addRoundRect(focusPath, searchR_, static_cast<float>(searchR_.h / 2));
+            Gdiplus::Pen focusPen(colorOf(kFocusRing), static_cast<float>(std::max(2, S(2))));
+            g.DrawPath(&focusPen, &focusPath);
+        }
+        drawSearchIcon(g, Rect { searchR_.x + S(6), searchR_.y, S(18), searchR_.h }, 0x6f7073);
+        int searchTextLeft = searchR_.x + S(25);
+        int searchTextWidth = std::max(S(10), searchR_.w - S(25) - S(8));
+        if (editMode_ != EditMode::Search) {
+            if (searchText_.empty())
+                drawTextEllipsized(g, Rect { searchTextLeft, searchR_.y, searchTextWidth, searchR_.h },
+                    searchEngineName(shield_.settings.searchEngine), 13.0, false, false, 0x7a7a7e, 0);
+            else
+                drawTextEllipsized(g, Rect { searchTextLeft, searchR_.y, searchTextWidth, searchR_.h }, searchText_, 13.0, false, false, 0x111111, 0);
         }
 
         // Banner.
@@ -3100,6 +3227,7 @@ private:
     Rect reloadR_;
     Rect newTabR_;
     Rect addressR_;
+    Rect searchR_;
     Rect shieldR_;
     Rect menuR_;
     std::vector<TabRect> tabRects_;
@@ -3136,6 +3264,7 @@ private:
     std::string banner_;
     bool bannerError_ = false;
     std::string addressText_;
+    std::string searchText_;
     Overlay overlay_ = Overlay::NoOverlay;
     DialogState dialog_;
     Focus focus_ = Focus::Web;

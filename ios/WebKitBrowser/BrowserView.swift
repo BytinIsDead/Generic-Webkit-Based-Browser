@@ -2,6 +2,44 @@ import SwiftUI
 import UIKit
 import WebKit
 
+// MARK: - Old Safari palette and chrome
+
+private enum OldSafari {
+    static let ink = Color(red: 0.07, green: 0.14, blue: 0.23)
+    static let icon = Color(red: 0.96, green: 0.98, blue: 1.0)
+    static let fieldStroke = Color(red: 0.39, green: 0.47, blue: 0.55)
+    static let fieldIcon = Color(red: 0.36, green: 0.43, blue: 0.50)
+    static let hint = Color(red: 0.47, green: 0.53, blue: 0.60)
+    static let accent = Color(red: 0.18, green: 0.48, blue: 0.91)
+    static let locked = Color(red: 0.15, green: 0.35, blue: 0.58)
+}
+
+/// Old iPhone Safari steel-blue glossy bar gradient (top bars and bottom toolbar).
+private struct OldSafariBar: View {
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: Color(red: 0.73, green: 0.83, blue: 0.90), location: 0.0),
+                .init(color: Color(red: 0.55, green: 0.67, blue: 0.77), location: 0.5),
+                .init(color: Color(red: 0.43, green: 0.58, blue: 0.70), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .overlay(alignment: .top) { Color.white.opacity(0.30).frame(height: 1) }
+    }
+}
+
+private struct OldSafariButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.30 : 0.0))
+            )
+    }
+}
+
 // MARK: - Sheets
 
 enum BrowserSheet: Identifiable {
@@ -11,6 +49,7 @@ enum BrowserSheet: Identifiable {
     case downloads
     case settings
     case share
+    case tabs
     case extensionPopup(String)
 
     var id: String {
@@ -21,6 +60,7 @@ enum BrowserSheet: Identifiable {
         case .downloads: return "downloads"
         case .settings: return "settings"
         case .share: return "share"
+        case .tabs: return "tabs"
         case .extensionPopup(let extId): return "popup-\(extId)"
         }
     }
@@ -146,23 +186,29 @@ struct BrowserView: View {
     @State private var sheet: BrowserSheet?
     @State private var popupWebView: WKWebView?
     @FocusState private var addressFocused: Bool
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var activeTab: TabItem? { store.activeTab }
+
+    private var pageTitle: String {
+        guard let tab = activeTab else { return "GWB" }
+        if !tab.title.isEmpty { return tab.title }
+        if BrowserURL.isStartPage(tab.url) { return "Start Page" }
+        let host = BrowserURL.host(tab.url)
+        return host.isEmpty ? "New Tab" : host
+    }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 VStack(spacing: 0) {
-                    tabStrip
-                    Divider()
-                    addressBar
+                    topChrome
                     progressBar
                     if store.showFindBar {
                         findBar
                         Divider()
                     }
                     content
+                    bottomBar
                 }
                 .background(Color(UIColor.systemBackground))
 
@@ -185,192 +231,170 @@ struct BrowserView: View {
         .background(shortcutButtons)
     }
 
-    // MARK: Tab strip
+    // MARK: Old iPhone Safari top chrome
 
-    private var tabStrip: some View {
-        HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(store.tabs) { tab in
-                        tabChip(tab)
+    private var topChrome: some View {
+        VStack(spacing: 0) {
+            // Title strip: centered page title and a small menu button on the right.
+            ZStack {
+                Text(pageTitle)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(OldSafari.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 44)
+                HStack {
+                    Spacer()
+                    Menu {
+                        menuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(OldSafari.ink)
+                            .frame(width: 36, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Menu")
+                }
+            }
+            .frame(height: 22)
+            .background(OldSafariBar())
+
+            // Controls strip: "+" on the left, white URL field, Stop/Reload on the right.
+            HStack(spacing: 6) {
+                Button {
+                    _ = store.newTab()
+                    addressFocused = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundColor(OldSafari.icon)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(OldSafariButtonStyle())
+                .accessibilityLabel("New Tab")
+
+                HStack(spacing: 5) {
+                    securityIcon
+                    TextField("Search or enter website name", text: $store.addressText)
+                        .font(.system(size: 15))
+                        .foregroundColor(OldSafari.ink)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.webSearch)
+                        .submitLabel(.go)
+                        .focused($addressFocused)
+                        .onSubmit {
+                            addressFocused = false
+                            store.submitAddress(store.addressText)
+                        }
+                    if activeTab?.popupBlockedCount ?? 0 > 0 {
+                        Image(systemName: "exclamationmark.octagon.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(.orange)
+                            .accessibilityLabel("Pop-up blocked")
+                    }
+                    if activeTab?.readerAvailable == true {
+                        Button {
+                            store.toggleReaderForActive()
+                        } label: {
+                            Image(systemName: "doc.plaintext")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(activeTab?.readerActive == true ? OldSafari.locked : OldSafari.fieldIcon)
+                                .frame(width: 24, height: 24)
+                        }
+                        .accessibilityLabel("Reader")
+                    }
+                    if addressFocused && !store.addressText.isEmpty {
+                        Button {
+                            store.addressText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(OldSafari.fieldIcon)
+                                .font(.system(size: 15))
+                        }
+                        .accessibilityLabel("Clear")
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-            }
-            Button {
-                _ = store.newTab()
-                addressFocused = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 40, height: 36)
-            }
-            .accessibilityLabel("New Tab")
-        }
-        .background(Color(UIColor.secondarySystemBackground))
-    }
+                .frame(height: 31)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.white, Color(red: 0.87, green: 0.90, blue: 0.93)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(addressFocused ? Color(red: 0.24, green: 0.48, blue: 0.78) : OldSafari.fieldStroke, lineWidth: 1)
+                )
 
-    private func tabChip(_ tab: TabItem) -> some View {
-        let selected = tab.id == store.activeTabID
-        return HStack(spacing: 6) {
-            FaviconView(url: tab.faviconURL, size: 18, fallbackText: tab.title.isEmpty ? BrowserURL.host(tab.url) : tab.title, privateMode: tab.isPrivate)
-            Text(tab.title.isEmpty ? (BrowserURL.isStartPage(tab.url) ? "Start Page" : BrowserURL.host(tab.url)) : tab.title)
-                .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                .lineLimit(1)
-                .foregroundColor(selected ? .primary : .secondary)
-            if tab.isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.6)
-                    .frame(width: 12, height: 12)
+                if activeTab?.isLoading == true {
+                    Button {
+                        store.stopLoading()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundColor(OldSafari.icon)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(OldSafariButtonStyle())
+                    .accessibilityLabel("Stop")
+                } else {
+                    Button {
+                        store.reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(OldSafari.icon)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(OldSafariButtonStyle())
+                    .accessibilityLabel("Reload")
+                }
             }
-            Button {
-                store.closeTab(tab.id)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 18, height: 18)
-            }
-            .accessibilityLabel("Close Tab")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: 200)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(selected ? Color(UIColor.systemBackground) : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(selected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            store.selectTab(tab.id)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(OldSafariBar())
         }
     }
 
-    // MARK: Smart search field
-
-    private var addressBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                store.goBack()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 19, weight: .medium))
-                    .frame(width: 34, height: 36)
-            }
-            .disabled(!(activeTab?.canGoBack ?? false))
-            .accessibilityLabel("Back")
-
-            Button {
-                store.goForward()
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 19, weight: .medium))
-                    .frame(width: 34, height: 36)
-            }
-            .disabled(!(activeTab?.canGoForward ?? false))
-            .accessibilityLabel("Forward")
-
-            HStack(spacing: 6) {
-                securityIcon
-                TextField("Search or enter website name", text: $store.addressText)
-                    .font(.system(size: 15))
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled(true)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.webSearch)
-                    .submitLabel(.go)
-                    .focused($addressFocused)
-                    .onSubmit {
-                        addressFocused = false
-                        store.submitAddress(store.addressText)
-                    }
-                if activeTab?.popupBlockedCount ?? 0 > 0 {
-                    Image(systemName: "exclamationmark.octagon.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(.orange)
-                        .accessibilityLabel("Pop-up blocked")
-                }
-                if activeTab?.readerAvailable == true {
-                    Button {
-                        store.toggleReaderForActive()
-                    } label: {
-                        Image(systemName: "doc.plaintext")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(activeTab?.readerActive == true ? .accentColor : .secondary)
-                            .frame(width: 24, height: 24)
-                    }
-                    .accessibilityLabel("Reader")
-                }
-                if addressFocused && !store.addressText.isEmpty {
-                    Button {
-                        store.addressText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
-                            .font(.system(size: 15))
-                    }
-                    .accessibilityLabel("Clear")
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(UIColor.tertiarySystemFill))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(addressFocused ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1.5)
-            )
-
-            if activeTab?.isLoading == true {
-                Button {
-                    store.stopLoading()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 34, height: 36)
-                }
-                .accessibilityLabel("Stop")
-            } else {
-                Button {
-                    store.reload()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 34, height: 36)
-                }
-                .accessibilityLabel("Reload")
-            }
-
-            Button {
-                sheet = .share
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 18, weight: .medium))
-                    .frame(width: 34, height: 36)
-            }
-            .accessibilityLabel("Share")
-
-            Button {
-                _ = store.newTab()
-                addressFocused = true
-            } label: {
-                Image(systemName: "plus.square.on.square")
-                    .font(.system(size: 18, weight: .medium))
-                    .frame(width: 34, height: 36)
-            }
-            .accessibilityLabel("New Tab")
+    @ViewBuilder
+    private var menuItems: some View {
+        Button {
+            _ = store.newTab()
+            addressFocused = true
+        } label: {
+            Label("New Tab", systemImage: "plus")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color(UIColor.systemBackground))
+        Button {
+            _ = store.newTab(url: BrowserStore.startPageURL, privateMode: true, select: true)
+        } label: {
+            Label("New Private Tab", systemImage: "eyeglasses")
+        }
+        Divider()
+        Button { sheet = .history } label: { Label("History", systemImage: "clock") }
+        Button { sheet = .downloads } label: { Label("Downloads", systemImage: "arrow.down.circle") }
+        Button { sheet = .bookmarks } label: { Label("Bookmarks", systemImage: "book") }
+        Button { sheet = .readingList } label: { Label("Reading List", systemImage: "eyeglasses") }
+        Divider()
+        Button { store.openFind() } label: { Label("Find on Page", systemImage: "magnifyingglass") }
+        Button { store.toggleReaderForActive() } label: { Label("Reader", systemImage: "doc.plaintext") }
+        Button { store.toggleActiveBookmark() } label: {
+            Label(isBookmarked ? "Remove Bookmark" : "Add Bookmark", systemImage: isBookmarked ? "bookmark.fill" : "bookmark")
+        }
+        Button { store.addActiveToReadingList() } label: { Label("Add to Reading List", systemImage: "eyeglasses") }
+        Button { store.applyAutofillToActive() } label: { Label("AutoFill", systemImage: "person.text.rectangle") }
+        Button { store.zoomIn() } label: { Label("Zoom In", systemImage: "plus.magnifyingglass") }
+        Button { store.zoomOut() } label: { Label("Zoom Out", systemImage: "minus.magnifyingglass") }
+        Button { store.zoomReset() } label: { Label("Actual Size", systemImage: "1.magnifyingglass") }
+        Divider()
+        Button { sheet = .settings } label: { Label("Settings", systemImage: "gearshape") }
     }
 
     private var securityIcon: some View {
@@ -378,23 +402,23 @@ struct BrowserView: View {
             if let tab = activeTab {
                 if BrowserURL.isStartPage(tab.url) {
                     Image(systemName: "house.fill")
-                        .foregroundColor(.secondary)
+                        .foregroundColor(OldSafari.fieldIcon)
                 } else if BrowserURL.isSecure(tab.url) {
                     Image(systemName: "lock.fill")
-                        .foregroundColor(.green)
+                        .foregroundColor(OldSafari.locked)
                 } else if BrowserURL.isWebURL(tab.url) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
                 } else {
                     Image(systemName: "globe")
-                        .foregroundColor(.secondary)
+                        .foregroundColor(OldSafari.fieldIcon)
                 }
             } else {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(OldSafari.fieldIcon)
             }
         }
-        .font(.system(size: 13, weight: .semibold))
+        .font(.system(size: 12, weight: .semibold))
     }
 
     // MARK: Progress bar
@@ -406,7 +430,7 @@ struct BrowserView: View {
                 ZStack(alignment: .leading) {
                     Color.clear
                     Rectangle()
-                        .fill(Color.accentColor)
+                        .fill(OldSafari.accent)
                         .frame(width: max(0.02, min(1.0, tab.progress)) * proxy.size.width, height: 2.5)
                         .animation(.easeOut(duration: 0.2), value: tab.progress)
                 }
@@ -423,52 +447,66 @@ struct BrowserView: View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(OldSafari.fieldIcon)
                 TextField("Find on Page", text: Binding(
                     get: { store.findQuery },
                     set: { store.setFindQuery($0) }
                 ))
                 .font(.system(size: 15))
+                .foregroundColor(OldSafari.ink)
                 .textFieldStyle(.plain)
                 .autocorrectionDisabled(true)
                 .textInputAutocapitalization(.never)
                 .onSubmit { store.findNext() }
                 Text(store.findCount > 0 ? "\(store.findIndex + 1) of \(store.findCount)" : (store.findQuery.isEmpty ? "" : "Not found"))
                     .font(.system(size: 13))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(OldSafari.fieldIcon)
                 Button {
                     store.findMatchCase.toggle()
                     store.setFindQuery(store.findQuery)
                 } label: {
                     Text("Aa")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(store.findMatchCase ? .accentColor : .secondary)
+                        .foregroundColor(store.findMatchCase ? OldSafari.locked : OldSafari.fieldIcon)
                 }
                 .accessibilityLabel("Match Case")
                 Button {
                     store.findPrevious()
                 } label: {
                     Image(systemName: "chevron.up")
+                        .foregroundColor(OldSafari.fieldIcon)
                 }
                 .accessibilityLabel("Previous Match")
                 Button {
                     store.findNext()
                 } label: {
                     Image(systemName: "chevron.down")
+                        .foregroundColor(OldSafari.fieldIcon)
                 }
                 .accessibilityLabel("Next Match")
                 Button {
                     store.closeFind()
                 } label: {
                     Image(systemName: "xmark")
+                        .foregroundColor(OldSafari.fieldIcon)
                 }
                 .accessibilityLabel("Close Find")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(UIColor.secondarySystemBackground))
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white, Color(red: 0.87, green: 0.90, blue: 0.93)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(OldSafari.fieldStroke, lineWidth: 1)
             )
         }
         .padding(.horizontal, 12)
@@ -499,7 +537,6 @@ struct BrowserView: View {
                 }
                 toast
                 extensionBar
-                bottomBar
             }
         }
     }
@@ -557,76 +594,91 @@ struct BrowserView: View {
         }
     }
 
+    // MARK: Old iPhone Safari bottom toolbar (Back, Forward, Share, Bookmarks, Pages)
+
     private var bottomBar: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
-                store.toggleSidebar()
+                store.goBack()
             } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 19))
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(OldSafari.icon)
                     .frame(maxWidth: .infinity)
+                    .frame(height: 40)
             }
-            .accessibilityLabel("Sidebar")
+            .buttonStyle(OldSafariButtonStyle())
+            .disabled(!(activeTab?.canGoBack ?? false))
+            .opacity((activeTab?.canGoBack ?? false) ? 1.0 : 0.38)
+            .accessibilityLabel("Back")
+
+            Button {
+                store.goForward()
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(OldSafari.icon)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+            }
+            .buttonStyle(OldSafariButtonStyle())
+            .disabled(!(activeTab?.canGoForward ?? false))
+            .opacity((activeTab?.canGoForward ?? false) ? 1.0 : 0.38)
+            .accessibilityLabel("Forward")
+
+            Button {
+                sheet = .share
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(OldSafari.icon)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+            }
+            .buttonStyle(OldSafariButtonStyle())
+            .accessibilityLabel("Share")
 
             Button {
                 sheet = .bookmarks
             } label: {
                 Image(systemName: "book")
-                    .font(.system(size: 19))
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(OldSafari.icon)
                     .frame(maxWidth: .infinity)
+                    .frame(height: 40)
             }
+            .buttonStyle(OldSafariButtonStyle())
             .accessibilityLabel("Bookmarks")
 
             Button {
-                sheet = .history
+                sheet = .tabs
             } label: {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 19))
-                    .frame(maxWidth: .infinity)
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "square.on.square")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(OldSafari.icon)
+                    Text("\(max(1, store.tabs.count))")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(OldSafari.ink)
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(OldSafari.icon)
+                        )
+                        .offset(x: 9, y: 4)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
             }
-            .accessibilityLabel("History")
-
-            Button {
-                store.applyAutofillToActive()
-            } label: {
-                Image(systemName: "person.text.rectangle")
-                    .font(.system(size: 19))
-                    .frame(maxWidth: .infinity)
-            }
-            .accessibilityLabel("AutoFill")
-
-            Button {
-                store.toggleActiveBookmark()
-            } label: {
-                Image(systemName: isBookmarked ? "book.fill" : "bookmark")
-                    .font(.system(size: 19))
-                    .foregroundColor(isBookmarked ? .accentColor : .primary)
-                    .frame(maxWidth: .infinity)
-            }
-            .accessibilityLabel("Bookmark")
-
-            Button {
-                sheet = .downloads
-            } label: {
-                Image(systemName: "arrow.down.circle")
-                    .font(.system(size: 19))
-                    .frame(maxWidth: .infinity)
-            }
-            .accessibilityLabel("Downloads")
-
-            Button {
-                sheet = .settings
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 19))
-                    .frame(maxWidth: .infinity)
-            }
-            .accessibilityLabel("Settings")
+            .buttonStyle(OldSafariButtonStyle())
+            .accessibilityLabel("Pages")
         }
-        .padding(.vertical, 9)
         .padding(.horizontal, 4)
-        .background(.ultraThinMaterial)
-        .overlay(Divider(), alignment: .top)
+        .padding(.top, 4)
+        .padding(.bottom, 2)
+        .background(OldSafariBar())
+        .overlay(Rectangle().fill(Color.black.opacity(0.28)).frame(height: 1), alignment: .top)
     }
 
     private var isBookmarked: Bool {
@@ -673,6 +725,9 @@ struct BrowserView: View {
         case .share:
             ShareSheet(items: store.shareItems())
                 .ignoresSafeArea()
+        case .tabs:
+            TabsSheet()
+                .environmentObject(store)
         case .extensionPopup(let extId):
             ExtensionPopupSheet(extId: extId, webView: popupWebView)
                 .environmentObject(store)
@@ -711,6 +766,109 @@ struct BrowserView: View {
                 .opacity(0.001)
                 .accessibilityHidden(true)
             }
+        }
+    }
+}
+
+// MARK: - Old Safari Pages sheet (tab overview)
+
+struct TabsSheet: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) private var dismiss
+
+    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 12)]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(store.tabs) { tab in
+                        tabCard(tab)
+                    }
+                }
+                .padding(14)
+
+                Button {
+                    _ = store.newTab()
+                    dismiss()
+                } label: {
+                    Label("New Tab", systemImage: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.accentColor)
+                        )
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 16)
+            }
+            .background(Color(UIColor.systemGroupedBackground))
+            .navigationTitle("Pages (\(store.tabs.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func tabCard(_ tab: TabItem) -> some View {
+        let selected = tab.id == store.activeTabID
+        let title = tab.title.isEmpty
+            ? (BrowserURL.isStartPage(tab.url) ? "Start Page" : BrowserURL.host(tab.url))
+            : tab.title
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                FaviconView(url: tab.faviconURL, size: 20, fallbackText: title, privateMode: tab.isPrivate)
+                Text(title)
+                    .font(.system(size: 13, weight: selected ? .bold : .regular))
+                    .foregroundColor(OldSafari.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    store.closeTab(tab.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundColor(OldSafari.fieldIcon)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close Tab")
+            }
+            Text(BrowserURL.isStartPage(tab.url) ? "Start Page" : BrowserURL.host(tab.url))
+                .font(.system(size: 11))
+                .foregroundColor(OldSafari.fieldIcon)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if tab.isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.6)
+                    .frame(height: 8)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(LinearGradient(
+                    colors: [Color.white, Color(red: 0.89, green: 0.92, blue: 0.95)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(selected ? OldSafari.locked : OldSafari.fieldStroke, lineWidth: selected ? 2 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            store.selectTab(tab.id)
+            dismiss()
         }
     }
 }

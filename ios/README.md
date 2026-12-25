@@ -4,11 +4,15 @@
 > The source code, Xcode project and build instructions below remain available.
 
 A SwiftUI browser that renders with the system **WKWebView** (WebKit). It contains no
-Chromium/Blink code and no third-party web engine. The interface follows Safari: a smart
-search/address field with HTTPS lock and HTTP warning icons, a Reader button that appears when
-an article is detected, a thin load-progress bar, a tab strip with favicons, titles, close
-buttons and "+", a bookmarks/reading-list sidebar, Top Sites on the start page, a native share
-sheet, native JavaScript dialogs, and remappable hardware-keyboard shortcuts.
+Chromium/Blink code and no third-party web engine. The interface uses the old iPhone Safari
+look (pre-iOS 7): a steel-blue glossy two-row top bar with the centered page title (and a small
+menu button), "+" New Tab, a rounded white URL/search field with the HTTPS lock or HTTP warning
+icon and Reader button, and Stop/Reload; a thin Safari-blue progress line; a tab strip below
+the chrome when two or more tabs are open; and a fixed glossy bottom toolbar with Back, Forward,
+Share, Bookmarks and Pages (shows the tab count and opens a tab grid with a New Tab button).
+It also has a bookmarks/reading-list sidebar, Top Sites on the start page, a native share sheet,
+native JavaScript dialogs, and remappable hardware-keyboard shortcuts. History, Downloads,
+Bookmarks, Reading List, Find, Reader, AutoFill, zoom and Settings are in the title-bar menu.
 
 ## Requirements
 
@@ -43,7 +47,7 @@ Select the `WebKitBrowser` scheme and press Run. The scheme is shared
 | `WebKitBrowser/TabController.swift` | One `WKWebView` per tab: navigation delegate (policy, popups, new-window, redirects), UI delegate (native alerts/confirm/prompt, file upload picker, no web-popup views), `WKDownloadDelegate` (downloads with progress), script messages, `safari-start://` and `safari-ext://` scheme handlers, find-in-page, Reader, AutoFill, favicon discovery, content-script injection |
 | `WebKitBrowser/ExtensionManager.swift` | Manifest V2 runtime: manifest parser (`manifest_version`, `content_scripts`, `background`, `browser_action`/`page_action`, permissions, `_locales` messages), `chrome.*` shim over `window.webkit.messageHandlers.safariExt`, storage/messaging/tabs/action/i18n handlers, background pages, action popups, content-blocker rule-list compilation with CSS fallback |
 | `WebKitBrowser/WBNativeExtensions.h/.m` | Objective-C bridge to `WKWebExtension` + `WKWebExtensionContext` + `WKWebExtensionController` (iOS 18.4+) including action popups, guarded with `__has_include` and `@available` |
-| `WebKitBrowser/BrowserView.swift` | Main screen: tab strip, smart search field, progress bar, find bar, extension buttons, bottom toolbar, sidebar overlay, sheets, hidden shortcut buttons |
+| `WebKitBrowser/BrowserView.swift` | Main screen in the old iPhone Safari style: steel-blue title strip with menu, `+` / white URL field / Stop-Reload row, progress bar, find bar, page content, extension buttons, glossy bottom toolbar (Back, Forward, Share, Bookmarks, Pages), Pages sheet (`TabsSheet`), sidebar overlay, sheets, hidden shortcut buttons |
 | `WebKitBrowser/SidebarView.swift` | Sidebar panel, History (searchable), Bookmarks manager (folders, reading list), Downloads, Settings (general, privacy, content blocker, AutoFill profiles, Reader, extensions, shortcuts), shortcut editor, extension popup sheet |
 | `WebKitBrowser/StartPage.swift` | Start page HTML (Favorites/Top Sites grid, bookmarks bar, internal links, private-mode banner) served through `safari-start://` |
 | `WebKitBrowser/Support.swift` | Bundled JS loader, JS string helpers, FNV-1a extension ids, UIKit presentation helpers |
@@ -103,7 +107,9 @@ Select the `WebKitBrowser` scheme and press Run. The scheme is shared
 ## What is not covered
 
 - This sandbox is Linux and has no Xcode, so the project was written against the public iOS SDK
-  and has not been compiled or run here. Compile it in Xcode on macOS before release.
+  and has not been compiled or run here. The old iPhone Safari chrome rewrite of
+  `BrowserView.swift` was only reviewed and delimiter-checked, not compiled. Compile it in Xcode
+  on macOS before release.
 - `tab.hoverLink` is not published by `WKWebView` on touch devices; the status-bar link preview
   is therefore only wired for future pointer support.
 - `tabs.executeScript` with `allFrames` injects into the main frame only (WKWebView has no public

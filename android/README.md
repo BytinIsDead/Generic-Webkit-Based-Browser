@@ -1,6 +1,6 @@
 # WebKit Browser for Android (WPE WebKit)
 
-An Android browser in Kotlin that renders with the **WPE WebKit Android port** (`org.wpewebkit.wpeview`), not Android System WebView and not Chromium. It uses the same shared web resources as the desktop and iOS apps (`resources/js/*.js`, `resources/content-blocker.json`, sample Manifest V2 extensions) and a Safari-style UI.
+An Android browser in Kotlin that renders with the **WPE WebKit Android port** (`org.wpewebkit.wpeview`), not Android System WebView and not Chromium. It uses the same shared web resources as the desktop and iOS apps (`resources/js/*.js`, `resources/content-blocker.json`, sample Manifest V2 extensions) and the old iPhone Safari UI: a steel-blue glossy two-row top bar (page title, `+`, rounded white URL field with lock/warning and Reader, Stop/Reload), a thin Safari-blue progress line, an old-Safari tab strip below the chrome when two or more tabs are open, and a fixed glossy bottom toolbar with Back, Forward, Share, Bookmarks, Pages (tab count) and Menu.
 
 ## Engine dependency
 
@@ -40,14 +40,15 @@ First run: open **Menu › Settings › Install Sample Extensions** to install t
 ```
 android/app/src/main/java/com/webkitbrowser/android/
   BrowserApplication.kt      WPEApplication subclass + shared repository
-  MainActivity.kt            Safari-style chrome: smart search field, tab strip, find bar,
-                             status link preview, bottom toolbar, overflow menu, hardware keys
+  MainActivity.kt            Old iPhone Safari chrome: title strip, URL field, tab strip,
+                             find bar, status link preview, glossy bottom toolbar, Pages dialog,
+                             overflow menu, hardware keys
   BrowserController.kt       Tabs, WPEView clients, navigation features, extension host,
                              bridge prompts, session save/restore
   BrowserTab.kt              Per-tab state
   BrowserRepository.kt       settings.json, history.json, bookmarks.json, downloads.json,
                              session.json (JSON in filesDir)
-  TabStripAdapter.kt         Tab strip (favicon, title, close button, "+" button)
+  TabStripAdapter.kt         Old Safari tab strip (close box on the left, favicon, title)
   StartPage.kt               Top Sites / Favorites, bookmarks bar, internal links (HTML)
   UrlHelper.kt               Smart URL-vs-search rules, shortcut spec parsing/key mapping
   FaviconStore.kt            Favicon download/PNG cache + data: URLs for the start page
@@ -71,7 +72,7 @@ app/src/main/assets/
 ## Features
 
 - **Unified smart search field**: URL vs. search detection mirrors `core/src/url.cpp` (scheme, localhost/IP, host:port, dotted host, otherwise search with DuckDuckGo or Google from Settings). Lock icon for HTTPS, warning icon for HTTP, globe for the start page.
-- **Safari toolbar and tabs**: back/forward/reload-stop, share (system share sheet), new tab "+", horizontal tab strip with favicons, titles and close buttons, overflow menu, reader button in the address bar when available, thin progress bar under the address bar.
+- **Old iPhone Safari toolbar and tabs**: steel-blue two-row top chrome (page title strip, `+` new tab, white URL field with lock/warning and Reader button, reload/stop), thin progress bar, horizontal tab strip below the chrome shown with two or more tabs (rounded-top tabs, close box on the left, favicon, title), glossy bottom toolbar with Back, Forward, Share (system share sheet), Bookmarks, Pages (tab count; opens the tab list with New Tab) and Menu, overflow menu for history/downloads/settings/Find/Reader/AutoFill/zoom/extensions.
 - **Start page / Top Sites**: Favorites grid (bookmarks bar + most-visited sites) with favicons, bookmarks bar, and quick links to History, Bookmarks, Reading List, Downloads, Settings, New Private Tab.
 - **History**: searchable viewer, recorded on page load (web URLs only).
 - **Bookmarks**: folders (created under the Bookmarks Bar), delete, favicons; **Reading List** with read state; both stored as JSON.
@@ -115,4 +116,4 @@ These come from the published library, not from missing app code:
 
 ## Verification
 
-This source tree was written in a Linux sandbox without the Android SDK, so the app was **not compiled or run** here. The WPEView API calls were checked against the sources of `wpeview-0.3.3-sources.jar`; XML resources were parsed for well-formedness and Kotlin `R.*` references were checked against the resource names with a script. Expect to fix minor Kotlin compiler issues on the first Gradle build, and verify WPE runtime details (headless view callbacks, prompt handling thread) on a device or the WPE emulator (`./tools/scripts/bootstrap.py --arch=x86_64` in Igalia/wpe-android).
+This source tree was written in a Linux sandbox without the Android SDK, so the app was **not compiled or run** here. The WPEView API calls were checked against the sources of `wpeview-0.3.3-sources.jar`; XML resources were parsed for well-formedness and Kotlin `R.*` references were checked against the resource names with a script. After the old iPhone Safari UI rewrite, all 47 XML resources parse, all `@drawable`/`@color`/`@string`/`@id` references resolve, all Kotlin `R.*` references resolve (apart from framework `android.R.layout.simple_spinner_*`), and every `findViewById` id in `MainActivity` exists in the new layout; the new UI was not compiled or viewed. Expect to fix minor Kotlin compiler issues on the first Gradle build, and verify WPE runtime details (headless view callbacks, prompt handling thread) on a device or the WPE emulator (`./tools/scripts/bootstrap.py --arch=x86_64` in Igalia/wpe-android).

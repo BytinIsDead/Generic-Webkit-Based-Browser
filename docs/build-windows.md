@@ -242,12 +242,15 @@ downloads, downloads to `%USERPROFILE%\Downloads`, JavaScript dialogs, popup blo
 auto-reload and session restore. It omits the MV2 extension host, bookmarks/reading-list UI, Find,
 Reader, autofill, Firefox cookie import and share, like the lean Unix frontend.
 
-The frontend is native Win32 + GDI+ (no Qt, no WinUI 3 runtime) with Safari-style window chrome:
-the native Windows title bar shows the page title, and the client area has an old-Safari
-brushed-metal toolbar (conjoined glossy back/forward capsule, New Tab `+`, centered smart search
-field with a padlock for HTTPS or a warning for HTTP plus the GWB Shield and reload buttons, and
-the menu). A tab strip sits below the toolbar and appears when two or more tabs are open; tabs
-have rounded top corners, a site globe icon, title, close button and a gray `z` while unloaded.
+The frontend is native Win32 + GDI+ (no Qt, no WinUI 3 runtime) with a Safari 2 (Mac OS X Tiger)
+window chrome: the native Windows title bar shows the page title, and the client area has a
+brushed-metal toolbar with the conjoined glossy back/forward capsule, a separate Stop/Reload
+glossy square, the New Tab `+` glossy square, a rectangular white address field (page icon, a
+Safari-blue fill that grows while the page loads, and a padlock for HTTPS or a warning for HTTP),
+a separate pill-shaped search field (shows the configured search engine name and always searches),
+and the GWB Shield and menu glossy squares. A tab strip sits below the toolbar and appears when
+two or more tabs are open, like Safari 2; tabs have rounded top corners, a close box on the left
+edge, a site globe icon, title and a gray `z` while unloaded.
 
 Idle background tabs unload: after 2 minutes without being active on a low-end machine
 (15 minutes otherwise), or after about 10 seconds when Windows reports low physical memory or
