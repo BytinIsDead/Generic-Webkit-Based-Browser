@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Remote build script for Android (run inside screen via ci/scripts/screen-run.sh).
 # Builds the WPE WebKit based Android app under android/ with Gradle.
-# Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE (Debug|Release), BUILD_ARGS, BUILD_CMD.
+# Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE (Release by default; CI never builds Debug), BUILD_ARGS, BUILD_CMD.
 # Requirements on the build host: JDK 17, Android SDK (ANDROID_HOME / ANDROID_SDK_ROOT),
 # accepted licenses, and the WPEView artifact resolving from the configured repositories.
 
@@ -10,7 +10,7 @@ set -euo pipefail
 SRC="${SRC:?SRC is required}"
 WORKDIR="${WORKDIR:-$(cd "${SRC}/.." && pwd)}"
 ARTIFACTS="${ARTIFACTS:-${WORKDIR}/artifacts/android}"
-BUILD_TYPE="${BUILD_TYPE:-Debug}"
+BUILD_TYPE="${BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 
 echo "[android] src=${SRC} buildType=${BUILD_TYPE} jobs=${JOBS}"

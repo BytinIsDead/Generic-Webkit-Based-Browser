@@ -57,9 +57,9 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + X11/cairo/EGL dev packages, build Unix port, run core tests |
 | `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + X11/cairo) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
-| `ci/platforms/windows.sh` | build WebKit WinCairo from source + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
+| `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions + JIT tiers on) + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
-| `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` + APK copy |
+| `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` (Release by default) + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
 | `.github/workflows/build.yml` | hosted builds for unix (Debian sid container), windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) |
 | `.github/workflows/unix.yml` | fast Unix port compile + core tests on `freebuff/**` branches |
@@ -80,7 +80,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `BUILD_TIMEOUT` | `21600` (6 h) | remote-build/poll |
 | `POLL_INTERVAL` | `15` | poll-build |
 | `BUILD_CMD` | (unset) | remote-build: run this command instead of the platform script |
-| `BUILD_TYPE` | `Release` (`Debug` on Android) | `ci/platforms/*` |
+| `BUILD_TYPE` | `Release` (all platforms; CI never builds Debug) | `ci/platforms/*` |
 | `BUILD_ARGS` | (unset) | `ci/platforms/*` (extra cmake/gradle/xcodebuild args) |
 | `JOBS` | CPU count | `ci/platforms/*` |
 | `SKIP_WEBKIT_BUILD` | `0` | `windows.sh`/`windows.ps1`: reuse existing WinCairo build without updating WebKit |
@@ -99,7 +99,8 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   `build-webkit` only when the checkout, flags or patch state changed since the last
   successful build. The marker is `WebKitBuild/Release/.gwb-webkit-build-id`.
   `windows.ps1` defaults to the same build arguments as CI (`--release` with the API/layout
-  test tools off and `ENABLE_CONTENT_EXTENSIONS=ON`); set `WEBKIT_ARGS` to override them.
+  test tools off, `ENABLE_CONTENT_EXTENSIONS=ON` and all JavaScriptCore JIT tiers forced on);
+  set `WEBKIT_ARGS` to override them.
 * The Build workflow caches the checkout and Release tree with
   `restore-keys: wincairo-v3-<os>-`. A successful job saves `wincairo-v3-<os>-<commit>-done`;
   a failed job saves its partial tree as `wincairo-v3-<os>-<commit>-wip-<run_id>`, so the

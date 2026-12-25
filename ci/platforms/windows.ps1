@@ -17,7 +17,7 @@ param(
     [string]$WebKitSrc = $env:WEBKIT_SRC,
     [string]$WebKitBuildDir = $env:WEBKIT_BUILD_DIR,
     [string]$WebKitLibraries = $env:WEBKIT_LIBRARIES,
-    [string]$WebKitArgs = $(if ($env:WEBKIT_ARGS) { $env:WEBKIT_ARGS } else { '--release --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON' }),
+    [string]$WebKitArgs = $(if ($env:WEBKIT_ARGS) { $env:WEBKIT_ARGS } else { '--release --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON --cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON' }),
     [string]$WebKitRef = $(if ($env:WEBKIT_REF) { $env:WEBKIT_REF } else { 'main' }),
     [string]$WebKitSha = $env:WEBKIT_SHA,
     [switch]$SkipWebKitBuild,

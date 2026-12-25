@@ -24,10 +24,12 @@ cd android
 #   Open the android/ folder and press Run.
 # Option B: command line with a local Gradle 8.7+ installation
 gradle wrapper --gradle-version 8.7   # writes gradlew + gradle-wrapper.jar once
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 adb shell am start -n com.webkitbrowser.android/.MainActivity -d https://example.com
 ```
+
+CI and releases build only the release APK (`assembleRelease`): it is not debuggable (ART can optimize it fully) and is signed with the Android debug keystore so it installs without a private release key.
 
 `gradle/wrapper/gradle-wrapper.properties` is included; the binary `gradle-wrapper.jar` is intentionally not committed, so generate the wrapper with the command above or let Android Studio create it.
 

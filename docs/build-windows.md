@@ -56,7 +56,13 @@ REM Configure and build the current upstream Windows port (WinCairo) in Release 
 perl Tools\Scripts\build-webkit --release ^
   --cmakeargs=-DENABLE_API_TESTS=OFF ^
   --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ^
-  --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON
+  --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON ^
+  --cmakeargs=-DENABLE_JIT=ON ^
+  --cmakeargs=-DENABLE_DFG_JIT=ON ^
+  --cmakeargs=-DENABLE_FTL_JIT=ON ^
+  --cmakeargs=-DENABLE_WEBASSEMBLY=ON ^
+  --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON ^
+  --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON
 ```
 
 CI passes the same three CMake arguments:
@@ -69,6 +75,12 @@ test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them
   `WKUserContentExtensionStoreCompile` and `WKUserContentControllerAddUserContentFilter` work
   and the browser's uBlock Origin / EasyList rules block requests natively. Without it the
   WebKit build has no content filters and only the CSS fallback applies.
+* `--cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON
+  --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON
+  --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON` forces every JavaScriptCore JIT tier on in the
+  Release build: Baseline, DFG and FTL for JavaScript and BBQ and OMG for WebAssembly. Current
+  upstream defaults for x86_64 Windows already enable them, but CI and `ci/platforms/windows.ps1`
+  pass them explicitly so the rolling cached build tree always stays on JIT.
 
 **Upstream fixes (automatic in CI):** current upstream `main` (December 2026) does not build
 `Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp` with `ENABLE_CONTENT_EXTENSIONS=ON` on
@@ -120,7 +132,8 @@ Notes:
   `WEBKIT_SHA`/`WEBKIT_REF`, records the built revision, flags and patches in
   `WebKitBuild\Release\.gwb-webkit-build-id`, and skips `build-webkit` when nothing changed.
   `ci/platforms/windows.ps1` defaults to the same build arguments as CI (`--release`, API and
-  layout test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`); set `WEBKIT_ARGS` to override them.
+  layout test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`, all JIT tiers forced on); set
+  `WEBKIT_ARGS` to override them.
   The GitHub Actions Build workflow keeps this checkout and build tree in a rolling cache
   (`wincairo-v3-…`): a successful build saves `…-<upstream commit>-done`, a failed build
   saves `…-<upstream commit>-wip-<run id>`, and restore picks the newest entry by prefix.
@@ -182,6 +195,10 @@ The result is `build-cmake\Release\webkit-browser.exe`. No Qt deployment step is
 WinCairo `bin` files must be next to the exe or on `PATH`. The CI package
 (`ci/platforms/windows.sh`) does all of this automatically and additionally strips debug symbols,
 import libraries and WebKit's own test/developer tools.
+
+Release builds are speed-optimized: `browser_core`, `browser_engine` and `webkit-browser` all
+compile with MSVC `/O2 /Gy /Gw /GL` and the executable links with `/LTCG /OPT:REF /OPT:ICF`.
+CMake defaults to `Release`, and CI builds only `Release` (never Debug).
 
 Equivalent manual commands (from an x64 Native Tools Command Prompt for VS 2022):
 
@@ -313,7 +330,7 @@ The shared C++ core, the Unix frontend and the CMake project are built and teste
 The native Windows frontend (`windows/src/main.cpp`, `windows/src/shield.cpp`) and the shared
 core sources were also compile- and link-checked locally with MinGW-w64 against stubbed engine
 symbols. The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from
-source with `ENABLE_CONTENT_EXTENSIONS=ON`, compiles and links the native Win32/GDI+ frontend
+source with `ENABLE_CONTENT_EXTENSIONS=ON` and the JIT CMake flags, compiles and links the native Win32/GDI+ frontend
 and `engine/windows/engine_wincairo.cpp` against the WinCairo C API with MSVC, strips debug
 symbols/import libraries/test tools from the package and uploads
 `webkit-browser-windows-<run-id>.zip`. The GUI has not been run on Windows in this sandbox:

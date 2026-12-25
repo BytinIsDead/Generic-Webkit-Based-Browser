@@ -1,7 +1,7 @@
 name: Build WebKit from source (GitHub-hosted runners)
 
 # Dedicated workflow for WebKit-from-source builds, all on GitHub-hosted runners.
-#   windows-wincairo: upstream WebKit Windows port (WinCairo), Tools/Scripts/build-webkit --release
+#   windows-wincairo: upstream WebKit Windows port (WinCairo), Tools/Scripts/build-webkit --release with JIT tiers forced on
 #   android-wpe:      WPE WebKit Android sources packaged for later use
 # Both jobs use upstream https://github.com/WebKit/WebKit.git (main by default).
 # The Windows build is long; GitHub cancels a job after 6 hours, so the timeout is 350 minutes.
@@ -175,12 +175,13 @@ jobs:
             cd "${WEBKIT_SRC}"
             # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner); they are not needed
             # and TestWebKitAPI BitVector.cpp fails with the current Windows SDK (small macro).
+            JIT_ARGS="--cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON"
             if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
               CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS}
             else
               CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS}
             fi
           ) 2>&1 | tee webkit-build.log
           code=${PIPESTATUS[0]}

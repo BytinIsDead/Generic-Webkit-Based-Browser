@@ -331,12 +331,12 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
+      - name: Build release APK
         shell: bash
         run: |
           set -euo pipefail
           set +e
-          ( cd android && gradle --no-daemon assembleDebug --console=plain ) 2>&1 | tee android-build.log
+          ( cd android && gradle --no-daemon assembleRelease --console=plain ) 2>&1 | tee android-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then
             bash ci/annotate-log.sh android-build.log 40
@@ -347,7 +347,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: webkit-browser-android-${{ github.run_id }}
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
 

@@ -103,11 +103,12 @@ port:
 - unloads idle background tabs (2 minutes on low-end machines, 15 minutes otherwise, about
   10 seconds under low memory) and reloads them when selected.
 
-### Size/RAM/CPU optimizations
+### Speed and size optimizations
 
-- Compile flags: `-Os -ffunction-sections -fdata-sections`, linker `--gc-sections`, optional
-  LTO (`-DWB_UNIX_LTO=ON`, the default). The shared core is a static library, so unused
-  code is dropped from the final executable.
+- Compile flags: `-O3 -ffunction-sections -fdata-sections -fno-semantic-interposition`,
+  linker `--gc-sections`, optional LTO (`-DWB_UNIX_LTO=ON`, the default). The shared core is a
+  static library, so unused code is still dropped from the final executable. The distribution
+  WPE WebKit library is used as-is (JIT is enabled in distro builds).
 - One **WPE display**, one **WebKitWebContext per profile** and one **WebKit network session
   per profile** are shared by all tabs (one compositor connection, one web process pool, one
   network process, shared HTTP cache and cookies) instead of one per tab.

@@ -17,7 +17,7 @@
 #   WEBKIT_REF        upstream WebKit ref to build (default: main)
 #   WEBKIT_SHA        exact upstream commit to check out (optional; overrides WEBKIT_REF)
 #   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build without updating WebKit
-#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions)
+#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions and JIT)
 
 set -euo pipefail
 
@@ -165,16 +165,21 @@ else
     BUILD_ARGS="${WEBKIT_ARGS}"
     if [[ -z "${BUILD_ARGS}" ]]; then
         # Current upstream build-webkit selects the Windows port automatically on Windows
-        # (--wincairo was removed; --win is the port flag). --release builds Release.
-        # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner): they are not needed
-        # for the browser, and BitVector.cpp in TestWebKitAPI does not compile with the
+        # (--wincairo was removed; --win is the port flag). --release builds Release (never
+        # Debug). Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner): they are not
+        # needed for the browser, and BitVector.cpp in TestWebKitAPI does not compile with the
         # current Windows SDK, which defines "small" as a macro in rpcndr.h.
         # ENABLE_CONTENT_EXTENSIONS compiles WebKit content blockers for the browser's ad blocker.
         TEST_ARGS="--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF --cmakeargs=-DENABLE_CONTENT_EXTENSIONS=ON"
+        # Force every JavaScriptCore JIT tier on in the Release build: Baseline/DFG/FTL for
+        # JavaScript and BBQ/OMG for WebAssembly. Current upstream x86_64 Windows defaults are
+        # already ON; passing them explicitly keeps the rolling cached build tree on JIT even if
+        # an upstream default changes.
+        JIT_ARGS="--cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON"
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
-            BUILD_ARGS="--wincairo --release ${TEST_ARGS}"
+            BUILD_ARGS="--wincairo --release ${TEST_ARGS} ${JIT_ARGS}"
         else
-            BUILD_ARGS="--release ${TEST_ARGS}"
+            BUILD_ARGS="--release ${TEST_ARGS} ${JIT_ARGS}"
         fi
     fi
 

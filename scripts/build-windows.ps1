@@ -13,6 +13,10 @@
         # vcpkg, Python + pywin32). In an "x64 Native Tools Command Prompt for VS 2022":
         perl Tools\Scripts\build-webkit --release  (long build; see ci/platforms/windows.sh)
 
+    Use --release only (never Debug). CI also passes -DENABLE_JIT=ON, -DENABLE_DFG_JIT=ON,
+    -DENABLE_FTL_JIT=ON and the WebAssembly BBQ/OMG JIT flags through --cmakeargs; current
+    upstream defaults for x86_64 Windows already enable them.
+
     The build output lives under C:\WebKit\WebKitBuild\Release (set WEBKIT_WINCAIRO_ROOT to that
     folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h,
     the import library to lib\WebKit2.lib and the runtime DLLs/helper processes to bin\; older

@@ -23,7 +23,12 @@ android {
 
     buildTypes {
         release {
+            // Release-only builds (CI and releases): not debuggable, so ART can optimize fully.
+            // Signed with the debug keystore so the APK installs without a private release key.
+            isDebuggable = false
+            isJniDebuggable = false
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

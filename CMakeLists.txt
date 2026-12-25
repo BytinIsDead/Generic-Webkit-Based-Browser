@@ -122,7 +122,16 @@ if(WIN32)
     target_include_directories(browser_engine PRIVATE "${WEBKIT_WINCAIRO_INCLUDE_DIR}")
     target_compile_definitions(browser_engine PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
-        target_compile_options(browser_engine PRIVATE /utf-8)
+        # Speed-optimized Release build for the shared core and the engine: /O2 (includes /Oi /Ot
+        # /Oy /Ob2), /Gy /Gw for function/data-level linking and /GL whole-program optimization
+        # (linked with /LTCG below). Debug builds do not use these flags.
+        set(WB_WIN_RELEASE_OPT
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/Gy>
+            $<$<CONFIG:Release>:/Gw>
+            $<$<CONFIG:Release>:/GL>)
+        target_compile_options(browser_engine PRIVATE /utf-8 ${WB_WIN_RELEASE_OPT})
+        target_compile_options(browser_core PRIVATE ${WB_WIN_RELEASE_OPT})
     endif()
     target_link_libraries(browser_engine PUBLIC
         browser_core
@@ -133,8 +142,8 @@ elseif(APPLE)
     # --- macOS: WKWebView from the system WebKit (AppKit) ----------------------------------------
     set(WB_ENGINE_SOURCES engine/apple/engine_wkwebview.mm)
     add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
-    target_compile_options(browser_engine PRIVATE -Os)
-    target_compile_options(browser_core PRIVATE -Os)
+    target_compile_options(browser_engine PRIVATE -O3)
+    target_compile_options(browser_core PRIVATE -O3)
     set_source_files_properties(${WB_ENGINE_SOURCES} PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
     target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
     target_link_libraries(browser_engine PUBLIC
@@ -175,9 +184,10 @@ else()
         PkgConfig::EGL
         PkgConfig::GLESV2)
 
-    # Size/RAM/CPU optimizations: size-optimized code, one section per function/data so the linker
-    # drops unused code (core is static and only a subset is used), optional LTO.
-    set(WB_UNIX_OPT_FLAGS -Os -ffunction-sections -fdata-sections)
+    # Speed optimizations: -O3 with one section per function/data so the linker still drops
+    # unused code (core is static and only a subset is used), no semantic-interposition overhead,
+    # optional LTO.
+    set(WB_UNIX_OPT_FLAGS -O3 -ffunction-sections -fdata-sections -fno-semantic-interposition)
     if(WB_UNIX_LTO)
         list(APPEND WB_UNIX_OPT_FLAGS -flto)
     endif()
@@ -205,9 +215,13 @@ if(WIN32)
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources"
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
-        # Size-optimized release build; drop unused functions and data at link time.
-        target_compile_options(webkit-browser PRIVATE /utf-8 /O1 /Gy /Gw /GL)
-        target_link_options(webkit-browser PRIVATE /OPT:REF /OPT:ICF /LTCG)
+        # Speed-optimized Release build (same flags as browser_core/browser_engine above);
+        # /LTCG links the /GL objects and drops unused functions and identical code.
+        target_compile_options(webkit-browser PRIVATE /utf-8 ${WB_WIN_RELEASE_OPT})
+        target_link_options(webkit-browser PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
     endif()
 elseif(APPLE)
     # Native macOS AppKit frontend (no Qt): NSWindow, toolbar, tabs, panels and menus are built
@@ -226,7 +240,7 @@ elseif(APPLE)
         "-framework WebKit")
     target_compile_definitions(webkit-browser PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
-    target_compile_options(webkit-browser PRIVATE -Os)
+    target_compile_options(webkit-browser PRIVATE -O3)
     set_source_files_properties(macos/src/main.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
     set_target_properties(webkit-browser PROPERTIES
         MACOSX_BUNDLE TRUE
@@ -298,5 +312,14 @@ if(WB_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/core/tests/core_tests.
     target_include_directories(core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core/include")
     target_compile_definitions(core_tests PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+    if(MSVC)
+        # core_tests links browser_core, which is compiled with /GL in Release; link it with
+        # LTCG and the same Release speed flags so the Windows test build matches the app.
+        target_compile_options(core_tests PRIVATE /utf-8 ${WB_WIN_RELEASE_OPT})
+        target_link_options(core_tests PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
     add_test(NAME core_tests COMMAND core_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
