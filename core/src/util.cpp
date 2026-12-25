@@ -304,10 +304,12 @@ bool lowEndDevice()
 #if defined(_WIN32)
         MEMORYSTATUSEX status;
         status.dwLength = sizeof(status);
-        if (GlobalMemoryStatusEx(&status)) {
+        if (GlobalMemoryStatusEx(&status))
             memoryBytes = status.ullTotalPhys;
-            cpuCount = status.dwNumberOfProcessors;
-        }
+        SYSTEM_INFO systemInfo;
+        GetSystemInfo(&systemInfo);
+        if (systemInfo.dwNumberOfProcessors > 0)
+            cpuCount = systemInfo.dwNumberOfProcessors;
 #elif defined(__APPLE__)
         unsigned long long memory = 0;
         size_t size = sizeof(memory);
