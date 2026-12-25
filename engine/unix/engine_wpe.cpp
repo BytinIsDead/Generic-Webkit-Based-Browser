@@ -107,6 +107,52 @@ WebKitNetworkSession* sharedNetworkSession(const EngineOptions& options)
     return static_cast<WebKitNetworkSession*>(g_object_ref(session));
 }
 
+// One WebKitWebContext per profile is shared by every tab, so all views use the same web
+// process pool and cache configuration. On low-end machines the cache model is reduced.
+WebKitWebContext* sharedWebContext(const EngineOptions& options, bool lowEnd)
+{
+    static std::map<std::string, WebKitWebContext*> contexts;
+    std::string key;
+    if (options.privateMode) {
+        key = std::string(1, '\x01') + "private";
+    } else if (!options.dataDirectory.empty()) {
+        key = options.dataDirectory;
+    } else {
+        key = std::string(1, '\x01') + "default";
+    }
+    auto it = contexts.find(key);
+    if (it != contexts.end())
+        return WEBKIT_WEB_CONTEXT(g_object_ref(it->second));
+
+    WebKitWebContext* context = webkit_web_context_new();
+    if (!context)
+        return nullptr;
+    webkit_web_context_set_cache_model(context,
+        lowEnd ? WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER : WEBKIT_CACHE_MODEL_WEB_BROWSER);
+    contexts.emplace(key, context);
+    return context;
+}
+
+// Low-end machines get a smaller WebKit memory budget so the web process releases memory
+// sooner instead of swapping or being killed by the system. The settings are global to the
+// WebKit UI process (applies to every web process created afterwards).
+void applyLowEndMemoryPressure()
+{
+    static bool applied = false;
+    if (applied)
+        return;
+    applied = true;
+    WebKitMemoryPressureSettings* pressure = webkit_memory_pressure_settings_new();
+    if (!pressure)
+        return;
+    webkit_memory_pressure_settings_set_memory_limit(pressure, 768);
+    webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.35);
+    webkit_memory_pressure_settings_set_strict_threshold(pressure, 0.55);
+    webkit_memory_pressure_settings_set_poll_interval(pressure, 2.0);
+    webkit_network_session_set_memory_pressure_settings(pressure);
+    webkit_memory_pressure_settings_free(pressure);
+}
+
 // Composites GPU-shared DMA-BUF frames into pixels for the X11 pixmap. Shared per EGLDisplay so
 // all tabs reuse one GL context; rendering happens on the main thread from the WPE render callback.
 class EglCompositor {
@@ -132,23 +178,16 @@ public:
     // Renders image into out as top-down BGRX pixels (X11 24/32-bit layout).
     bool compose(EGLImage image, int width, int height, std::vector<guint8>& out)
     {
-        if (!context_ || !imageTarget_ || width <= 0 || height <= 0)
+        if (!context_ || !imageTarget_ || !texture_ || width <= 0 || height <= 0)
             return false;
         if (!eglMakeCurrent(display_, surface_, surface_, context_))
             return false;
         while (glGetError() != GL_NO_ERROR) { }
         bool ok = false;
-        GLuint texture = 0;
-        guint8* rgba = nullptr;
         do {
             if (!ensureFramebuffer(width, height))
                 break;
-            glGenTextures(1, &texture);
-            glBindTexture(GL_TEXTURE_2D, texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, texture_);
             imageTarget_(GL_TEXTURE_2D, image);
             if (glGetError() != GL_NO_ERROR)
                 break;
@@ -156,26 +195,24 @@ public:
             glViewport(0, 0, width, height);
             glUseProgram(program_);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, texture);
+            glBindTexture(GL_TEXTURE_2D, texture_);
             glUniform1i(sampler_, 0);
             glBindBuffer(GL_ARRAY_BUFFER, vbo_);
             glEnableVertexAttribArray(static_cast<GLuint>(position_));
             glVertexAttribPointer(static_cast<GLuint>(position_), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glDisableVertexAttribArray(static_cast<GLuint>(position_));
-            rgba = static_cast<guint8*>(std::malloc(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u));
-            if (!rgba || glGetError() != GL_NO_ERROR)
-                break;
+            const size_t rowBytes = static_cast<size_t>(width) * 4u;
+            readback_.resize(rowBytes * static_cast<size_t>(height));
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, readback_.data());
             if (glGetError() != GL_NO_ERROR)
                 break;
             // FBO row 0 is the bottom row (OpenGL origin is bottom-left) and glReadPixels returns
             // RGBA bytes; the X11 pixel layout is top-down BGRX on little-endian systems.
-            const size_t rowBytes = static_cast<size_t>(width) * 4u;
             out.resize(rowBytes * static_cast<size_t>(height));
             for (int y = 0; y < height; ++y) {
-                const guint8* src = rgba + rowBytes * static_cast<size_t>(height - 1 - y);
+                const guint8* src = readback_.data() + rowBytes * static_cast<size_t>(height - 1 - y);
                 guint8* dst = out.data() + rowBytes * static_cast<size_t>(y);
                 for (int x = 0; x < width; ++x) {
                     dst[0] = src[2];
@@ -188,10 +225,6 @@ public:
             }
             ok = true;
         } while (false);
-        if (rgba)
-            std::free(rgba);
-        if (texture)
-            glDeleteTextures(1, &texture);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
         glUseProgram(0);
@@ -229,7 +262,19 @@ private:
             return false;
         if (!eglMakeCurrent(display_, surface_, surface_, context_))
             return false;
-        const bool ok = createProgram();
+        bool ok = createProgram();
+        if (ok) {
+            glGenTextures(1, &texture_);
+            ok = texture_ != 0;
+            if (ok) {
+                glBindTexture(GL_TEXTURE_2D, texture_);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+        }
         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         return ok;
     }
@@ -306,6 +351,7 @@ private:
             if (surface_ != EGL_NO_SURFACE && eglMakeCurrent(display_, surface_, surface_, context_) == EGL_TRUE) {
                 if (fbo_) glDeleteFramebuffers(1, &fbo_);
                 if (fboTexture_) glDeleteTextures(1, &fboTexture_);
+                if (texture_) glDeleteTextures(1, &texture_);
                 if (vbo_) glDeleteBuffers(1, &vbo_);
                 if (program_) glDeleteProgram(program_);
                 eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -363,16 +409,19 @@ private:
     GLuint vbo_ = 0;
     GLuint fbo_ = 0;
     GLuint fboTexture_ = 0;
+    GLuint texture_ = 0;
     GLint position_ = -1;
     GLint sampler_ = -1;
     int fboWidth_ = 0;
     int fboHeight_ = 0;
+    std::vector<guint8> readback_;
 };
 
 class WpeEngine : public BrowserEngine {
 public:
     explicit WpeEngine(const EngineOptions& options)
         : options_(options)
+        , lowEnd_(util::lowEndDevice())
     {
         xdisplay_ = static_cast<Display*>(options_.nativeDisplay);
         ownsXDisplay_ = false;
@@ -384,10 +433,19 @@ public:
         if (!display_)
             throw std::runtime_error("WPE X11 display is not available (is an X11 display with EGL running?)");
 
+        if (lowEnd_)
+            applyLowEndMemoryPressure();
         session_ = sharedNetworkSession(options_);
+        if (!session_)
+            throw std::runtime_error("WPE WebKit could not create a network session");
         webkit_network_session_set_itp_enabled(session_, options_.blockCrossSiteTracking ? TRUE : FALSE);
 
-        context_ = webkit_web_context_new();
+        context_ = sharedWebContext(options_, lowEnd_);
+        if (!context_) {
+            g_object_unref(session_);
+            session_ = nullptr;
+            throw std::runtime_error("WPE WebKit could not create a web context");
+        }
 
         settings_ = webkit_settings_new();
         webkit_settings_set_enable_javascript(settings_, options_.javaScript ? TRUE : FALSE);
@@ -396,8 +454,12 @@ public:
         webkit_settings_set_javascript_can_access_clipboard(settings_, FALSE);
         webkit_settings_set_javascript_can_open_windows_automatically(settings_, options_.blockPopups ? FALSE : TRUE);
         webkit_settings_set_enable_media(settings_, TRUE);
-        webkit_settings_set_enable_webaudio(settings_, TRUE);
-        webkit_settings_set_enable_webgl(settings_, TRUE);
+        // Low-end profile: fewer memory-hungry caches and GPU features, so old machines stay
+        // responsive. GWB_LOW_END=0 disables the profile on a fast machine.
+        webkit_settings_set_enable_page_cache(settings_, lowEnd_ ? FALSE : TRUE);
+        webkit_settings_set_enable_webaudio(settings_, lowEnd_ ? FALSE : TRUE);
+        webkit_settings_set_enable_webgl(settings_, lowEnd_ ? FALSE : TRUE);
+        webkit_settings_set_enable_2d_canvas_acceleration(settings_, lowEnd_ ? FALSE : TRUE);
         webkit_settings_set_enable_fullscreen(settings_, TRUE);
         webkit_settings_set_allow_file_access_from_file_urls(settings_, TRUE);
         if (!options_.userAgent.empty())
@@ -1101,9 +1163,10 @@ private:
                 GError* importError = nullptr;
                 EGLImage image = static_cast<EGLImage>(wpe_buffer_import_to_egl_image(buffer, &importError));
                 if (image) {
-                    std::vector<guint8> pixels;
-                    if (compositor->compose(image, width, height, pixels))
-                        usedGpu = blitToPixmap(pixels.data(), static_cast<guint>(width) * 4u, width, height, nullptr, 0);
+                    // Reuse one readback buffer for every frame instead of allocating a full-screen
+                    // buffer per frame (important on low-RAM machines).
+                    if (compositor->compose(image, width, height, gpuPixels_))
+                        usedGpu = blitToPixmap(gpuPixels_.data(), static_cast<guint>(width) * 4u, width, height, nullptr, 0);
                 } else if (importError && std::getenv("WB_DEBUG")) {
                     std::fprintf(stderr, "gwb: could not import GPU buffer as EGLImage: %s\n", importError->message ? importError->message : "unknown error");
                 }
@@ -1422,6 +1485,7 @@ private:
     }
 
     EngineOptions options_;
+    bool lowEnd_ = false;
     EngineCallbacks callbacks_;
     Display* xdisplay_ = nullptr;
     bool ownsXDisplay_ = false;
@@ -1446,6 +1510,7 @@ private:
     WebKitUserContentFilterStore* filterStore_ = nullptr;
     bool filterInstalled_ = false;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::vector<guint8> gpuPixels_;
     uint64_t filterGeneration_ = 0;
     bool contentFilterPending_ = false;
     bool hasPendingUrl_ = false;

@@ -333,7 +333,7 @@ find "${PKG}/bin" -type f \( -name '*.pdb' -o -name '*.lib' -o -name '*.exp' -o 
 find "${PKG}/bin" -maxdepth 1 -type f \( -iname 'MiniBrowser*' -o -iname 'TestWebKitAPI*' -o -iname 'WebKitTestRunner*' \
     -o -iname 'DumpRenderTree*' -o -iname 'WebKitWebDriver*' -o -iname 'jsc*' \) -delete
 # Only the runtime resources the native frontend reads: the built-in content blocker rules and
-# the bundled filter lists. Extensions and the old Qt desktop resources are not shipped.
+# the bundled filter lists. Extension samples and test data are not shipped.
 if [[ -f "${SRC}/resources/content-blocker.json" ]]; then
     mkdir -p "${PKG}/resources/filters"
     cp -f "${SRC}/resources/content-blocker.json" "${PKG}/resources/"

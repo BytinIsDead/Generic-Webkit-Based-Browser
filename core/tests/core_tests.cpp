@@ -420,6 +420,7 @@ static void testSettingsAndAutofill()
     settings.readerTheme = "sepia";
     settings.readerFontSize = 130;
     settings.defaultZoom = 1.25;
+    settings.sleepBackgroundTabs = false;
     settings.userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0";
     CHECK(settings.setShortcut("newTab", "Primary+Alt+T"));
     CHECK(settings.setBlockerAllowed("https://Ads.Example.com/path", true));
@@ -448,6 +449,7 @@ static void testSettingsAndAutofill()
     CHECK(!loaded.isBlockerAllowed("ads.example.com")); // removing a subdomain removes the covering entry
     CHECK_EQ(loaded.readerFontSize, 130);
     CHECK_EQ(loaded.defaultZoom, 1.25);
+    CHECK(!loaded.sleepBackgroundTabs);
     CHECK_EQ(loaded.userAgent, std::string("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0"));
     CHECK_EQ(loaded.shortcutFor("newTab"), std::string("Primary+Alt+T"));
     CHECK_EQ(loaded.shortcutFor("closeTab"), std::string("Primary+W"));
@@ -469,6 +471,7 @@ static void testSettingsAndAutofill()
     CHECK_EQ(sanitized.defaultZoom, 1.0);
     CHECK(sanitized.shortcuts.empty());
     CHECK_EQ(sanitized.userAgent.size(), std::size_t(512));
+    CHECK(sanitized.sleepBackgroundTabs);
     CHECK(sanitized.userAgent.find('\r') == std::string::npos);
     CHECK(sanitized.userAgent.find('\n') == std::string::npos);
     CHECK(sanitized.userAgent.find("X-Injected:") == 0 || sanitized.userAgent.find("X-Injected") == 0 || sanitized.userAgent.find("X-Injected") != std::string::npos);

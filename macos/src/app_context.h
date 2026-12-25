@@ -1,4 +1,4 @@
-// Shared application state for the desktop browser (Linux, Windows, macOS).
+// Shared application state for the native macOS AppKit browser.
 #pragma once
 
 #include "browser/adblock.hpp"
@@ -16,9 +16,9 @@
 #include <string>
 
 struct AppPaths {
-    std::string dataDir;           // settings, history, bookmarks, ...
-    std::string profileDir;        // persistent WebKit profile (cookies, cache)
-    std::string privateProfileDir; // scratch directory for private browsing
+    std::string dataDir;           // settings, history, bookmarks, extensions, ...
+    std::string profileDir;        // persistent profile directory
+    std::string privateProfileDir; // scratch directory (private browsing never writes here)
     std::string downloadsDirDefault;
     std::string extensionsDir;
     std::string resourcesDir;      // bundled resources (sample extensions, content-blocker.json)
@@ -29,7 +29,7 @@ class AppContext {
 public:
     explicit AppContext(const std::string& dataDirOverride = std::string());
 
-    // "linux", "macos" or "windows"
+    // "macos"
     static std::string platformName();
 
     AppPaths paths;
@@ -57,11 +57,9 @@ public:
     std::string downloadDirectory() const;
     std::string uniqueDownloadPath(const std::string& filename) const;
     void saveAll();
-    // Recreates the extension runtime (persisted storage survives), rescans installed extensions
-    // and refreshes the native ad-blocking filter lists.
+    // Rescans installed extensions and refreshes the native ad-blocking filter lists.
     void reloadExtensions();
     // Recomputes the filter list signature; loads the cached rules or compiles the lists.
-    // With force=true the cache is ignored and the lists are compiled again.
     void refreshAdblock(bool force = false);
     // User content-blocker rules, compiled filter lists and per-site allowlist exceptions
     // ("" when the content blocker is off).

@@ -220,10 +220,28 @@ The native Windows frontend accepts one optional positional argument (a URL or s
 starts with the start page when no argument is given. The lean Windows frontend keeps the feature
 set small: tabs, private tabs, navigation/address/search, start page with Top Sites, history,
 settings (search engine, homepage, custom user agent, JavaScript, popup blocking, cross-site
-tracking, Shield), GWB Shield with native WebKit content filters and filter-list downloads,
-downloads to `%USERPROFILE%\Downloads`, JavaScript dialogs, popup blocking, crash auto-reload and
-session restore. It omits the MV2 extension host, bookmarks/reading-list UI, Find, Reader,
-autofill, Firefox cookie import and share, like the lean Unix frontend.
+tracking, Shield, unload idle tabs), GWB Shield with native WebKit content filters and filter-list
+downloads, downloads to `%USERPROFILE%\Downloads`, JavaScript dialogs, popup blocking, crash
+auto-reload and session restore. It omits the MV2 extension host, bookmarks/reading-list UI, Find,
+Reader, autofill, Firefox cookie import and share, like the lean Unix frontend.
+
+The frontend is native Win32 + GDI+ (no Qt, no WinUI 3 runtime) with Safari-style window chrome:
+the native Windows title bar shows the page title, and the client area has an old-Safari
+brushed-metal toolbar (conjoined glossy back/forward capsule, New Tab `+`, centered smart search
+field with a padlock for HTTPS or a warning for HTTP plus the GWB Shield and reload buttons, and
+the menu). A tab strip sits below the toolbar and appears when two or more tabs are open; tabs
+have rounded top corners, a site globe icon, title, close button and a gray `z` while unloaded.
+
+Idle background tabs unload: after 2 minutes without being active on a low-end machine
+(15 minutes otherwise), or after about 10 seconds when Windows reports low physical memory or
+the commit limit is nearly full, the tab frees its WebKit engine and shows a small `z` in the
+tab strip; selecting it recreates the engine and loads the page again. Tabs that are loading,
+downloading or showing a dialog are skipped. The Settings toggle **Unload idle tabs** (stored as
+`sleepBackgroundTabs` in `settings.json`) turns the feature off. On low-end machines
+(`GWB_LOW_END=1` or 4 GB RAM / 2 cores or less) the chrome also skips shape anti-aliasing and
+shows 6 Top Sites instead of 12. The chrome draws into one cached GDI+ back buffer and repaints
+only the invalid region; the brushed-metal texture and GDI+ fonts are cached, and WebKit is not
+sent a new `setBounds` call unless the content rectangle changes.
 
 Data is stored under `%LOCALAPPDATA%\GWB` (settings, history, session, filter lists, WebKit data
 and content-filter cache). The frontend looks for `resources\` next to the executable, its parent
@@ -281,13 +299,13 @@ updated; other platforms and normal browser releases are not changed.
   `resources/content-blocker.json` is still injected.
 * **Cookies.** All persistent engines share one `WKWebsiteDataStore` per profile directory
   whose cookie storage is `<profile>/webkit-data/cookies.sqlite` (WebKit curl CookieJarDB
-  schema v2). The shared cookie reader in `core/src/cookies.cpp` and the Firefox cookie import
-  dialog (QtSql) are only used by the macOS Qt desktop app; the lean native Windows frontend
-  does not include the import dialog.
+  schema v2). The shared cookie reader in `core/src/cookies.cpp` is used by the native macOS
+  AppKit frontend and the Unix WPE port; the lean native Windows frontend does not include a
+  cookie import dialog.
 * **Manifest V2 extensions.** WinCairo has no `WKWebExtension`. The shared core has the
   browser's own Manifest V2 engine, but the lean native Windows frontend does not include the
-extension host (same as the lean Unix frontend). The macOS Qt desktop app still hosts MV2
-  extensions.
+  extension host (same as the lean Unix frontend). The native macOS AppKit frontend uses
+  system `WKWebExtension` on macOS 15.4+.
 
 ## What is verified
 

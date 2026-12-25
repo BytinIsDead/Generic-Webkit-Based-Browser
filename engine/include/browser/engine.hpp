@@ -2,7 +2,7 @@
 //
 //   Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): engine/unix/engine_wpe.cpp
 //             WPE WebKit 2.54 + a custom WPEPlatform X11 display (WPEBuffer SHM) inside a raw
-//             Xlib + cairo Firefox-style window (no Qt, no GTK, no WebKitGTK)
+//             Xlib + cairo Safari-style window (old-Safari brushed-metal chrome; no Qt, no GTK, no WebKitGTK)
 //   Windows -> engine/windows/engine_wincairo.cpp   (WebKit Windows port, WKView in an HWND)
 //   macOS   -> engine/apple/engine_wkwebview.mm     (WKWebView from the system WebKit)
 //   iOS     -> ios/Sources/...                      (WKWebView + WKWebExtension, Swift)

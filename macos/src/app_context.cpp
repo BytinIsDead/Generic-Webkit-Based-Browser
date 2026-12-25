@@ -3,35 +3,49 @@
 #include "browser/url.hpp"
 #include "browser/util.hpp"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QStandardPaths>
+#include <climits>
+#include <cstdlib>
 #include <filesystem>
+#include <mach-o/dyld.h>
+#include <unistd.h>
 
 using namespace browser;
 
 namespace {
-
-std::string qs(const QString& value)
-{
-    return value.toStdString();
-}
 
 std::string findResourcesDir()
 {
     std::string env = util::getEnv("WEBKIT_BROWSER_RESOURCES");
     if (!env.empty() && util::fileExists(util::pathJoin(env, "content-blocker.json")))
         return env;
-    QString appDir = QCoreApplication::applicationDirPath();
-    QStringList candidates;
-    candidates << appDir + "/resources" << appDir + "/../resources" << appDir + "/../share/webkit-browser/resources"
-               << appDir + "/../Resources/resources" << QDir::currentPath() + "/resources";
-    for (const QString& candidate : candidates) {
-        QDir dir(candidate);
-        if (dir.exists("content-blocker.json"))
-            return qs(dir.canonicalPath());
+
+    std::vector<std::string> candidates;
+    char exePath[PATH_MAX];
+    uint32_t size = sizeof(exePath);
+    if (_NSGetExecutablePath(exePath, &size) == 0) {
+        char resolved[PATH_MAX];
+        std::string base = realpath(exePath, resolved) ? resolved : exePath;
+        std::string dir = util::dirName(base);
+        candidates.push_back(util::pathJoin(dir, "resources"));
+        candidates.push_back(util::pathJoin(dir, "../Resources/resources"));
+        candidates.push_back(util::pathJoin(dir, "../resources"));
+        candidates.push_back(util::pathJoin(dir, "../share/webkit-browser/resources"));
     }
-    return qs(appDir + "/resources");
+    candidates.push_back(util::pathJoin(std::string(WB_RESOURCES_DIR), ""));
+    candidates.push_back("resources");
+    for (const std::string& candidate : candidates) {
+        if (util::fileExists(util::pathJoin(candidate, "content-blocker.json")))
+            return candidate;
+    }
+    return candidates.empty() ? std::string("resources") : candidates.front();
+}
+
+std::string homeDirectory()
+{
+    std::string home = util::getEnv("HOME");
+    if (home.empty())
+        home = "/tmp";
+    return home;
 }
 
 AppPaths resolvePaths(const std::string& overrideDir)
@@ -42,16 +56,18 @@ AppPaths resolvePaths(const std::string& overrideDir)
     else if (!util::getEnv("WEBKIT_BROWSER_DATA_DIR").empty())
         paths.dataDir = util::getEnv("WEBKIT_BROWSER_DATA_DIR");
     else
-        paths.dataDir = qs(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+        paths.dataDir = util::pathJoin(homeDirectory(), "Library/Application Support/GWB");
     paths.profileDir = util::pathJoin(paths.dataDir, "profile");
-    paths.privateProfileDir = util::pathJoin(qs(QDir::tempPath()), "webkit-browser-private-" + std::to_string(util::nowMillis()));
+    std::string temp = util::getEnv("TMPDIR");
+    if (temp.empty())
+        temp = "/tmp";
+    paths.privateProfileDir = util::pathJoin(temp, "webkit-browser-private-" + std::to_string(util::nowMillis()));
     paths.extensionsDir = util::pathJoin(paths.dataDir, "extensions");
-    paths.faviconCacheDir = util::pathJoin(paths.profileDir, "favicon-cache");
+    // WKWebViewEngine stores favicons under <options.dataDirectory>/favicon-cache; the AppKit
+    // frontend passes the data directory so the native WKWebExtension loader finds extensions.
+    paths.faviconCacheDir = util::pathJoin(paths.dataDir, "favicon-cache");
     paths.resourcesDir = findResourcesDir();
-    QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-    if (downloads.isEmpty())
-        downloads = QDir::homePath() + "/Downloads";
-    paths.downloadsDirDefault = qs(downloads);
+    paths.downloadsDirDefault = util::pathJoin(homeDirectory(), "Downloads");
     util::ensureDir(paths.dataDir);
     util::ensureDir(paths.profileDir);
     util::ensureDir(paths.extensionsDir);
@@ -102,13 +118,7 @@ AppContext::AppContext(const std::string& dataDirOverride)
 
 std::string AppContext::platformName()
 {
-#ifdef __APPLE__
     return "macos";
-#elif defined(_WIN32)
-    return "windows";
-#else
-    return "linux";
-#endif
 }
 
 std::string AppContext::downloadDirectory() const

@@ -195,6 +195,7 @@ Json Settings::toJson() const
     json["blockCrossSiteTracking"] = blockCrossSiteTracking;
     json["userAgent"] = userAgent;
     json["clearOnExit"] = clearOnExit;
+    json["sleepBackgroundTabs"] = sleepBackgroundTabs;
     json["autofillEnabled"] = autofillEnabled;
     json["askWhereToSave"] = askWhereToSave;
     json["bookmarksBarVisible"] = bookmarksBarVisible;
@@ -232,6 +233,7 @@ void Settings::fromJson(const Json& json)
     blockCrossSiteTracking = json.getBool("blockCrossSiteTracking", blockCrossSiteTracking);
     userAgent = sanitizeUserAgent(json.getString("userAgent", userAgent));
     clearOnExit = json.getBool("clearOnExit", clearOnExit);
+    sleepBackgroundTabs = json.getBool("sleepBackgroundTabs", sleepBackgroundTabs);
     autofillEnabled = json.getBool("autofillEnabled", autofillEnabled);
     askWhereToSave = json.getBool("askWhereToSave", askWhereToSave);
     bookmarksBarVisible = json.getBool("bookmarksBarVisible", bookmarksBarVisible);

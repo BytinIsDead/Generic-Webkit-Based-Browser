@@ -26,23 +26,23 @@ Use a dedicated, unprivileged user called `builder`. Do not use a personal accou
 sudo useradd --create-home --shell /bin/bash builder
 sudo apt-get update
 sudo apt-get install -y openssh-server screen rsync tar git curl ca-certificates
-# Browser build dependencies (Linux desktop target):
+# Browser build dependencies (Unix WPE + X11/cairo compile host, Debian sid):
 sudo apt-get install -y build-essential cmake ninja-build pkg-config \
-    qt6-base-dev libwebkit2gtk-4.1-dev libx11-dev libgl1-mesa-dev
+    libwpewebkit-2.0-dev libx11-dev libcairo2-dev libegl-dev libgl-dev libgles-dev libsoup-3.0-dev
 ```
 
 ```bash
 # Fedora / RHEL family
 sudo dnf install -y openssh-server screen rsync tar git
 sudo dnf install -y gcc-c++ cmake ninja-build pkgconf-pkg-config \
-    qt6-qtbase-devel webkit2gtk4.1-devel libX11-devel mesa-libGL-devel
+    wpewebkit-devel libX11-devel cairo-devel mesa-libEGL-devel mesa-libGLES-devel libsoup3-devel
 ```
 
 ```bash
 # macOS build host (make sure Remote Login is enabled: System Settings → General → Sharing)
 brew install screen cmake ninja
 xcode-select --install          # Xcode Command Line Tools (clang, SDKs)
-brew install qt                 # Qt 6 (or use the Qt online installer)
+brew install cmake ninja python   # macOS uses the system WebKit (WKWebView) and AppKit; no Qt, no GTK
 # For iOS builds install the full Xcode from the App Store and select it:
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ```
@@ -159,7 +159,7 @@ ssh builder@build-host 'screen -dmS webkit-build-test bash -c "sleep 30; date > 
 ssh builder@build-host 'screen -ls'
 
 # 3. Toolchains
-ssh builder@build-host 'cmake --version; g++ --version | head -1; pkg-config --modversion webkit2gtk-4.1 qt6 2>/dev/null || true'
+ssh builder@build-host 'cmake --version; clang++ --version | head -1; pkg-config --modversion wpe-webkit-2.0 2>/dev/null || true'
 ```
 
 ## 5. Cleanup and maintenance

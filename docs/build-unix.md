@@ -8,28 +8,39 @@ Solaris 11.4 and other Unix-like systems** with an X11 display. It uses:
 | **WPE WebKit 2.54** (`wpe-webkit-2.0`, `wpe-platform-2.0`) | Rendering engine (WebKit, not Chromium/Blink, no Rust) |
 | **In-tree WPEPlatform X11 backend** (`engine/unix/wpe_x11.cpp`) | Small `WPEDisplay` / `WPEToplevel` / `WPEView` implementation on EGL + Xlib; no WPEPlatformGTK. Exposes the DRM render node (`/dev/dri/renderD*`) to WebKit so the web process renders with the GPU |
 | **EGL + GLES2** | GPU compositor in `engine/unix/engine_wpe.cpp`: imports WebKit's DMA-BUF/EGL frames as `EGLImage` textures, composites them with GLES2 into an FBO and reads back pixels for the X11 pixmap (shared-memory fallback when no GPU/DRM device is available) |
-| **Xlib + cairo** | Native X11 window, **Firefox-style tabs in the title bar**, toolbar, menus and dialogs drawn directly with cairo |
+| **Xlib + cairo** | Native X11 window with the window manager title bar, **Safari-style old-Safari brushed-metal toolbar and a tab strip below it**, menus and dialogs drawn directly with cairo |
 | **GLib main loop** | X11 event source, timers and idle callbacks |
 | **libsoup 3** | Optional filter-list downloads for GWB Shield |
 | CMake ≥ 3.21, Ninja (optional), pkg-config, Python 3 | Build |
 
 **There is no GTK, no Qt and no WebKitGTK on this target**, and WPEPlatformGTK is not used.
 The engine is `engine/unix/engine_wpe.cpp`; the frontend is `unix/src/` (plain C++ with Xlib
-and cairo). Qt is only used by the separate macOS desktop build.
+and cairo; the macOS app uses native AppKit and no Qt either).
 
-## The window (Firefox approach)
+> **Engine availability limit (BSD / illumos / Solaris).** Upstream WPE WebKit is developed
+> for Linux only (WPEPlatform and its DRM/GBM path assume Linux). FreeBSD, OpenBSD, NetBSD
+> and OpenIndiana package **WebKitGTK**, not WPE WebKit, and this project deliberately does
+> not use GTK or WebKitGTK. The source in `engine/unix/` and `unix/src/` contains no Linux
+> kernel API calls, but building and running it on a BSD or Solaris/illumos system requires
+> first porting WPE WebKit 2.54 to that system; that has not been done or tested. There is no
+> ready-to-install WPE WebKit package on those systems, so treat BSD/Solaris support as an
+> unverified porting target, not as a working build.
 
-The browser draws its own window contents on a plain X11 window:
+## The window (Safari approach)
 
-- **Tabs live in the client-side title bar**: tab strip, a `+` button and the window buttons
-  (minimize, maximize/restore, close) share the top bar, like Firefox on Linux/BSD.
-- The title bar is client-side decorated when the window manager supports EWMH
-  `_NET_WM_MOVERESIZE` and `_NET_WM_STATE` (Motif hints remove the WM frame); otherwise the
-  window keeps the window manager title bar and the tab strip moves to its own row below it.
-  Dragging the title bar uses `_NET_WM_MOVERESIZE`; double-click toggles maximize.
-- A compact navigation toolbar below it: Back, Forward, Reload/Stop, Home, address/search
-  field, **Shield** button and the menu button.
-- The browser chrome is painted with cairo into an X11 window. WebKit frames arrive as GPU
+The window manager draws the native title bar (showing the page title); the browser draws the
+client area on a plain X11 window:
+
+- **Toolbar on top**: an old-Safari brushed-metal toolbar with a conjoined glossy back/forward
+  capsule, New Tab `+`, a centered smart search field (padlock for HTTPS, warning triangle for
+  HTTP, with the GWB Shield and reload/stop buttons inside the field) and the menu button.
+- **Tab strip below the toolbar**: shown when two or more tabs are open (hidden with one tab,
+  like old Safari); rounded-top tabs with a site globe icon, title, close button and a dim
+  title with a `z` badge while the tab is unloaded.
+- The chrome is painted with cairo: one cached 512x96 brushed-aluminium tile is stretched over
+  the toolbar and tab strip, so repainting stays cheap. Primary buttons use an Aqua blue gloss,
+  secondary buttons a white gloss and toggles are gloss pills.
+- WebKit frames arrive as GPU
   buffers (DMA-BUF backed `WPEBuffer`s) when the GPU path is active and are composited with
   EGL/GLES2 before being copied into an X11 pixmap with `XPutImage`/`XCopyArea`; shared-memory
   `WPEBufferSHM` buffers (ARGB8888) are blitted directly.
@@ -58,24 +69,50 @@ Included:
   to a native WebKit user content filter and applied by WebKit itself — no per-request JS
   filtering.
 - History overlay, settings overlay (search engine, homepage, custom user agent, JavaScript,
-  popup blocking, cross-site tracking, Shield on/off, session restore, clear on exit, clear
-  history), JavaScript dialogs, popup blocker, process-crash auto-reload guard, error banner.
+  popup blocking, cross-site tracking, Shield on/off, session restore, clear on exit, unload
+  idle tabs, clear history), JavaScript dialogs, popup blocker, process-crash auto-reload guard,
+  error banner.
+- Automatic tab unloading: idle background tabs free their WPE engine and reload when selected.
+  The idle limit is 2 minutes on a low-end machine and 15 minutes otherwise, or about 10 seconds
+  when Linux `/proc/meminfo` reports less than 256 MB of `MemAvailable`. The active tab, loading
+  tabs, tabs with a crash-reload timer and dialogs are never unloaded. The Settings toggle
+  **Unload idle tabs** (stored as `sleepBackgroundTabs` in `settings.json`) turns it off.
 
-Not included in the lean Unix frontend (present in the full Qt desktop app on macOS):
+Not included in the lean Unix frontend (present in the native AppKit app on macOS):
 MV2 extension host, download manager, bookmarks/reading-list UI, Find on Page, Reader mode,
 form autofill, Firefox cookie import, share dialog. Also not included: system clipboard
 integration, input method support and custom mouse cursor changes (WPE falls back to its
 XKB/headless defaults), and HiDPI scale factors (24/32-bit X visual expected).
+
+### Low-end machine profile
+
+`browser::util::lowEndDevice()` detects machines with 4 GB RAM or less, or two CPU cores or
+fewer; `GWB_LOW_END=1` / `GWB_LOW_END=0` overrides the detection. On such machines the Unix
+port:
+
+- shares one `WebKitWebContext` per profile in addition to the shared WPE display and network
+  session;
+- uses the document-browser cache model instead of the full web-browser cache, disables page
+  cache, WebGL, WebAudio and 2D canvas acceleration (smooth scrolling is always off);
+- applies a 768 MB WebKit memory-pressure budget (conservative policy at 35 %, strict at
+  55 %, polled every 2 seconds) so web processes release memory sooner;
+- shows 6 Top Sites instead of 12 on the start page;
+- reuses one GPU readback buffer and one GL texture instead of allocating them per frame;
+- blits only the page area for WebKit frames (the cairo-drawn chrome is not repainted per
+  frame) and pauses tab rendering while the window is minimized or fully obscured;
+- unloads idle background tabs (2 minutes on low-end machines, 15 minutes otherwise, about
+  10 seconds under low memory) and reloads them when selected.
 
 ### Size/RAM/CPU optimizations
 
 - Compile flags: `-Os -ffunction-sections -fdata-sections`, linker `--gc-sections`, optional
   LTO (`-DWB_UNIX_LTO=ON`, the default). The shared core is a static library, so unused
   code is dropped from the final executable.
-- One **WPE display** and one **WebKit network session per profile** are shared by all tabs
-  (one compositor connection, one network process, shared HTTP cache and cookies) instead of
-  one per tab.
-- Lazy background tab loading on session restore; background tab views are unmapped.
+- One **WPE display**, one **WebKitWebContext per profile** and one **WebKit network session
+  per profile** are shared by all tabs (one compositor connection, one web process pool, one
+  network process, shared HTTP cache and cookies) instead of one per tab.
+- Lazy background tab loading on session restore; background tab views are unmapped and the
+  active view is hidden while the window is minimized or fully obscured.
 - No widget toolkit in the UI process: only Xlib, cairo, GLib and GLES2 on top of WPE WebKit.
 - GPU compositing: WebKit's web process renders with the GPU (DMA-BUF + EGL) and the engine
   composites with GLES2 on the UI process side; the shared-memory blit path is kept as a
@@ -85,6 +122,9 @@ XKB/headless defaults), and HiDPI scale factors (24/32-bit X visual expected).
 - Filter lists are compiled to JSON once and cached; startup only reads the cache when the
   lists did not change.
 - Smooth scrolling disabled in the engine settings, no favicon polling/heartbeat timers.
+- The brushed-metal chrome tile is generated once and cached; `syncActiveBounds()` skips
+  redundant `setBounds` IPC calls, and switching tabs hides only the previous tab's view.
+- Idle background tab unloading frees the WPE engine of tabs you are not using.
 
 ## Dependencies
 
@@ -121,22 +161,25 @@ older WPE WebKit and must build WPE WebKit 2.54 from source first.
 
 ```sh
 pkg install cmake ninja pkgconf python3 libX11 libxcb cairo libsoup3 libglvnd libepoxy
-# Install WPE WebKit >= 2.54 (ports package `wpewebkit` when it is new enough; otherwise build
-# WPE WebKit 2.54 from https://github.com/WebKit/WebKit with the WPE port for FreeBSD).
+# No WPE WebKit package exists: FreeBSD packages www/libwpe (the small library, not the
+# WebKit engine) and WebKitGTK. To use this port you must build/port WPE WebKit 2.54 from
+# source yourself; WPEPlatform/DRM is Linux-only upstream and this has not been tested.
 ```
 
 ### OpenBSD
 
 ```sh
 pkg_add cmake ninja pkgconf python3 x11-libs/libX11 cairo libsoup3 libepoxy mesa
-# Install WPE WebKit >= 2.54 from ports or build it from source.
+# No WPE WebKit package exists (only www/libwpe and WebKitGTK). Port/build WPE WebKit 2.54
+# from source; not tested.
 ```
 
 ### NetBSD (pkgsrc)
 
 ```sh
 pkgin install cmake ninja-base pkgconf python313 x11-libs/libX11 cairo libsoup3 mesa
-# Install WPE WebKit >= 2.54 from pkgsrc (`wpe-webkit`) or build it from source.
+# No WPE WebKit package exists (pkgsrc has WebKitGTK). Port/build WPE WebKit 2.54 from
+# source; not tested.
 ```
 
 ### OpenIndiana / illumos / Solaris 11.4
@@ -146,8 +189,9 @@ EGL/Mesa (`KHR/khrplatform.h`), GLib and libsoup 3 from your package repository 
 OpenIndiana use `pkg install` with the `developer/build/...`, `library/desktop/cairo`,
 `system/library/mozilla-nss`-style and `library/libsoup3` packages plus the X11 and Mesa
 headers; on Solaris 11.4 use `pkg install` with the matching `library/` and
-`developer/` packages). **WPE WebKit 2.54 is not part of the illumos/Solaris package sets
-yet**, so build it from source first:
+`developer/` packages). **WPE WebKit 2.54 is not part of the illumos/Solaris package sets**
+(OpenIndiana packages WebKitGTK instead), so build/port WPE WebKit from source first; WPE's
+DRM/GBM path has no illumos/Solaris support upstream, so this is untested:
 
 1. Build and install libwpe and WPE WebKit 2.54 from https://github.com/WebKit/WebKit using
    its WPE port (WPE WebKit 2.54 contains WPEPlatform 2.54, including the

@@ -1,4 +1,5 @@
-// Windows frontend: a native Win32 (GDI+) window with Firefox-style tabs in a custom title bar.
+// Windows frontend: a native Win32 (GDI+) window with a Safari-style brushed-metal toolbar and
+// a tab strip below it (the tab strip appears when two or more tabs are open).
 // No Qt. Every page is a WebKit Windows port (WinCairo) view from engine/windows/engine_wincairo.cpp
 // embedded as a child HWND. The browser chrome (tabs, toolbar, menus, panels, dialogs) is drawn
 // with GDI+ on the parent window; one native EDIT control is reused for the address bar, the
@@ -54,6 +55,14 @@ namespace {
 using namespace browser;
 using gwb::narrow;
 using gwb::widen;
+
+// Safari-like palette: old-Safari Aqua metal with Safari blue accents.
+constexpr unsigned int kAccent = 0x2f7be8;
+constexpr unsigned int kAccentTop = 0x6fb0ff;
+constexpr unsigned int kAccentBottom = 0x1d56b5;
+constexpr unsigned int kFocusRing = 0x6ba8f8;
+constexpr unsigned int kInk = 0x1c1c1e;
+constexpr unsigned int kMuted = 0x5c5d5f;
 
 // ---------------------------------------------------------------------------------------------
 // Drawing helpers (GDI+)
@@ -135,6 +144,162 @@ void strokeRoundedRect(Gdiplus::Graphics& g, const Rect& r, int radius, int line
     g.DrawPath(&pen, &path);
 }
 
+// Glossy Aqua-style fill (vertical gradient) with an optional border.
+void fillGlossRect(Gdiplus::Graphics& g, const Rect& r, int radius, unsigned int topColor, unsigned int bottomColor,
+    unsigned int borderColor = 0, float borderAlpha = 1.0f)
+{
+    if (!r.valid())
+        return;
+    Gdiplus::GraphicsPath path;
+    addRoundRect(path, r, static_cast<float>(S(radius)));
+    Gdiplus::LinearGradientBrush brush(Gdiplus::Point(r.x, r.y), Gdiplus::Point(r.x, r.y + r.h), colorOf(topColor),
+        colorOf(bottomColor));
+    g.FillPath(&brush, &path);
+    if (borderColor != 0) {
+        Gdiplus::Pen pen(colorOf(borderColor, borderAlpha), static_cast<float>(std::max(1, S(1))));
+        g.DrawPath(&pen, &path);
+    }
+}
+
+// Rounded top corners only (old-Safari tabs sit on the tab strip bottom edge).
+void addTopRoundRect(Gdiplus::GraphicsPath& path, const Rect& r, float radius)
+{
+    float rad = std::min(radius, std::min(static_cast<float>(r.w), static_cast<float>(r.h)) / 2.0f);
+    float x = static_cast<float>(r.x);
+    float y = static_cast<float>(r.y);
+    float w = static_cast<float>(r.w);
+    float h = static_cast<float>(r.h);
+    if (rad <= 0.0f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    float d = rad * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddLine(x + w, y + h, x, y + h);
+    path.CloseFigure();
+}
+
+// One cached brushed-aluminium tile. It is generated once and stretched over the chrome, so
+// painting the window stays cheap even on low-end machines.
+Gdiplus::Bitmap* brushedMetalBitmap()
+{
+    static Gdiplus::Bitmap* bitmap = nullptr;
+    if (bitmap)
+        return bitmap;
+    int w = std::max(64, S(512));
+    int h = std::max(48, S(96));
+    bitmap = new Gdiplus::Bitmap(w, h, PixelFormat32bppPARGB);
+    if (!bitmap || bitmap->GetLastStatus() != Gdiplus::Ok) {
+        delete bitmap;
+        bitmap = nullptr;
+        return nullptr;
+    }
+    Gdiplus::Graphics g(bitmap);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    Gdiplus::LinearGradientBrush base(Gdiplus::Point(0, 0), Gdiplus::Point(0, h), colorOf(0xdfe0df), colorOf(0xc5c6c5));
+    g.FillRectangle(&base, 0, 0, w, h);
+    // Gentle old-Safari roll: brighter upper half, darker lower edge.
+    fillRect(g, Rect { 0, 0, w, std::max(1, h * 3 / 10) }, 0xffffff, 0.08f);
+    fillRect(g, Rect { 0, h * 85 / 100, w, std::max(1, h - h * 85 / 100) }, 0x000000, 0.06f);
+
+    unsigned int state = 0x85ebca6bu;
+    auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    // Fine horizontal grain, then short light and dark streaks.
+    for (int y = 0; y < h; ++y) {
+        int delta = static_cast<int>(next() % 5u) - 2;
+        Gdiplus::Color line = delta >= 0 ? colorOf(0xffffff, static_cast<float>(8 + delta * 2) / 255.0f)
+                                         : colorOf(0x000000, static_cast<float>((-delta) * 4) / 255.0f);
+        Gdiplus::Pen pen(line, 1.0f);
+        g.DrawLine(&pen, 0, y, w, y);
+    }
+    int streaks = std::max(400, w * 5);
+    for (int i = 0; i < streaks; ++i) {
+        int y = static_cast<int>(next() % static_cast<unsigned int>(h));
+        int x = static_cast<int>(next() % static_cast<unsigned int>(w));
+        int length = std::max(8, static_cast<int>(next() % static_cast<unsigned int>(std::max(16, w / 2))));
+        bool light = (next() & 1u) != 0;
+        Gdiplus::Pen pen(light ? colorOf(0xffffff, 4.0f / 255.0f) : colorOf(0x000000, 5.0f / 255.0f), 1.0f);
+        g.DrawLine(&pen, x, y, x + length, y);
+        if (x + length > w)
+            g.DrawLine(&pen, 0, y, x + length - w, y);
+    }
+    return bitmap;
+}
+
+void drawBrushedMetal(Gdiplus::Graphics& g, const Rect& r)
+{
+    if (!r.valid())
+        return;
+    Gdiplus::Bitmap* bitmap = brushedMetalBitmap();
+    if (!bitmap) {
+        fillRect(g, r, 0xd6d7d6);
+        return;
+    }
+    g.DrawImage(bitmap, Gdiplus::Rect(r.x, r.y, r.w, r.h), 0, 0, bitmap->GetWidth(), bitmap->GetHeight(), Gdiplus::UnitPixel);
+}
+
+// Smart search field icons: padlock for HTTPS, warning triangle for HTTP.
+void drawSecurityIcon(Gdiplus::Graphics& g, const Rect& area, int state)
+{
+    if (state == 0 || !area.valid())
+        return;
+    float u = static_cast<float>(S(1));
+    float cx = static_cast<float>(area.x) + static_cast<float>(area.w) / 2.0f;
+    float cy = static_cast<float>(area.y) + static_cast<float>(area.h) / 2.0f;
+    if (state == 1) {
+        Gdiplus::Pen pen(colorOf(0x4a4a4f), std::max(1.0f, 1.6f * u));
+        g.DrawArc(&pen, cx - 3.2f * u, cy - 6.2f * u, 6.4f * u, 7.4f * u, 180.0f, 180.0f);
+        Gdiplus::SolidBrush brush(colorOf(0x4a4a4f));
+        Gdiplus::GraphicsPath body;
+        addRoundRect(body, Rect { static_cast<int>(cx - 4.6f * u), static_cast<int>(cy - 0.4f * u),
+            static_cast<int>(9.2f * u), static_cast<int>(6.4f * u) }, 1.6f * u);
+        g.FillPath(&brush, &body);
+    } else {
+        Gdiplus::PointF pts[3] = { { cx, cy - 6.0f * u }, { cx + 6.2f * u, cy + 5.2f * u }, { cx - 6.2f * u, cy + 5.2f * u } };
+        Gdiplus::SolidBrush brush(colorOf(0xc27c00));
+        g.FillPolygon(&brush, pts, 3);
+        Gdiplus::Pen pen(colorOf(0xffffff), std::max(1.0f, 1.4f * u));
+        g.DrawLine(&pen, cx, cy - 2.2f * u, cx, cy + 1.4f * u);
+        g.DrawLine(&pen, cx, cy + 3.0f * u, cx, cy + 3.5f * u);
+    }
+}
+
+void drawShieldIcon(Gdiplus::Graphics& g, const Rect& area, bool off)
+{
+    if (!area.valid())
+        return;
+    float u = static_cast<float>(S(1));
+    float cx = static_cast<float>(area.x) + static_cast<float>(area.w) / 2.0f;
+    float cy = static_cast<float>(area.y) + static_cast<float>(area.h) / 2.0f;
+    Gdiplus::PointF pts[6] = {
+        { cx, cy - 6.2f * u },
+        { cx + 5.2f * u, cy - 4.2f * u },
+        { cx + 4.8f * u, cy + 1.2f * u },
+        { cx, cy + 6.2f * u },
+        { cx - 4.8f * u, cy + 1.2f * u },
+        { cx - 5.2f * u, cy - 4.2f * u },
+    };
+    Gdiplus::SolidBrush brush(colorOf(off ? 0xc27c00 : 0x4a4a4f));
+    g.FillPolygon(&brush, pts, 6);
+}
+
+void drawTabGlobe(Gdiplus::Graphics& g, const Rect& area, unsigned int rgb)
+{
+    if (!area.valid())
+        return;
+    float u = static_cast<float>(S(1));
+    float cx = static_cast<float>(area.x) + static_cast<float>(area.w) / 2.0f;
+    float cy = static_cast<float>(area.y) + static_cast<float>(area.h) / 2.0f;
+    Gdiplus::Pen pen(colorOf(rgb), std::max(1.0f, 1.3f * u));
+    g.DrawEllipse(&pen, cx - 5.0f * u, cy - 5.0f * u, 10.0f * u, 10.0f * u);
+    g.DrawEllipse(&pen, cx - 2.4f * u, cy - 5.0f * u, 4.8f * u, 10.0f * u);
+    g.DrawLine(&pen, cx - 5.0f * u, cy, cx + 5.0f * u, cy);
+}
+
 Gdiplus::FontFamily* uiFontFamily()
 {
     static Gdiplus::FontFamily* family = new Gdiplus::FontFamily(L"Segoe UI");
@@ -156,6 +321,22 @@ Gdiplus::FontStyle fontStyleOf(bool bold, bool italic)
     return static_cast<Gdiplus::FontStyle>(style);
 }
 
+// Cached GDI+ fonts: the chrome creates text many times per paint, so do not build a new Font
+// object for every string.
+Gdiplus::Font* uiFont(double logicalSize, bool bold, bool italic)
+{
+    static Gdiplus::Font* cache[256] = {};
+    int px = fontPx(logicalSize);
+    int style = (bold ? 1 : 0) | (italic ? 2 : 0);
+    int index = px * 4 + style;
+    if (index >= 0 && index < 256) {
+        if (!cache[index])
+            cache[index] = new Gdiplus::Font(uiFontFamily(), static_cast<Gdiplus::REAL>(px), fontStyleOf(bold, italic), Gdiplus::UnitPixel);
+        return cache[index];
+    }
+    return new Gdiplus::Font(uiFontFamily(), static_cast<Gdiplus::REAL>(px), fontStyleOf(bold, italic), Gdiplus::UnitPixel);
+}
+
 void drawTextEllipsized(Gdiplus::Graphics& g, const Rect& area, const std::string& text, double size, bool bold, bool italic,
     unsigned int rgb, int paddingLogical, float alpha = 1.0f)
 {
@@ -164,7 +345,7 @@ void drawTextEllipsized(Gdiplus::Graphics& g, const Rect& area, const std::strin
     int pad = S(paddingLogical);
     Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(area.x + pad), static_cast<Gdiplus::REAL>(area.y),
         static_cast<Gdiplus::REAL>(std::max(1, area.w - 2 * pad)), static_cast<Gdiplus::REAL>(area.h));
-    Gdiplus::Font font(uiFontFamily(), static_cast<Gdiplus::REAL>(fontPx(size)), fontStyleOf(bold, italic), Gdiplus::UnitPixel);
+    Gdiplus::Font* font = uiFont(size, bold, italic);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentNear);
     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -172,7 +353,7 @@ void drawTextEllipsized(Gdiplus::Graphics& g, const Rect& area, const std::strin
     format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
     Gdiplus::SolidBrush brush(colorOf(rgb, alpha));
     std::wstring wide = widen(text);
-    g.DrawString(wide.c_str(), -1, &font, layout, &format, &brush);
+    g.DrawString(wide.c_str(), -1, font, layout, &format, &brush);
 }
 
 void drawTextCentered(Gdiplus::Graphics& g, const Rect& area, const std::string& text, double size, bool bold, unsigned int rgb,
@@ -182,7 +363,7 @@ void drawTextCentered(Gdiplus::Graphics& g, const Rect& area, const std::string&
         return;
     Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(area.x + S(2)), static_cast<Gdiplus::REAL>(area.y),
         static_cast<Gdiplus::REAL>(std::max(1, area.w - S(4))), static_cast<Gdiplus::REAL>(area.h));
-    Gdiplus::Font font(uiFontFamily(), static_cast<Gdiplus::REAL>(fontPx(size)), fontStyleOf(bold, false), Gdiplus::UnitPixel);
+    Gdiplus::Font* font = uiFont(size, bold, false);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentCenter);
     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -190,7 +371,7 @@ void drawTextCentered(Gdiplus::Graphics& g, const Rect& area, const std::string&
     format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
     Gdiplus::SolidBrush brush(colorOf(rgb, alpha));
     std::wstring wide = widen(text);
-    g.DrawString(wide.c_str(), -1, &font, layout, &format, &brush);
+    g.DrawString(wide.c_str(), -1, font, layout, &format, &brush);
 }
 
 void drawTextLeft(Gdiplus::Graphics& g, const Rect& area, const std::string& text, double size, bool bold, unsigned int rgb,
@@ -205,20 +386,29 @@ void drawWrappedText(Gdiplus::Graphics& g, const Rect& area, const std::string& 
         return;
     Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(area.x), static_cast<Gdiplus::REAL>(area.y),
         static_cast<Gdiplus::REAL>(area.w), static_cast<Gdiplus::REAL>(area.h));
-    Gdiplus::Font font(uiFontFamily(), static_cast<Gdiplus::REAL>(fontPx(size)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font* font = uiFont(size, false, false);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentNear);
     format.SetLineAlignment(Gdiplus::StringAlignmentNear);
     format.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
     Gdiplus::SolidBrush brush(colorOf(rgb, alpha));
     std::wstring wide = widen(text);
-    g.DrawString(wide.c_str(), -1, &font, layout, &format, &brush);
+    g.DrawString(wide.c_str(), -1, font, layout, &format, &brush);
 }
 
 void drawPanel(Gdiplus::Graphics& g, const Rect& r)
 {
     fillRoundedRect(g, r, 10, 0xffffff);
-    strokeRoundedRect(g, r, 10, 1, 0xb9b9c6);
+    strokeRoundedRect(g, r, 10, 1, 0xb0b1b3);
+}
+
+void drawAquaButton(Gdiplus::Graphics& g, const Rect& r, const std::string& label, bool primary, bool enabled = true)
+{
+    if (primary)
+        fillGlossRect(g, r, 6, enabled ? kAccentTop : 0xb9c7dd, enabled ? kAccentBottom : 0xa6b4c8, 0x123f88);
+    else
+        fillGlossRect(g, r, 6, enabled ? 0xffffff : 0xf2f2f2, enabled ? 0xd0d2d2 : 0xe4e4e4, 0x8a8b8c);
+    drawTextCentered(g, r, label, 12.5, primary, primary ? 0xffffff : (enabled ? kInk : 0x9a9a9e));
 }
 
 void drawChromeButton(Gdiplus::Graphics& g, const Rect& r, int kind, unsigned int rgb)
@@ -362,6 +552,9 @@ struct Tab {
     double progress = 0.0;
     double zoom = 1.0;
     int crashCount = 0;
+    bool suspended = false;      // engine freed to save RAM; reloads when selected
+    bool downloading = false;    // never suspend a tab with an active download
+    ULONGLONG lastActiveMs = 0;  // GetTickCount64() when the tab stopped being active
 };
 
 struct PendingOpen {
@@ -389,6 +582,11 @@ constexpr UINT kMsgShutdown = WM_APP + 5;
 constexpr UINT kMsgCrashReload = WM_APP + 6;
 constexpr UINT_PTR kTimerBanner = 1;
 constexpr UINT_PTR kTimerCrash = 2;
+constexpr UINT_PTR kTimerSleep = 3;
+constexpr UINT kSleepSweepMs = 15000;
+constexpr ULONGLONG kSleepIdleLowEndMs = 2ULL * 60ULL * 1000ULL;
+constexpr ULONGLONG kSleepIdleNormalMs = 15ULL * 60ULL * 1000ULL;
+constexpr ULONGLONG kSleepPressureIdleMs = 10ULL * 1000ULL;
 
 class BrowserWindow {
 public:
@@ -396,9 +594,9 @@ public:
     enum class Focus { Web, Address, SettingsField, DialogField };
     enum class SettingField { NoField, Homepage, UserAgent };
     enum class EditMode { None, Address, SettingsHomepage, SettingsUserAgent, DialogPrompt };
-    enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit };
+    enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit, UnloadTabs };
 
-    static constexpr int kSettingRows = 9;
+    static constexpr int kSettingRows = 10;
     enum MenuAction { MenuNewTab = 0, MenuNewPrivateTab, MenuHistory, MenuSettings, MenuQuit, MenuActionCount };
 
     BrowserWindow()
@@ -407,6 +605,7 @@ public:
         , history_(util::pathJoin(paths_.dataDir, "history.json"), false)
         , alive_(std::make_shared<bool>(true))
     {
+        lowEnd_ = util::lowEndDevice();
     }
 
     ~BrowserWindow()
@@ -414,6 +613,10 @@ public:
         if (alive_)
             *alive_ = false;
         tabs_.clear();
+        if (lowMemory_) {
+            CloseHandle(lowMemory_);
+            lowMemory_ = nullptr;
+        }
     }
 
     bool create(const std::string& initialUrl)
@@ -424,6 +627,7 @@ public:
             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         if (!createWindow())
             return false;
+        lowMemory_ = CreateMemoryResourceNotification(LowMemoryResourceNotification);
         RECT client = {};
         GetClientRect(hwnd_, &client);
         width_ = std::max(1, static_cast<int>(client.right - client.left));
@@ -439,6 +643,8 @@ public:
         UpdateWindow(hwnd_);
         SetForegroundWindow(hwnd_);
         focusWeb();
+        if (hwnd_)
+            SetTimer(hwnd_, kTimerSleep, kSleepSweepMs, nullptr);
     }
 
 private:
@@ -517,75 +723,11 @@ private:
         switch (message) {
         case WM_NCCREATE:
             return TRUE;
-        case WM_NCCALCSIZE:
-            if (wParam)
-                return 0;
-            break;
-        case WM_NCACTIVATE:
-            return TRUE;
-        case WM_NCPAINT:
-            return 0;
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
             info->ptMinTrackSize.x = S(480);
             info->ptMinTrackSize.y = S(360);
-            HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO monitorInfo = { sizeof(monitorInfo) };
-            if (GetMonitorInfoW(monitor, &monitorInfo)) {
-                info->ptMaxPosition.x = monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
-                info->ptMaxPosition.y = monitorInfo.rcWork.top - monitorInfo.rcMonitor.top;
-                info->ptMaxSize.x = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
-                info->ptMaxSize.y = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
-            }
             return 0;
-        }
-        case WM_NCHITTEST: {
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            ScreenToClient(hwnd_, &pt);
-            RECT rc = {};
-            GetClientRect(hwnd_, &rc);
-            int cw = static_cast<int>(rc.right - rc.left);
-            int ch = static_cast<int>(rc.bottom - rc.top);
-            bool zoomed = IsZoomed(hwnd_) != FALSE;
-            if (!zoomed) {
-                const int border = S(6);
-                bool left = pt.x < border;
-                bool right = pt.x >= cw - border;
-                bool top = pt.y < border;
-                bool bottom = pt.y >= ch - border;
-                if (top && left)
-                    return HTTOPLEFT;
-                if (top && right)
-                    return HTTOPRIGHT;
-                if (bottom && left)
-                    return HTBOTTOMLEFT;
-                if (bottom && right)
-                    return HTBOTTOMRIGHT;
-                if (left)
-                    return HTLEFT;
-                if (right)
-                    return HTRIGHT;
-                if (top)
-                    return HTTOP;
-                if (bottom)
-                    return HTBOTTOM;
-            }
-            if (tabBarR_.contains(pt.x, pt.y)) {
-                if (closeR_.contains(pt.x, pt.y) || maxR_.contains(pt.x, pt.y) || minR_.contains(pt.x, pt.y))
-                    return HTCLIENT;
-                if (overlay_ == Overlay::Dialog)
-                    return HTCAPTION;
-                if (overlay_ != Overlay::NoOverlay)
-                    return HTCLIENT;
-                for (const auto& tabRect : tabRects_) {
-                    if (tabRect.rect.contains(pt.x, pt.y))
-                        return HTCLIENT;
-                }
-                if (plusR_.contains(pt.x, pt.y))
-                    return HTCLIENT;
-                return HTCAPTION;
-            }
-            return HTCLIENT;
         }
         case WM_ERASEBKGND:
             return 1;
@@ -620,6 +762,8 @@ private:
                     }
                 }
                 crashTabId_ = 0;
+            } else if (wParam == kTimerSleep) {
+                suspendIdleTabs();
             }
             return 0;
         case WM_MOUSEWHEEL:
@@ -666,6 +810,7 @@ private:
                 DeleteObject(editFont_);
                 editFont_ = nullptr;
             }
+            releaseBackBuffer();
             hwnd_ = nullptr;
             PostQuitMessage(0);
             return 0;
@@ -718,48 +863,49 @@ private:
 
     void layout()
     {
-        const int tabBarHeight = S(38);
-        const int toolbarHeight = S(40);
-        tabBarR_ = { 0, 0, width_, tabBarHeight };
-        toolbarR_ = { 0, tabBarHeight, width_, toolbarHeight };
-        progressR_ = { 0, tabBarHeight + toolbarHeight - S(3), width_, S(3) };
-        int bannerHeight = banner_.empty() ? 0 : std::max(S(22), toolbarHeight - S(14));
-        bannerR_ = { 0, tabBarHeight + toolbarHeight, width_, bannerHeight };
-        int contentY = tabBarHeight + toolbarHeight + bannerHeight;
+        const int toolbarHeight = S(44);
+        toolbarR_ = { 0, 0, width_, toolbarHeight };
+        progressR_ = { 0, toolbarHeight - S(3), width_, S(3) };
+        bool showTabs = tabs_.size() > 1;
+        tabBarR_ = { 0, toolbarHeight, width_, showTabs ? S(29) : 0 };
+        int chromeBottom = toolbarHeight + tabBarR_.h;
+        int bannerHeight = banner_.empty() ? 0 : S(26);
+        bannerR_ = { 0, chromeBottom, width_, bannerHeight };
+        int contentY = chromeBottom + bannerHeight;
         contentR_ = { 0, contentY, width_, std::max(0, height_ - contentY) };
 
-        closeR_ = { width_ - S(46), 0, S(46), tabBarHeight };
-        maxR_ = { width_ - S(92), 0, S(46), tabBarHeight };
-        minR_ = { width_ - S(138), 0, S(46), tabBarHeight };
+        // Safari toolbar: conjoined back/forward capsule, centered smart search field, + and menu.
+        int buttonY = (toolbarHeight - S(28)) / 2;
+        backR_ = { S(10), buttonY, S(34), S(28) };
+        forwardR_ = { backR_.x + backR_.w, buttonY, S(34), S(28) };
+        menuR_ = { width_ - S(10) - S(30), buttonY, S(30), S(28) };
+        newTabR_ = { menuR_.x - S(6) - S(30), buttonY, S(30), S(28) };
+        int fieldLeft = forwardR_.x + forwardR_.w + S(14);
+        int fieldRight = newTabR_.x - S(14);
+        int fieldAvailable = std::max(S(120), fieldRight - fieldLeft);
+        int fieldWidth = std::min(fieldAvailable, S(760));
+        int fieldX = fieldLeft + (fieldAvailable - fieldWidth) / 2;
+        addressR_ = { fieldX, buttonY, fieldWidth, S(28) };
+        shieldR_ = { addressR_.x + addressR_.w - S(58), addressR_.y + S(2), S(26), S(24) };
+        reloadR_ = { addressR_.x + addressR_.w - S(30), addressR_.y + S(2), S(26), S(24) };
 
-        int tabsX = S(6);
-        int tabsRight = width_ - S(142) - S(34);
-        int available = std::max(S(40), tabsRight - tabsX);
-        int count = static_cast<int>(tabs_.size());
-        int tabWidth = count > 0 ? std::min(S(210), std::max(1, available / count)) : 0;
-        if (count > 0 && tabWidth * count > available)
-            tabWidth = std::max(1, available / count);
-        int x = tabsX;
+        // Old-Safari tab strip: below the toolbar, shown when two or more tabs are open.
         tabRects_.clear();
-        for (const auto& tab : tabs_) {
-            Rect rect { x, 0, tabWidth, tabBarHeight };
-            Rect close { x + tabWidth - S(24), (tabBarHeight - S(20)) / 2, S(20), S(20) };
-            tabRects_.push_back(TabRect { rect, close, tab->id });
-            x += tabWidth;
+        if (showTabs) {
+            int count = static_cast<int>(tabs_.size());
+            int tabsX = S(8);
+            int available = std::max(S(40), width_ - S(16));
+            int tabWidth = std::min(S(200), std::max(S(48), available / count));
+            if (tabWidth * count > available)
+                tabWidth = std::max(1, available / count);
+            int x = tabsX;
+            for (const auto& tab : tabs_) {
+                Rect rect { x, tabBarR_.y, tabWidth, tabBarR_.h };
+                Rect close { x + tabWidth - S(22), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
+                tabRects_.push_back(TabRect { rect, close, tab->id });
+                x += tabWidth;
+            }
         }
-        plusR_ = { std::min(x + S(2), std::max(tabsX, width_ - S(142) - S(32))), 0, S(28), tabBarHeight };
-
-        int buttonY = tabBarHeight + (toolbarHeight - S(32)) / 2;
-        int bx = S(6);
-        backR_ = { bx, buttonY, S(32), S(32) };
-        forwardR_ = { bx + S(34), buttonY, S(32), S(32) };
-        reloadR_ = { bx + S(68), buttonY, S(32), S(32) };
-        homeR_ = { bx + S(102), buttonY, S(32), S(32) };
-        menuR_ = { width_ - S(40), buttonY, S(32), S(32) };
-        shieldR_ = { menuR_.x - S(4) - S(72), buttonY, S(72), S(32) };
-        int addressX = homeR_.x + homeR_.w + S(6);
-        int addressW = std::max(S(60), shieldR_.x - S(6) - addressX);
-        addressR_ = { addressX, buttonY, addressW, S(32) };
 
         if (overlay_ != Overlay::NoOverlay)
             layoutOverlay();
@@ -767,11 +913,19 @@ private:
         syncActiveBounds();
     }
 
+    // The content area rarely changes (only on resize or banner show/hide). Do not send a new
+    // setBounds call to WebKit on every title, URL or progress update.
     void syncActiveBounds()
     {
         Tab* tab = activeTab();
-        if (tab && tab->engine && contentR_.valid())
-            tab->engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
+        if (!tab || !tab->engine || !contentR_.valid())
+            return;
+        if (lastBoundsTabId_ == tab->id && lastBoundsRect_.x == contentR_.x && lastBoundsRect_.y == contentR_.y
+            && lastBoundsRect_.w == contentR_.w && lastBoundsRect_.h == contentR_.h)
+            return;
+        tab->engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
+        lastBoundsTabId_ = tab->id;
+        lastBoundsRect_ = contentR_;
     }
 
     void layoutOverlay()
@@ -868,7 +1022,9 @@ private:
 
     Rect addressEditRect() const
     {
-        return Rect { addressR_.x + S(12), addressR_.y + S(6), std::max(S(10), addressR_.w - S(24)), std::max(S(10), addressR_.h - S(12)) };
+        int left = addressR_.x + S(27);
+        int right = addressR_.x + addressR_.w - S(60);
+        return Rect { left, addressR_.y + S(5), std::max(S(10), right - left), std::max(S(10), addressR_.h - S(10)) };
     }
 
     Rect settingsEditRect(int index) const
@@ -1064,6 +1220,7 @@ private:
         tab->pendingUrl = target.empty() ? std::string(kStartPageUrl) : target;
         tab->url = tab->pendingUrl;
         tab->title = isStartPageUrl(tab->url) ? std::string("Start Page") : hostFromUrl(tab->url);
+        tab->lastActiveMs = GetTickCount64();
         int index = static_cast<int>(tabs_.size());
         tabs_.push_back(std::move(tab));
         if (foreground) {
@@ -1097,7 +1254,7 @@ private:
                 return;
             tab->progress = progress;
             if (isActive(tab))
-                invalidate();
+                invalidateRect(progressR_);
         };
         cb.onUrlChanged = [this, tabId](const std::string& url) {
             if (closing_)
@@ -1189,9 +1346,11 @@ private:
             }
             return true;
         };
-        cb.onDownloadRequested = [this](const std::string&, const std::string& suggestedFilename, const std::string&) -> std::string {
+        cb.onDownloadRequested = [this, tabId](const std::string&, const std::string& suggestedFilename, const std::string&) -> std::string {
             if (closing_)
                 return std::string();
+            if (Tab* tab = findTab(tabId))
+                tab->downloading = true;
             std::string dir = shield_.settings.downloadDirectory.empty() ? paths_.downloadsDir : shield_.settings.downloadDirectory;
             util::ensureDir(dir);
             std::string fileName = sanitizeFileName(suggestedFilename);
@@ -1199,10 +1358,12 @@ private:
             showBanner("Downloading " + fileName + u8"\u2026", false, 0);
             return target;
         };
-        cb.onDownloadProgress = [this](const std::string&, const std::string& path, long long, long long, bool finished, bool ok,
+        cb.onDownloadProgress = [this, tabId](const std::string&, const std::string& path, long long, long long, bool finished, bool ok,
                                     const std::string& error) {
             if (closing_ || !finished)
                 return;
+            if (Tab* tab = findTab(tabId))
+                tab->downloading = false;
             if (ok) {
                 std::string fileName = path;
                 std::size_t slash = fileName.find_last_of("/\\");
@@ -1246,6 +1407,61 @@ private:
         return cb;
     }
 
+    void suspendTab(Tab& tab)
+    {
+        if (!tab.engine || isActive(&tab) || tab.loading || tab.downloading || tab.id == crashTabId_)
+            return;
+        // Remember the current page. Selecting the tab later rebuilds the engine and reloads it.
+        if (!tab.url.empty() && tab.url != "about:blank")
+            tab.pendingUrl = tab.url;
+        tab.engine.reset();
+        tab.suspended = true;
+        tab.loading = false;
+        tab.progress = 0.0;
+        tab.canBack = false;
+        tab.canForward = false;
+    }
+
+    // Windows signals low physical memory through a memory resource notification; the commit
+    // limit check catches a nearly full paging file as well.
+    bool memoryPressure() const
+    {
+        if (lowMemory_) {
+            BOOL low = FALSE;
+            if (QueryMemoryResourceNotification(lowMemory_, &low) && low)
+                return true;
+        }
+        MEMORYSTATUSEX status = {};
+        status.dwLength = sizeof(status);
+        if (GlobalMemoryStatusEx(&status)) {
+            unsigned long long available = std::min(status.ullAvailPhys, status.ullAvailPageFile);
+            if (available < 256ULL * 1024ULL * 1024ULL)
+                return true;
+        }
+        return false;
+    }
+
+    void suspendIdleTabs()
+    {
+        if (closing_ || !hwnd_ || dialog_.active || !shield_.settings.sleepBackgroundTabs)
+            return;
+        ULONGLONG now = GetTickCount64();
+        bool pressure = memoryPressure();
+        ULONGLONG idleLimit = pressure ? kSleepPressureIdleMs : (lowEnd_ ? kSleepIdleLowEndMs : kSleepIdleNormalMs);
+        bool changed = false;
+        for (auto& tab : tabs_) {
+            if (!tab->engine || isActive(tab.get()))
+                continue;
+            if (now - tab->lastActiveMs < idleLimit)
+                continue;
+            suspendTab(*tab);
+            if (tab->suspended)
+                changed = true;
+        }
+        if (changed)
+            invalidate();
+    }
+
     bool activateEngine(Tab& tab)
     {
         if (tab.engine)
@@ -1266,9 +1482,14 @@ private:
             showBanner(std::string("Could not start the WebKit engine: ") + exception.what(), true, 0);
             return false;
         }
+        tab.suspended = false;
+        tab.downloading = false;
+        tab.lastActiveMs = GetTickCount64();
         tab.engine->setCallbacks(makeCallbacks(tab.id));
         tab.engine->attachTo(NativeHandle(hwnd_));
         tab.engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
+        lastBoundsTabId_ = tab.id;
+        lastBoundsRect_ = contentR_;
         tab.engine->setVisible(isActive(&tab));
         if (tab.zoom != 1.0)
             tab.engine->setZoom(tab.zoom);
@@ -1303,7 +1524,7 @@ private:
         data.platform = "windows";
         data.lean = true;
         if (!tab.privateMode)
-            data.topSites = history_.topSites(12);
+            data.topSites = history_.topSites(lowEnd_ ? 6 : 12);
         data.shortcutDisplay["newTab"] = "Ctrl+T";
         data.shortcutDisplay["newPrivateTab"] = "Ctrl+Shift+P";
         data.shortcutDisplay["showHistory"] = "Ctrl+H";
@@ -1343,21 +1564,28 @@ private:
         if (closing_ || index < 0 || index >= static_cast<int>(tabs_.size()))
             return;
         hideEdit();
+        ULONGLONG now = GetTickCount64();
+        int previousIndex = activeIndex_;
+        if (Tab* previous = activeTab())
+            previous->lastActiveMs = now;
         activeIndex_ = index;
         Tab* tab = tabs_[static_cast<std::size_t>(index)].get();
+        tab->lastActiveMs = now;
         overlay_ = Overlay::NoOverlay;
         focus_ = Focus::Web;
+        if (previousIndex >= 0 && previousIndex != index && previousIndex < static_cast<int>(tabs_.size())) {
+            Tab& previous = *tabs_[static_cast<std::size_t>(previousIndex)];
+            if (previous.engine)
+                previous.engine->setVisible(false);
+        }
         if (!tab->engine)
             activateEngine(*tab);
         layout();
-        for (std::size_t i = 0; i < tabs_.size(); ++i) {
-            Tab& item = *tabs_[i];
-            bool selected = static_cast<int>(i) == index;
-            if (item.engine) {
-                if (selected)
-                    item.engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
-                item.engine->setVisible(selected);
-            }
+        if (tab->engine) {
+            tab->engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
+            tab->engine->setVisible(true);
+            lastBoundsTabId_ = tab->id;
+            lastBoundsRect_ = contentR_;
         }
         updateChrome();
         if (tab->engine)
@@ -1622,6 +1850,10 @@ private:
             settings.clearOnExit = !settings.clearOnExit;
             shield_.saveSettings();
             break;
+        case ToggleSetting::UnloadTabs:
+            settings.sleepBackgroundTabs = !settings.sleepBackgroundTabs;
+            shield_.saveSettings();
+            break;
         }
         invalidate();
     }
@@ -1662,8 +1894,11 @@ private:
         if (!tab || !tab->engine)
             return;
         if (shown) {
-            if (contentR_.valid())
+            if (contentR_.valid()) {
                 tab->engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
+                lastBoundsTabId_ = tab->id;
+                lastBoundsRect_ = contentR_;
+            }
             tab->engine->setVisible(true);
         } else {
             tab->engine->setVisible(false);
@@ -1827,6 +2062,14 @@ private:
             InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    void invalidateRect(const Rect& r)
+    {
+        if (!hwnd_ || !r.valid())
+            return;
+        RECT rc = { r.x, r.y, r.x + r.w, r.y + r.h };
+        InvalidateRect(hwnd_, &rc, FALSE);
+    }
+
     void clearBannerNow()
     {
         if (banner_.empty())
@@ -1961,6 +2204,7 @@ private:
         if (hwnd_) {
             KillTimer(hwnd_, kTimerBanner);
             KillTimer(hwnd_, kTimerCrash);
+            KillTimer(hwnd_, kTimerSleep);
         }
         hideEdit();
         tabs_.clear();
@@ -2282,28 +2526,8 @@ private:
         }
     }
 
-    void toggleMaximize()
-    {
-        if (hwnd_)
-            ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
-    }
-
     void handleClick(int x, int y)
     {
-        // Window buttons always work, also while an overlay or dialog is open.
-        if (closeR_.contains(x, y)) {
-            requestClose();
-            return;
-        }
-        if (maxR_.contains(x, y)) {
-            toggleMaximize();
-            return;
-        }
-        if (minR_.contains(x, y)) {
-            ShowWindow(hwnd_, SW_MINIMIZE);
-            return;
-        }
-
         if (overlay_ == Overlay::Dialog) {
             computeDialogLayout();
             if (dialog_.field && dialogFieldR_.contains(x, y)) {
@@ -2395,9 +2619,9 @@ private:
                 setSettingsField(SettingField::UserAgent);
                 return;
             }
-            static const ToggleSetting rowToggles[6] = { ToggleSetting::JavaScript, ToggleSetting::Popups, ToggleSetting::Tracking,
-                ToggleSetting::Shield, ToggleSetting::RestoreSession, ToggleSetting::ClearOnExit };
-            for (int i = 0; i < 6; ++i) {
+            static const ToggleSetting rowToggles[7] = { ToggleSetting::JavaScript, ToggleSetting::Popups, ToggleSetting::Tracking,
+                ToggleSetting::Shield, ToggleSetting::RestoreSession, ToggleSetting::ClearOnExit, ToggleSetting::UnloadTabs };
+            for (int i = 0; i < 7; ++i) {
                 if (settingsRowR_[3 + i].contains(x, y)) {
                     toggleSetting(rowToggles[i]);
                     return;
@@ -2436,7 +2660,7 @@ private:
             return;
         }
 
-        if (tabBarR_.contains(x, y)) {
+        if (tabBarR_.valid() && tabBarR_.contains(x, y)) {
             for (std::size_t i = 0; i < tabRects_.size() && i < tabs_.size(); ++i) {
                 if (tabRects_[i].close.contains(x, y)) {
                     scheduleCloseTab(tabRects_[i].id);
@@ -2447,10 +2671,6 @@ private:
                     return;
                 }
             }
-            if (plusR_.contains(x, y)) {
-                newTabAction(false);
-                return;
-            }
             return;
         }
 
@@ -2459,14 +2679,18 @@ private:
                 goBack();
             else if (forwardR_.contains(x, y))
                 goForward();
-            else if (reloadR_.contains(x, y))
+            else if (reloadR_.contains(x, y)) {
+                if (editMode_ == EditMode::Address) {
+                    hideEdit();
+                    focus_ = Focus::Web;
+                }
                 reloadActive();
-            else if (homeR_.contains(x, y))
-                goHome();
+            } else if (shieldR_.contains(x, y))
+                toggleOverlay(Overlay::Shield);
             else if (addressR_.contains(x, y))
                 focusAddressBar();
-            else if (shieldR_.contains(x, y))
-                toggleOverlay(Overlay::Shield);
+            else if (newTabR_.contains(x, y))
+                newTabAction(false);
             else if (menuR_.contains(x, y))
                 toggleOverlay(Overlay::Menu);
             return;
@@ -2487,131 +2711,176 @@ private:
 
     // ---- drawing ---------------------------------------------------------------------------------
 
+    void ensureBackBuffer(HDC reference)
+    {
+        if (backDc_ && backBitmap_ && backW_ == width_ && backH_ == height_)
+            return;
+        releaseBackBuffer();
+        backDc_ = CreateCompatibleDC(reference);
+        if (!backDc_)
+            return;
+        backBitmap_ = CreateCompatibleBitmap(reference, std::max(1, width_), std::max(1, height_));
+        if (!backBitmap_) {
+            DeleteDC(backDc_);
+            backDc_ = nullptr;
+            return;
+        }
+        backOld_ = SelectObject(backDc_, backBitmap_);
+        backW_ = width_;
+        backH_ = height_;
+    }
+
+    void releaseBackBuffer()
+    {
+        if (backDc_ && backOld_)
+            SelectObject(backDc_, backOld_);
+        if (backBitmap_)
+            DeleteObject(backBitmap_);
+        if (backDc_)
+            DeleteDC(backDc_);
+        backDc_ = nullptr;
+        backBitmap_ = nullptr;
+        backOld_ = nullptr;
+        backW_ = 0;
+        backH_ = 0;
+    }
+
     void paint()
     {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd_, &ps);
         if (hdc && width_ > 0 && height_ > 0) {
-            HDC memoryDc = CreateCompatibleDC(hdc);
-            HBITMAP bitmap = CreateCompatibleBitmap(hdc, width_, height_);
-            if (memoryDc && bitmap) {
-                HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
+            int left = std::max(0, static_cast<int>(ps.rcPaint.left));
+            int top = std::max(0, static_cast<int>(ps.rcPaint.top));
+            int right = std::min(width_, static_cast<int>(ps.rcPaint.right));
+            int bottom = std::min(height_, static_cast<int>(ps.rcPaint.bottom));
+            ensureBackBuffer(hdc);
+            if (backDc_ && backBitmap_ && right > left && bottom > top) {
                 {
-                    Gdiplus::Graphics g(memoryDc);
-                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::Graphics g(backDc_);
+                    // Low-end machines skip shape anti-aliasing; the back buffer is reused.
+                    g.SetSmoothingMode(lowEnd_ ? Gdiplus::SmoothingModeNone : Gdiplus::SmoothingModeAntiAlias);
                     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+                    // Draw only the invalidated region: progress updates repaint a 3 px strip.
+                    Gdiplus::GraphicsState state = g.Save();
+                    g.SetClip(Gdiplus::Rect(left, top, right - left, bottom - top));
                     drawChromeBase(g);
                     if (overlay_ != Overlay::NoOverlay)
                         drawOverlay(g);
+                    g.Restore(state);
                 }
-                BitBlt(hdc, 0, 0, width_, height_, memoryDc, 0, 0, SRCCOPY);
-                SelectObject(memoryDc, oldBitmap);
+                BitBlt(hdc, left, top, right - left, bottom - top, backDc_, left, top, SRCCOPY);
             }
-            if (bitmap)
-                DeleteObject(bitmap);
-            if (memoryDc)
-                DeleteDC(memoryDc);
         }
         EndPaint(hwnd_, &ps);
     }
 
     void drawChromeBase(Gdiplus::Graphics& g)
     {
-        fillRect(g, Rect { 0, 0, width_, height_ }, 0xf9f9fb);
-        fillRect(g, tabBarR_, 0xdee1e6);
-        fillRect(g, Rect { 0, tabBarR_.y + tabBarR_.h - S(1), width_, std::max(1, S(1)) }, 0xb9b9c6);
+        fillRect(g, Rect { 0, 0, width_, height_ }, 0xebebeb);
+        int chromeBottom = toolbarR_.y + toolbarR_.h + tabBarR_.h;
 
-        // Tabs in the title bar (Firefox-style).
+        // Old-Safari brushed aluminium chrome: toolbar on top, tab strip below.
+        drawBrushedMetal(g, Rect { 0, 0, width_, chromeBottom });
+        fillRect(g, Rect { 0, toolbarR_.y + toolbarR_.h - S(1), width_, std::max(1, S(1)) }, 0x9c9d9e, 0.65f);
+        if (tabBarR_.valid()) {
+            fillRect(g, Rect { 0, tabBarR_.y, width_, std::max(1, S(1)) }, 0xffffff, 0.35f);
+            fillRect(g, Rect { 0, tabBarR_.y + tabBarR_.h - S(1), width_, std::max(1, S(1)) }, 0x8e8f90, 0.7f);
+        }
+
         Tab* active = activeTab();
+
+        // Safari tabs: below the toolbar, rounded top corners, hidden with one tab.
         for (std::size_t i = 0; i < tabRects_.size() && i < tabs_.size(); ++i) {
             const Tab& tab = *tabs_[i];
             const TabRect& tabRect = tabRects_[i];
             bool isCurrent = active == &tab;
-            if (isCurrent)
-                fillRoundedRect(g, Rect { tabRect.rect.x + S(1), S(5), tabRect.rect.w - S(2), tabRect.rect.h - S(4) }, 8, 0xf9f9fb);
+            Rect tabBody { tabRect.rect.x + S(1), tabRect.rect.y + S(3), tabRect.rect.w - S(2), tabRect.rect.h - S(3) };
+            Gdiplus::GraphicsPath tabPath;
+            addTopRoundRect(tabPath, tabBody, static_cast<float>(S(7)));
+            if (isCurrent) {
+                Gdiplus::LinearGradientBrush fill(Gdiplus::Point(0, tabBody.y), Gdiplus::Point(0, tabBody.y + tabBody.h),
+                    colorOf(0xfdfdfd), colorOf(0xdfe0e0));
+                g.FillPath(&fill, &tabPath);
+                Gdiplus::Pen border(colorOf(0x7c7d7e), static_cast<float>(std::max(1, S(1))));
+                g.DrawPath(&border, &tabPath);
+            } else {
+                Gdiplus::LinearGradientBrush fill(Gdiplus::Point(0, tabBody.y), Gdiplus::Point(0, tabBody.y + tabBody.h),
+                    colorOf(0xffffff, 0.34f), colorOf(0xffffff, 0.06f));
+                g.FillPath(&fill, &tabPath);
+                Gdiplus::Pen border(colorOf(0x4a4a4a, 0.32f), static_cast<float>(std::max(1, S(1))));
+                g.DrawPath(&border, &tabPath);
+            }
+            Rect globe { tabRect.rect.x + S(8), tabRect.rect.y + (tabRect.rect.h - S(16)) / 2, S(16), S(16) };
+            drawTabGlobe(g, globe, isCurrent ? 0x4a4a4f : kMuted);
             std::string label = tab.title;
             if (label.empty())
                 label = isStartPageUrl(tab.url) || tab.url.empty() ? (tab.privateMode ? "New Private Tab" : "New Tab") : hostFromUrl(tab.url);
             if (tab.privateMode)
                 label = "Private " + std::string(u8"\u00B7") + " " + label;
-            Rect titleArea { tabRect.rect.x + S(10), tabRect.rect.y, std::max(S(10), tabRect.rect.w - S(34)), tabRect.rect.h };
-            drawTextEllipsized(g, titleArea, label, 12.5, isCurrent, tab.privateMode, isCurrent ? 0x15141a : 0x3c3c48, 0);
-            drawTextCentered(g, tabRect.close, u8"\u00D7", 15.0, false, isCurrent ? 0x3c3c48 : 0x6a6a78);
-        }
-        if (plusR_.valid())
-            drawTextCentered(g, plusR_, "+", 20.0, false, 0x2b2b36);
-
-        // Window buttons (minimize, maximize/restore, close).
-        {
-            float cap = static_cast<float>(S(1.5));
-            Gdiplus::Pen pen(colorOf(0x2b2b36), std::max(1.0f, cap));
-            pen.SetLineJoin(Gdiplus::LineJoinRound);
-            float minCx = static_cast<float>(minR_.x) + static_cast<float>(minR_.w) / 2.0f;
-            float minCy = static_cast<float>(minR_.y) + static_cast<float>(minR_.h) / 2.0f;
-            g.DrawLine(&pen, minCx - 6.0f * static_cast<float>(S(1)), minCy + 4.0f * static_cast<float>(S(1)), minCx + 6.0f * static_cast<float>(S(1)),
-                minCy + 4.0f * static_cast<float>(S(1)));
-            float u = static_cast<float>(S(1));
-            float cx = static_cast<float>(maxR_.x) + static_cast<float>(maxR_.w) / 2.0f;
-            float cy = static_cast<float>(maxR_.y) + static_cast<float>(maxR_.h) / 2.0f;
-            if (IsZoomed(hwnd_)) {
-                g.DrawRectangle(&pen, cx - 4.0f * u, cy - 6.0f * u, 9.0f * u, 9.0f * u);
-                Gdiplus::PointF pts[3] = { { cx - 6.0f * u, cy - 3.0f * u }, { cx - 6.0f * u, cy + 5.0f * u }, { cx + 2.0f * u, cy + 5.0f * u } };
-                g.DrawLines(&pen, pts, 3);
-            } else {
-                g.DrawRectangle(&pen, cx - 5.0f * u, cy - 5.0f * u, 10.0f * u, 10.0f * u);
-            }
-            float ccx = static_cast<float>(closeR_.x) + static_cast<float>(closeR_.w) / 2.0f;
-            float ccy = static_cast<float>(closeR_.y) + static_cast<float>(closeR_.h) / 2.0f;
-            g.DrawLine(&pen, ccx - 5.0f * u, ccy - 5.0f * u, ccx + 5.0f * u, ccy + 5.0f * u);
-            g.DrawLine(&pen, ccx + 5.0f * u, ccy - 5.0f * u, ccx - 5.0f * u, ccy + 5.0f * u);
+            int titleLeft = tabRect.rect.x + S(25);
+            int titleRight = tabRect.close.x - (tab.suspended ? S(20) : S(2));
+            Rect titleArea { titleLeft, tabRect.rect.y, std::max(S(8), titleRight - titleLeft), tabRect.rect.h };
+            unsigned int titleColor = tab.suspended ? 0x8a8a8e : (isCurrent ? 0x1a1a1a : 0x3c3d3f);
+            drawTextEllipsized(g, titleArea, label, 12.5, false, tab.privateMode, titleColor, 0);
+            if (tab.suspended)
+                drawTextCentered(g, Rect { tabRect.close.x - S(19), tabRect.rect.y, S(14), tabRect.rect.h }, "z", 11.0, true, kMuted);
+            drawTextCentered(g, tabRect.close, u8"\u00D7", 15.0, false, isCurrent ? 0x3c3d3f : kMuted);
         }
 
-        // Toolbar.
-        fillRect(g, toolbarR_, 0xf9f9fb);
-        fillRect(g, Rect { 0, toolbarR_.y + toolbarR_.h - S(1), width_, std::max(1, S(1)) }, 0xd0d0da);
-
-        unsigned int backColor = active && active->canBack ? 0x1c1b22 : 0x9a9aa6;
-        unsigned int forwardColor = active && active->canForward ? 0x1c1b22 : 0x9a9aa6;
+        // Toolbar: conjoined glossy back/forward capsule.
+        fillGlossRect(g, Rect { backR_.x, backR_.y, backR_.w * 2, backR_.h }, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        fillRect(g, Rect { backR_.x + backR_.w, backR_.y + S(2), std::max(1, S(1)), backR_.h - S(4) }, 0x777879, 0.7f);
+        unsigned int backColor = active && active->canBack ? kInk : 0x9a9a9e;
+        unsigned int forwardColor = active && active->canForward ? kInk : 0x9a9a9e;
         drawChromeButton(g, backR_, 0, backColor);
         drawChromeButton(g, forwardR_, 1, forwardColor);
-        if (active && active->loading)
-            drawTextCentered(g, reloadR_, u8"\u00D7", 17.0, false, 0x1c1b22);
-        else
-            drawChromeButton(g, reloadR_, 2, 0x1c1b22);
-        drawChromeButton(g, homeR_, 3, 0x1c1b22);
 
-        // Address / search field.
-        bool addressFocused = focus_ == Focus::Address && editMode_ == EditMode::Address;
-        fillRoundedRect(g, addressR_, 9, 0xffffff);
-        strokeRoundedRect(g, addressR_, 9, 1, addressFocused ? 0x0060df : 0xc5c5d0);
-        if (editMode_ == EditMode::Address) {
-            // The native EDIT control draws the text.
-        } else if (active && !addressText_.empty()) {
-            drawTextEllipsized(g, addressR_, addressText_, 13.0, false, false, 0x1c1b22, 12);
-        } else if (active) {
-            drawTextEllipsized(g, addressR_, "Search or enter address", 13.0, false, false, 0x80808c, 12);
-        }
-
-        // Shield button.
-        bool web = active && !hostFromUrl(active->url).empty() && (isHttpUrl(active->url) || isHttpsUrl(active->url));
-        bool shieldOff = (web && shield_.hostAllowed(hostFromUrl(active->url))) || !shield_.settings.enableContentBlocker;
-        fillRoundedRect(g, shieldR_, 15, shieldOff ? 0xfbeadb : 0xe8e8ef);
-        drawTextCentered(g, shieldR_, shieldOff ? "Shield off" : "Shield", 11.5, true, shieldOff ? 0xb35c00 : 0x1c1b22);
-
-        // Menu button (three lines).
+        // New Tab "+" and menu buttons (glossy Aqua squares).
+        fillGlossRect(g, newTabR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        drawTextCentered(g, newTabR_, "+", 20.0, false, kInk);
+        fillGlossRect(g, menuR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
         {
             float u = static_cast<float>(S(1));
-            Gdiplus::Pen pen(colorOf(0x1c1b22), std::max(1.0f, 1.6f * u));
+            Gdiplus::Pen pen(colorOf(kInk), std::max(1.0f, 1.6f * u));
             for (int line = -1; line <= 1; ++line) {
                 float ly = static_cast<float>(menuR_.y) + static_cast<float>(menuR_.h) / 2.0f + static_cast<float>(line) * 4.5f * u;
                 g.DrawLine(&pen, static_cast<float>(menuR_.x) + 9.0f * u, ly, static_cast<float>(menuR_.x + menuR_.w) - 9.0f * u, ly);
             }
         }
 
-        // Loading progress line.
+        // Smart search field (Safari 15-style: lock icon, shield and reload inside the field).
+        bool addressFocused = focus_ == Focus::Address && editMode_ == EditMode::Address;
+        fillGlossRect(g, addressR_, 9, 0xffffff, 0xf3f3f3, addressFocused ? kFocusRing : 0x6d6e6f);
+        if (addressFocused) {
+            Gdiplus::GraphicsPath focusPath;
+            addRoundRect(focusPath, addressR_, static_cast<float>(S(9)));
+            Gdiplus::Pen focusPen(colorOf(kFocusRing), static_cast<float>(std::max(2, S(2))));
+            g.DrawPath(&focusPen, &focusPath);
+        }
+        bool web = active && !hostFromUrl(active->url).empty() && (isHttpUrl(active->url) || isHttpsUrl(active->url));
+        bool https = active && isHttpsUrl(active->url);
+        drawSecurityIcon(g, Rect { addressR_.x + S(5), addressR_.y, S(18), addressR_.h }, web ? (https ? 1 : 2) : 0);
+        int textLeft = addressR_.x + S(25);
+        int textWidth = std::max(S(10), addressR_.w - S(25) - S(60));
+        if (editMode_ == EditMode::Address) {
+            // The native EDIT control draws the text.
+        } else if (active && !addressText_.empty()) {
+            drawTextEllipsized(g, Rect { textLeft, addressR_.y, textWidth, addressR_.h }, addressText_, 13.0, false, false, 0x111111, 0);
+        } else if (active) {
+            drawTextEllipsized(g, Rect { textLeft, addressR_.y, textWidth, addressR_.h }, "Search or enter website name", 13.0, false, false, 0x7a7a7e, 0);
+        }
+        bool shieldOff = (web && shield_.hostAllowed(hostFromUrl(active->url))) || !shield_.settings.enableContentBlocker;
+        drawShieldIcon(g, shieldR_, shieldOff);
+        if (active && active->loading)
+            drawTextCentered(g, reloadR_, u8"\u00D7", 16.0, false, kInk);
+        else
+            drawChromeButton(g, reloadR_, 2, kInk);
+
+        // Loading progress line (Safari blue).
         if (active && active->loading) {
             double fraction = std::max(0.03, std::min(1.0, active->progress > 0.0 ? active->progress : 0.1));
-            fillRect(g, Rect { progressR_.x, progressR_.y, static_cast<int>(progressR_.w * fraction), progressR_.h }, 0x0060df);
+            fillRect(g, Rect { progressR_.x, progressR_.y, static_cast<int>(progressR_.w * fraction), progressR_.h }, kAccent);
         }
 
         // Banner.
@@ -2644,13 +2913,13 @@ private:
         static const char* labels[MenuActionCount] = { "New Tab", "New Private Tab", "History", "Settings", "Quit" };
         for (int action = 0; action < MenuActionCount; ++action) {
             Rect r = menuActionRects_[action];
-            fillRoundedRect(g, r, 6, 0xf1f1f6);
-            drawTextLeft(g, r, labels[action], 13.0, false, 0x1c1b22, 12);
+            fillGlossRect(g, r, 6, 0xffffff, 0xe9e9e9, 0);
+            drawTextLeft(g, r, labels[action], 13.0, false, kInk, 12);
         }
         int firstSepY = menuActionRects_[MenuNewPrivateTab].y + menuActionRects_[MenuNewPrivateTab].h + S(4);
         int secondSepY = menuActionRects_[MenuSettings].y + menuActionRects_[MenuSettings].h + S(4);
-        fillRect(g, Rect { menuPanelR_.x + S(10), firstSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5de);
-        fillRect(g, Rect { menuPanelR_.x + S(10), secondSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5de);
+        fillRect(g, Rect { menuPanelR_.x + S(10), firstSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5d8);
+        fillRect(g, Rect { menuPanelR_.x + S(10), secondSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5d8);
     }
 
     void drawShieldOverlay(Gdiplus::Graphics& g)
@@ -2661,29 +2930,27 @@ private:
         std::string host = tab ? hostFromUrl(tab->url) : std::string();
         bool web = tab && !host.empty() && (isHttpUrl(tab->url) || isHttpsUrl(tab->url));
         Rect header { shieldPanelR_.x + S(12), shieldPanelR_.y + S(8), shieldPanelR_.w - S(24), S(20) };
-        drawTextLeft(g, header, "GWB Shield", 14.5, true, 0x15141a, 2);
+        drawTextLeft(g, header, "GWB Shield", 14.5, true, kInk, 2);
         Rect hostLine { shieldPanelR_.x + S(12), shieldPanelR_.y + S(26), shieldPanelR_.w - S(24), S(18) };
-        drawTextEllipsized(g, hostLine, web ? host : std::string("No website in this tab"), 11.5, false, false, 0x6a6a78, 2);
+        drawTextEllipsized(g, hostLine, web ? host : std::string("No website in this tab"), 11.5, false, false, kMuted, 2);
 
-        fillRoundedRect(g, shieldSiteR_, 6, 0xf1f1f6);
+        fillGlossRect(g, shieldSiteR_, 6, 0xffffff, 0xe9e9e9, 0xd5d5d8);
         bool allowed = web && shield_.hostAllowed(host);
-        drawTextLeft(g, shieldSiteR_, "Shield on this site", 12.5, false, web ? 0x1c1b22 : 0x9a9aa6, 10);
+        drawTextLeft(g, shieldSiteR_, "Shield on this site", 12.5, false, web ? kInk : 0x9a9a9e, 10);
         drawTextLeft(g, Rect { shieldSiteR_.x + shieldSiteR_.w - S(60), shieldSiteR_.y, S(50), shieldSiteR_.h },
-            web ? (allowed ? "OFF" : "ON") : u8"\u2014", 12.5, true, web ? (allowed ? 0xb35c00 : 0x1c7c3a) : 0x9a9aa6, 0);
+            web ? (allowed ? "OFF" : "ON") : u8"\u2014", 12.5, true, web ? (allowed ? 0xb35c00 : 0x1c7c3a) : 0x9a9a9e, 0);
 
-        fillRoundedRect(g, shieldGlobalR_, 6, 0xf1f1f6);
-        drawTextLeft(g, shieldGlobalR_, "Shield globally", 12.5, false, 0x1c1b22, 10);
+        fillGlossRect(g, shieldGlobalR_, 6, 0xffffff, 0xe9e9e9, 0xd5d5d8);
+        drawTextLeft(g, shieldGlobalR_, "Shield globally", 12.5, false, kInk, 10);
         drawTextLeft(g, Rect { shieldGlobalR_.x + shieldGlobalR_.w - S(60), shieldGlobalR_.y, S(50), shieldGlobalR_.h },
             shield_.settings.enableContentBlocker ? "ON" : "OFF", 12.5, true, shield_.settings.enableContentBlocker ? 0x1c7c3a : 0xb35c00, 0);
 
         Rect statsArea { shieldPanelR_.x + S(14), shieldPanelR_.y + S(118), shieldPanelR_.w - S(28),
             std::max(S(10), shieldUpdateR_.y - (shieldPanelR_.y + S(118)) - S(6)) };
-        drawWrappedText(g, statsArea, shield_.statsSummary(), 11.5, 0x3c3c48);
+        drawWrappedText(g, statsArea, shield_.statsSummary(), 11.5, 0x2c2c2e);
 
-        fillRoundedRect(g, shieldUpdateR_, 6, 0x0060df);
-        drawTextCentered(g, shieldUpdateR_, shield_.updateInProgress() ? u8"Updating filter lists\u2026" : "Update filter lists", 12.5, true, 0xffffff);
-        fillRoundedRect(g, shieldSettingsR_, 6, 0xf1f1f6);
-        drawTextCentered(g, shieldSettingsR_, u8"Shield settings\u2026", 12.5, false, 0x1c1b22);
+        drawAquaButton(g, shieldUpdateR_, shield_.updateInProgress() ? u8"Updating filter lists\u2026" : "Update filter lists", true);
+        drawAquaButton(g, shieldSettingsR_, u8"Shield settings\u2026", false);
     }
 
     void drawSettingsOverlay(Gdiplus::Graphics& g)
@@ -2691,28 +2958,28 @@ private:
         computeSettingsLayout();
         drawPanel(g, settingsPanelR_);
         Rect header { settingsPanelR_.x + S(16), settingsPanelR_.y + S(10), settingsPanelR_.w - S(32), S(26) };
-        drawTextLeft(g, header, "Settings", 16.0, true, 0x15141a, 2);
+        drawTextLeft(g, header, "Settings", 16.0, true, kInk, 2);
 
         static const char* labels[kSettingRows] = { "Search engine", "Homepage", "Custom User-Agent", "Enable JavaScript",
-            "Block pop-ups", "Block cross-site tracking", "GWB Shield", "Restore session on start", "Clear history on exit" };
+            "Block pop-ups", "Block cross-site tracking", "GWB Shield", "Restore session on start", "Clear history on exit",
+            "Unload idle tabs" };
         const Settings& s = shield_.settings;
-        bool toggles[6] = { s.enableJavaScript, s.blockPopups, s.blockCrossSiteTracking, s.enableContentBlocker, s.restoreSession,
-            s.clearOnExit };
+        bool toggles[7] = { s.enableJavaScript, s.blockPopups, s.blockCrossSiteTracking, s.enableContentBlocker, s.restoreSession,
+            s.clearOnExit, s.sleepBackgroundTabs };
         for (int i = 0; i < kSettingRows; ++i) {
             Rect row = settingsRowR_[i];
             if (i > 0)
-                fillRect(g, Rect { row.x, row.y, row.w, std::max(1, S(1)) }, 0xe6e6ee);
-            drawTextLeft(g, row, labels[i], 12.5, false, 0x1c1b22, 6);
+                fillRect(g, Rect { row.x, row.y, row.w, std::max(1, S(1)) }, 0xdcdcde);
+            drawTextLeft(g, row, labels[i], 12.5, false, kInk, 6);
             if (i == 0) {
                 std::string value = searchEngineName(s.searchEngine) + "  " + std::string(u8"\u203A");
                 drawTextLeft(g, Rect { row.x + std::max(S(170), settingsPanelR_.w / 2 - S(16)), row.y, row.w, row.h }, value, 12.5, false,
-                    0x0060df, 0);
+                    kAccent, 0);
             } else if (i == 1 || i == 2) {
                 bool editing = (i == 1 && editMode_ == EditMode::SettingsHomepage)
                     || (i == 2 && editMode_ == EditMode::SettingsUserAgent);
                 Rect field = settingsFieldR_[i - 1];
-                fillRoundedRect(g, field, 6, 0xffffff);
-                strokeRoundedRect(g, field, 6, 1, editing ? 0x0060df : 0xc5c5d0);
+                fillGlossRect(g, field, 6, 0xffffff, 0xf4f4f4, editing ? kFocusRing : 0xb5b6b8);
                 if (!editing) {
                     std::string text;
                     bool placeholder = false;
@@ -2723,19 +2990,20 @@ private:
                         text = s.userAgent.empty() ? std::string("(default)") : s.userAgent;
                         placeholder = s.userAgent.empty();
                     }
-                    drawTextEllipsized(g, field, text, 12.5, false, false, placeholder ? 0x80808c : 0x1c1b22, 7);
+                    drawTextEllipsized(g, field, text, 12.5, false, false, placeholder ? 0x8a8a8e : kInk, 7);
                 }
             } else {
                 bool on = toggles[i - 3];
                 Rect pill { row.x + row.w - S(56), row.y + (row.h - S(22)) / 2, S(48), S(22) };
-                fillRoundedRect(g, pill, 11, on ? 0x0060df : 0xb9b9c6);
-                drawTextCentered(g, pill, on ? "ON" : "OFF", 10.5, true, on ? 0xffffff : 0x2b2b36);
+                if (on)
+                    fillGlossRect(g, pill, 11, 0x5ea2ff, kAccentBottom, 0x123f88);
+                else
+                    fillGlossRect(g, pill, 11, 0xf6f6f6, 0xc9cbcd, 0x8a8b8c);
+                drawTextCentered(g, pill, on ? "ON" : "OFF", 10.5, true, on ? 0xffffff : 0x2b2b2e);
             }
         }
-        fillRoundedRect(g, settingsClearR_, 6, 0xf1f1f6);
-        drawTextCentered(g, settingsClearR_, "Clear history now", 12.5, false, 0x1c1b22);
-        fillRoundedRect(g, settingsDoneR_, 6, 0x0060df);
-        drawTextCentered(g, settingsDoneR_, "Done", 12.5, true, 0xffffff);
+        drawAquaButton(g, settingsClearR_, "Clear history now", false);
+        drawAquaButton(g, settingsDoneR_, "Done", true);
     }
 
     void drawHistoryOverlay(Gdiplus::Graphics& g)
@@ -2743,11 +3011,12 @@ private:
         computeHistoryLayout();
         drawPanel(g, historyPanelR_);
         Rect header { historyPanelR_.x + S(16), historyPanelR_.y + S(10), historyPanelR_.w - S(32), S(26) };
-        drawTextLeft(g, header, "History", 16.0, true, 0x15141a, 2);
+        drawTextLeft(g, header, "History", 16.0, true, kInk, 2);
         if (historyEntries_.empty()) {
             drawTextLeft(g, Rect { historyListR_.x + S(6), historyListR_.y + S(8), historyListR_.w, S(24) }, "No history yet.", 13.0, false,
-                0x6a6a78, 0);
+                kMuted, 0);
         } else {
+            Gdiplus::GraphicsState clipState = g.Save();
             g.SetClip(Gdiplus::Rect(historyListR_.x, historyListR_.y, historyListR_.w, historyListR_.h));
             int visibleRows = std::max(1, historyListR_.h / historyRowHeight_);
             int maxScroll = std::max(0, static_cast<int>(historyEntries_.size()) - visibleRows);
@@ -2759,22 +3028,20 @@ private:
                 const HistoryEntry& entry = historyEntries_[static_cast<std::size_t>(index)];
                 Rect rowRect { historyListR_.x, historyListR_.y + row * historyRowHeight_, historyListR_.w, historyRowHeight_ };
                 std::string title = entry.title.empty() ? entry.url : entry.title;
-                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(1), rowRect.w - S(10), S(17) }, title, 12.5, false, false, 0x1c1b22, 6);
-                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(14), rowRect.w - S(10), S(15) }, entry.url, 10.5, false, false, 0x6a6a78, 6);
-                fillRect(g, Rect { rowRect.x, rowRect.y + rowRect.h - std::max(1, S(1)), rowRect.w, std::max(1, S(1)) }, 0xe6e6ee);
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(1), rowRect.w - S(10), S(17) }, title, 12.5, false, false, kInk, 6);
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(14), rowRect.w - S(10), S(15) }, entry.url, 10.5, false, false, kMuted, 6);
+                fillRect(g, Rect { rowRect.x, rowRect.y + rowRect.h - std::max(1, S(1)), rowRect.w, std::max(1, S(1)) }, 0xdcdcde);
             }
             if (maxScroll > 0) {
                 int thumb = std::max(S(20), historyListR_.h * visibleRows / static_cast<int>(historyEntries_.size()));
                 int track = historyListR_.h - thumb;
                 int y = historyListR_.y + (maxScroll > 0 ? track * historyScroll_ / maxScroll : 0);
-                fillRoundedRect(g, Rect { historyListR_.x + historyListR_.w - S(5), y, S(4), thumb }, 2, 0xc5c5d0);
+                fillRoundedRect(g, Rect { historyListR_.x + historyListR_.w - S(5), y, S(4), thumb }, 2, 0xb9babc);
             }
-            g.ResetClip();
+            g.Restore(clipState);
         }
-        fillRoundedRect(g, historyClearR_, 6, 0xf1f1f6);
-        drawTextCentered(g, historyClearR_, "Clear history", 12.5, false, 0x1c1b22);
-        fillRoundedRect(g, historyCloseR_, 6, 0x0060df);
-        drawTextCentered(g, historyCloseR_, "Close", 12.5, true, 0xffffff);
+        drawAquaButton(g, historyClearR_, "Clear history", false);
+        drawAquaButton(g, historyCloseR_, "Close", true);
     }
 
     void drawDialogOverlay(Gdiplus::Graphics& g)
@@ -2784,22 +3051,18 @@ private:
         fillRect(g, Rect { 0, scrimTop, width_, height_ - scrimTop }, 0x000000, 0.38f);
         drawPanel(g, dialogPanelR_);
         Rect titleRect { dialogPanelR_.x + S(20), dialogPanelR_.y + S(12), dialogPanelR_.w - S(40), S(22) };
-        drawTextLeft(g, titleRect, dialog_.title, 14.5, true, 0x15141a, 0);
+        drawTextLeft(g, titleRect, dialog_.title, 14.5, true, kInk, 0);
         int messageTop = dialogPanelR_.y + S(42);
         int messageBottom = dialog_.field ? dialogFieldR_.y - S(6) : dialogOkR_.y - S(8);
         Rect messageRect { dialogPanelR_.x + S(20), messageTop, dialogPanelR_.w - S(40), std::max(S(20), messageBottom - messageTop) };
-        drawWrappedText(g, messageRect, dialog_.message, 12.5, 0x1c1b22);
+        drawWrappedText(g, messageRect, dialog_.message, 12.5, kInk);
 
         if (dialog_.field) {
-            fillRoundedRect(g, dialogFieldR_, 6, 0xffffff);
-            strokeRoundedRect(g, dialogFieldR_, 6, 1, editMode_ == EditMode::DialogPrompt ? 0x0060df : 0xc5c5d0);
+            fillGlossRect(g, dialogFieldR_, 6, 0xffffff, 0xf4f4f4, editMode_ == EditMode::DialogPrompt ? kFocusRing : 0xb5b6b8);
         }
-        if (dialogCancelR_.valid()) {
-            fillRoundedRect(g, dialogCancelR_, 6, 0xf1f1f6);
-            drawTextCentered(g, dialogCancelR_, "Cancel", 12.5, false, 0x1c1b22);
-        }
-        fillRoundedRect(g, dialogOkR_, 6, 0x0060df);
-        drawTextCentered(g, dialogOkR_, "OK", 12.5, true, 0xffffff);
+        if (dialogCancelR_.valid())
+            drawAquaButton(g, dialogCancelR_, "Cancel", false);
+        drawAquaButton(g, dialogOkR_, "OK", true);
     }
 
     // ---- state -----------------------------------------------------------------------------------
@@ -2817,6 +3080,15 @@ private:
     int width_ = 1280;
     int height_ = 800;
     int crashTabId_ = 0;
+    bool lowEnd_ = false;
+    HANDLE lowMemory_ = nullptr;
+    int lastBoundsTabId_ = 0;
+    Rect lastBoundsRect_;
+    HDC backDc_ = nullptr;
+    HBITMAP backBitmap_ = nullptr;
+    HGDIOBJ backOld_ = nullptr;
+    int backW_ = 0;
+    int backH_ = 0;
 
     Rect tabBarR_;
     Rect toolbarR_;
@@ -2826,14 +3098,10 @@ private:
     Rect backR_;
     Rect forwardR_;
     Rect reloadR_;
-    Rect homeR_;
+    Rect newTabR_;
     Rect addressR_;
     Rect shieldR_;
     Rect menuR_;
-    Rect plusR_;
-    Rect minR_;
-    Rect maxR_;
-    Rect closeR_;
     std::vector<TabRect> tabRects_;
 
     Rect menuPanelR_;

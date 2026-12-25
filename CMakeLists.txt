@@ -16,7 +16,7 @@ endif()
 #       no WebKitGTK, no WPEPlatformGTK.
 #   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + native Win32/GDI+
 #             frontend (no Qt)
-#   macOS   : WKWebView (system WebKit, AppKit) + Qt 6
+#   macOS   : WKWebView (system WebKit) + native AppKit frontend (no Qt)
 #   iOS     : WKWebView + WKWebExtension (Swift, Xcode project)
 #   Android : WPE WebKit through WPEView (Gradle project)
 # There is no Chromium/Blink code and no Rust anywhere in this build.
@@ -133,6 +133,8 @@ elseif(APPLE)
     # --- macOS: WKWebView from the system WebKit (AppKit) ----------------------------------------
     set(WB_ENGINE_SOURCES engine/apple/engine_wkwebview.mm)
     add_library(browser_engine STATIC ${WB_ENGINE_SOURCES})
+    target_compile_options(browser_engine PRIVATE -Os)
+    target_compile_options(browser_core PRIVATE -Os)
     set_source_files_properties(${WB_ENGINE_SOURCES} PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
     target_include_directories(browser_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
     target_link_libraries(browser_engine PUBLIC
@@ -145,8 +147,8 @@ else()
     # --- Unix-like (BSD, illumos/Solaris/OpenIndiana, other Unix): WPE WebKit + X11 + cairo ------
     # WPE WebKit 2.54 provides the engine. The in-tree WPEPlatform X11 display backend
     # (engine/unix/wpe_x11.cpp) maps WebKit views to plain X11 windows, and the frontend draws
-    # Firefox-style browser chrome with Xlib + cairo. No GTK, no Qt, no WebKitGTK, no
-    # WPEPlatformGTK. EGL is used only by the UI process to initialize the WPE display.
+    # Safari-style old-Safari brushed-metal browser chrome with Xlib + cairo. No GTK, no Qt, no
+    # WebKitGTK, no WPEPlatformGTK. EGL is used only by the UI process to initialize the display.
     set(WB_UNIX_PORT TRUE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WPEWEBKIT REQUIRED IMPORTED_TARGET wpe-webkit-2.0>=2.54)
@@ -187,9 +189,10 @@ endif()
 # Application
 # ------------------------------------------------------------------------------------------------
 if(WIN32)
-    # Native Windows frontend: Win32 + GDI+ (no Qt). The browser chrome (tabs in the title bar,
-    # toolbar, panels, dialogs) is drawn on the parent HWND; the page is an embedded WinCairo
-    # WKView and one native EDIT control handles the address bar, settings fields and prompts.
+    # Native Windows frontend: Win32 + GDI+ (no Qt). The browser chrome (Safari-style
+    # brushed-metal toolbar, tab strip below the toolbar, panels, dialogs) is drawn on the
+    # parent HWND; the page is an embedded WinCairo WKView and one native EDIT control handles
+    # the address bar, settings fields and prompts.
     file(GLOB WB_WINDOWS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/windows/src/*.cpp")
 
     add_executable(webkit-browser WIN32 ${WB_WINDOWS_SOURCES})
@@ -203,23 +206,28 @@ if(WIN32)
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
         # Size-optimized release build; drop unused functions and data at link time.
-        target_compile_options(webkit-browser PRIVATE /utf-8 /O1 /Gy /Gw)
-        target_link_options(webkit-browser PRIVATE /OPT:REF /OPT:ICF)
+        target_compile_options(webkit-browser PRIVATE /utf-8 /O1 /Gy /Gw /GL)
+        target_link_options(webkit-browser PRIVATE /OPT:REF /OPT:ICF /LTCG)
     endif()
 elseif(APPLE)
-    # Desktop Qt 6 frontend (macOS only; Windows uses the native Win32/GDI+ frontend above).
-    find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
+    # Native macOS AppKit frontend (no Qt): NSWindow, toolbar, tabs, panels and menus are built
+    # with AppKit; pages are rendered by WKWebView through engine/apple/engine_wkwebview.mm.
+    set(WB_MACOS_SOURCES
+        macos/src/main.mm
+        macos/src/app_context.cpp)
 
-    file(GLOB WB_DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src/*.cpp")
-
-    add_executable(webkit-browser ${WB_DESKTOP_SOURCES})
-    target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/desktop/src")
-    target_link_libraries(webkit-browser PRIVATE browser_core browser_engine Qt6::Widgets Qt6::Network)
+    add_executable(webkit-browser ${WB_MACOS_SOURCES})
+    target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/macos/src")
+    target_link_libraries(webkit-browser PRIVATE
+        browser_core
+        browser_engine
+        "-framework Cocoa"
+        "-framework Foundation"
+        "-framework WebKit")
     target_compile_definitions(webkit-browser PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources")
-
-    target_sources(webkit-browser PRIVATE desktop/mac/share.mm)
-    set_source_files_properties(desktop/mac/share.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_options(webkit-browser PRIVATE -Os)
+    set_source_files_properties(macos/src/main.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
     set_target_properties(webkit-browser PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "GWB"
@@ -228,10 +236,16 @@ elseif(APPLE)
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         MACOSX_BUNDLE_INFO_STRING "GWB — Generic WebKit Browser, an old-Safari-style browser built on WebKit."
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+    add_custom_command(TARGET webkit-browser POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+            "$<TARGET_BUNDLE_CONTENT_DIR:webkit-browser>/Resources/resources"
+        COMMENT "Copying browser resources into the app bundle")
 else()
-    # Lean Unix-like frontend: raw Xlib + cairo Firefox-style window, WPE WebKit pages, no Qt,
-    # no GTK. The browser chrome (tabs in the title bar, toolbar, menus, dialogs) is drawn with
-    # cairo directly onto an X11 window; web frames are blitted by the engine.
+    # Lean Unix-like frontend: raw Xlib + cairo Safari-style window (native WM title bar,
+    # brushed-metal toolbar, tab strip below it), WPE WebKit pages, no Qt, no GTK. The browser
+    # chrome (toolbar, tabs, menus, dialogs) is drawn with cairo directly onto an X11 window;
+    # web frames are blitted by the engine.
     file(GLOB WB_UNIX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unix/src/*.cpp")
     add_executable(webkit-browser ${WB_UNIX_SOURCES})
     target_include_directories(webkit-browser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unix/src")

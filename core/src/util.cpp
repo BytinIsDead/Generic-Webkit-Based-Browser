@@ -10,6 +10,18 @@
 #include <random>
 #include <sstream>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <unistd.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace browser {
 namespace util {
 
@@ -275,6 +287,54 @@ std::string getEnv(const std::string& name)
 {
     const char* value = std::getenv(name.c_str());
     return value ? std::string(value) : std::string();
+}
+
+bool lowEndDevice()
+{
+    // Checked once; the machine's RAM and core count do not change while the browser runs.
+    static const bool lowEnd = []() {
+        const std::string overrideValue = toLower(trim(getEnv("GWB_LOW_END")));
+        if (overrideValue == "1" || overrideValue == "true" || overrideValue == "yes" || overrideValue == "on")
+            return true;
+        if (overrideValue == "0" || overrideValue == "false" || overrideValue == "no" || overrideValue == "off")
+            return false;
+
+        unsigned long long memoryBytes = 0;
+        unsigned int cpuCount = 0;
+#if defined(_WIN32)
+        MEMORYSTATUSEX status;
+        status.dwLength = sizeof(status);
+        if (GlobalMemoryStatusEx(&status)) {
+            memoryBytes = status.ullTotalPhys;
+            cpuCount = status.dwNumberOfProcessors;
+        }
+#elif defined(__APPLE__)
+        unsigned long long memory = 0;
+        size_t size = sizeof(memory);
+        if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0)
+            memoryBytes = memory;
+        int cpus = 0;
+        size = sizeof(cpus);
+        if (sysctlbyname("hw.ncpu", &cpus, &size, nullptr, 0) == 0 && cpus > 0)
+            cpuCount = static_cast<unsigned int>(cpus);
+#else
+        // POSIX: works on Linux, the BSDs, illumos/Solaris and other Unix systems.
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long pageSize = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && pageSize > 0)
+            memoryBytes = static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(pageSize);
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus > 0)
+            cpuCount = static_cast<unsigned int>(cpus);
+#endif
+        const unsigned long long fourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (memoryBytes > 0 && memoryBytes <= fourGiB)
+            return true;
+        if (cpuCount > 0 && cpuCount <= 2)
+            return true;
+        return false;
+    }();
+    return lowEnd;
 }
 
 std::string sanitizeFilename(const std::string& name)

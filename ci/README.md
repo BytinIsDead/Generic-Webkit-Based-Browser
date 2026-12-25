@@ -115,7 +115,6 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
 * The standalone `build-webkit-runners.yml` workflow uses its own cache prefix
   (`wincairo-plain-v3-...`) because it builds WinCairo without content extensions; it
   must not replace the content-extension-enabled cache used by the browser build.
-| `QT_PREFIX` | auto-detected (`brew --prefix qt`) | `macos.sh` |
 | `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
 | `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |
 

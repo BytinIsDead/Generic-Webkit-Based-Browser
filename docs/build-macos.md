@@ -1,18 +1,20 @@
-# Building and running WebKit Browser on macOS
+# Building and running GWB on macOS
 
 > **Temporarily paused in CI:** the macOS job is disabled in `.github/workflows/build.yml` for now.
 > The source code and the local build instructions below remain available.
 
-On macOS the browser is a Qt 6 Widgets application whose web content is rendered by **WKWebView
-from the system WebKit** (`engine/apple/engine_wkwebview.mm`, Objective-C++ with ARC). The
-`WKWebView` is added as an `NSView` subview of the native view that backs the Qt window, so the
-app is a thin native shell over WebKit — no Chromium, no Qt WebEngine, no bundled engine.
+On macOS the browser is a native **AppKit** application whose web content is rendered by
+**WKWebView from the system WebKit** (`engine/apple/engine_wkwebview.mm`, Objective-C++ with ARC).
+The window, toolbar, tab strip, panels, settings, Finder-style dialogs and menus are built with
+AppKit (`macos/src/main.mm`); the shared browser core (`core/`) provides history, bookmarks,
+reading list, downloads, settings, session restore, page scripts and the GWB Shield rule
+compiler. No Qt, no GTK, no Chromium code, no Rust and no bundled engine are used.
 
 ## Prerequisites
 
-* macOS 13 (Ventura) or newer. macOS 15.4 or newer is needed for the native
-  `WKWebExtension` Manifest V2/V3 extension loader. On older systems the browser's own Manifest V2
-  engine (the shared MV2 core used by the iOS app) runs the extensions.
+* macOS 13 (Ventura) or newer. macOS 15.4 or newer (with a matching SDK) is needed for the
+  native `WKWebExtension` Manifest V2/V3 loader. On older systems extensions are not loaded by
+  the native AppKit frontend.
 * Xcode Command Line Tools (clang, Objective-C++ toolchain, system WebKit framework headers and
   SDK):
 
@@ -20,22 +22,16 @@ app is a thin native shell over WebKit — no Chromium, no Qt WebEngine, no bund
   xcode-select --install
   ```
 
-* CMake 3.21+ and Ninja (optional):
+* CMake 3.21+; Ninja is optional:
 
   ```bash
-  brew install cmake ninja python
+  brew install cmake ninja
   ```
 
-* Qt 6 (Widgets):
+* Python 3 (used at build time to embed `resources/js/*.js`; install it with
+  `xcode-select --install` or `brew install python`).
 
-  ```bash
-  brew install qt
-  ```
-
-  `scripts/build-macos.sh` finds Qt through `brew --prefix qt`. For a Qt installer build set
-  `QT_PREFIX=/Users/<you>/Qt/6.7.2/macos`.
-
-* Python 3 (used at build time to embed `resources/js/*.js`).
+No Qt installation, Homebrew Qt prefix or `CMAKE_PREFIX_PATH` is needed.
 
 ## Configure, build, run
 
@@ -49,34 +45,89 @@ scripts/build-macos.sh --run      # build, then `open` the bundle
 or with CMake directly:
 
 ```bash
-cmake -S . -B build-cmake -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
+cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake -j"$(sysctl -n hw.ncpu)"
-open "build-cmake/WebKit Browser.app"
+open build-cmake/webkit-browser.app
 ```
 
-The build produces `build-cmake/WebKit Browser.app` (bundle identifier
+The build produces `build-cmake/webkit-browser.app` (bundle identifier
 `com.webkitbrowser.macos`, Info.plist template in `packaging/macos/Info.plist.in`,
 `LSMinimumSystemVersion 13.0`). Inside the bundle the executable is
-`Contents/MacOS/webkit-browser`. Without `-DCMAKE_PREFIX_PATH` CMake may not find Qt 6; set
-`CMAKE_PREFIX_PATH` or `Qt6_DIR` if configuration reports `Could not find a package
-configuration file provided by "Qt6"`.
+`Contents/MacOS/webkit-browser` and `resources/` is copied to
+`Contents/Resources/resources` by a post-build step.
 
 The `browser_engine` target compiles `engine/apple/engine_wkwebview.mm` with `-fobjc-arc` and
-links Cocoa, Foundation and WebKit. `desktop/mac/share.mm` provides the native share sheet
-(`NSSharingServicePicker`).
+links Cocoa, Foundation and WebKit. The `webkit-browser` target compiles `macos/src/main.mm` and
+`macos/src/app_context.cpp`, links the shared core, the engine and the Cocoa/Foundation/WebKit
+frameworks. Native sharing uses `NSSharingServicePicker` directly from `main.mm`.
 
 ## Command line options
 
-The Qt desktop options are available when you start the binary directly, for example:
-
 ```bash
-"build-cmake/WebKit Browser.app/Contents/MacOS/webkit-browser" --data-dir ~/wb-profile --theme dark
+"build-cmake/webkit-browser.app/Contents/MacOS/webkit-browser" --data-dir ~/gwb-profile --private https://example.com
 ```
 
-`--private`, `--install-extension <folder>`, `--screenshot <file>`, `--exit-after <ms>` and URL /
-search arguments work the same way as documented in the README Qt desktop notes.
+* `--data-dir <dir>` — profile/settings/history directory (default
+  `~/Library/Application Support/GWB`; the `WEBKIT_BROWSER_DATA_DIR` environment variable works
+  too).
+* `--private` — start the first tab in private browsing mode.
+* `--install-extension <folder>` — install an unpacked Manifest V2 extension folder into the
+  data directory before the window opens.
+* Positional arguments are opened as URLs or search terms (search terms use the configured
+  search engine).
+
+## Features of the native AppKit frontend
+
+* Standard AppKit window with a toolbar (Back/Forward, Reload/Stop, New Tab, smart
+  address/search field, Shield, Downloads, Share), a tab strip that appears with two or more
+  tabs, a thin progress bar and a status line for link previews and messages.
+* Start page (`safari-start://start`) with Top Sites (6 on low-end machines, otherwise 12),
+  bookmarks bar entries and links to History, Bookmarks, Reading List, Downloads, Settings and
+  New Private Tab.
+* History, Bookmarks, Reading List and Downloads panels (search, open, delete, clear, show in
+  Finder), native JavaScript dialogs (`NSAlert`), downloads (`NSSavePanel` when enabled in
+  Settings, otherwise automatic to the download folder), file uploads, popup blocking with
+  View › Allow Blocked Popup.
+* Find on Page (live search with match count), Reader mode, AutoFill from the default saved
+  profile, zoom in/out/actual size, home, share sheet, Firefox cookie import
+  (`File › Import Cookies from Firefox…`), extension install (`File › Install Extension…`).
+* Settings window: homepage, search engine, default zoom, custom User Agent, download folder,
+  reader theme and font size, restore session, pop-up blocking, JavaScript, extensions,
+  cross-site tracking, clear on quit, GWB Shield, ask where to save, AutoFill, full URLs and
+  Start Page bookmarks bar. Keyboard shortcuts can be edited in a plain-text editor window
+  (`actionId = shortcut` per line) opened from Settings.
+* GWB Shield panel with per-site and global switches, rule/list counts and Update Filter Lists
+  (downloads the uBlock Origin / EasyList / EasyPrivacy lists with `NSURLSession`, recompiles
+  and reloads tabs).
+* Low-end profile: when the machine has 4 GB RAM or less or 2 CPU cores or fewer (or
+  `GWB_LOW_END=1`), the start page shows 6 Top Sites and `GWB_LOW_END=0` disables the profile.
+  The frontend skips favicon downloads (no favicon callback), restores background tabs lazily
+  (their WKWebView is created when selected), hides inactive web views and pauses the active
+  view when the window is minimized or occluded.
+
+## Runtime notes
+
+* **System appearance.** The AppKit controls follow the macOS light/dark appearance
+  automatically.
+* **Engine features.** `WKURLSchemeHandler` serves `safari-start://` (Top Sites start page).
+  `WKContentRuleList` compiles `resources/content-blocker.json` plus the uBlock Origin /
+  EasyList filter lists for native content blocking; the first navigation waits for the async
+  compile. `WKDownload` + `WKDownloadDelegate` handle downloads. JavaScript alerts, confirms
+  and prompts are rendered as native `NSAlert` panels through `EngineCallbacks::onScriptDialog`.
+* **Manifest V2 extensions.** On macOS 15.4+ with a matching SDK, enabled unpacked extensions
+  in `<data-dir>/extensions` are loaded with `WKWebExtension` + `WKWebExtensionContext` +
+  `WKWebExtensionController` (compiled when `<WebKit/WKWebExtension.h>` exists; guarded with
+  `@available(macOS 15.4, *)`). When `settings.enableExtensions` is off, or in private tabs,
+  the engine gets no data directory and does not load extensions. On macOS versions before
+  15.4 the browser's own JS MV2 host is not included in this lean frontend, so extensions do
+  not run there.
+* **Cross-site tracking.** WKWebView applies WebKit's tracking prevention automatically; the
+  Settings checkbox is kept for parity with other ports but has no separate effect.
+* **Developer extras.** The `developerExtras` engine option is honoured on Unix-like systems
+  (WPE WebKit) and Windows (WinCairo). WKWebView has no public API to enable developer extras,
+  so macOS leaves the option off.
+* **No sidebar or bookmarks bar in the window.** Bookmarks and Reading List live in panels and
+  on the Start Page; the native frontend does not draw a sidebar or a persistent bookmarks bar.
 
 ## Tests
 
@@ -97,46 +148,23 @@ The CMake build already produces an app bundle. For distribution:
 
    ```bash
    codesign --deep --force --options runtime --sign "Developer ID Application: <Name> (TEAMID)" \
-       "build-cmake/WebKit Browser.app"
+       "build-cmake/webkit-browser.app"
    ```
 
 4. Notarize and staple:
 
    ```bash
-   ditto -c -k --keepParent "build-cmake/WebKit Browser.app" WebKitBrowser.zip
+   ditto -c -k --keepParent "build-cmake/webkit-browser.app" WebKitBrowser.zip
    xcrun notarytool submit WebKitBrowser.zip --keychain-profile <profile> --wait
-   xcrun stapler staple "build-cmake/WebKit Browser.app"
+   xcrun stapler staple "build-cmake/webkit-browser.app"
    ```
-
-## Runtime notes
-
-* **Brushed metal appearance.** The desktop UI uses the classic brushed metal Safari look
-  with light and dark graphite metal textures. The Qt UI follows macOS dark/light mode and
-  updates when the system appearance changes. `--theme light|dark` overrides the brightness
-  for one run.
-* **Engine features.** `WKURLSchemeHandler` serves `safari-start://` (Top Sites start page) and
-  `safari-ext://` (extension pages). `WKContentRuleList` compiles `resources/content-blocker.json` plus the uBlock
-  Origin / EasyList filter lists for native content blocking; the first navigation waits for the
-  async compile. File › Import Cookies from Firefox… adds cookies with
-  `WKHTTPCookieStore setCookie:`. `WKDownload` + `WKDownloadDelegate` handle downloads. JavaScript
-  alerts/confirms/prompts are rendered as native `NSAlert` panels. Pop-ups are blocked by default
-  unless the link was opened by a user gesture, with an address-bar override.
-* **Manifest V2 extensions.**
-  * macOS 15.4+ with a matching SDK: unpacked extensions in `<data-dir>/extensions` are loaded
-    with `WKWebExtension` + `WKWebExtensionContext` + `WKWebExtensionController` (compiled when
-    `<WebKit/WKWebExtension.h>` exists; guarded with `@available(macOS 15.4, *)`).
-    `WKWebExtension` accepts both Manifest V2 and V3.
-  * Otherwise (or when the host uses the JavaScript bridge): the shared Manifest V2 engine runs
-    the same way as on the iOS app — `chrome.*` shim (`resources/js/shim.js`) over the
-    `window.webkit.messageHandlers.safariExt` message handler and injected content scripts.
-* **Developer extras.** The `developerExtras` engine option is honoured on Unix-like systems
-  (WPE WebKit) and Windows (WinCairo). WKWebView has no public API to enable developer extras, so macOS
-  leaves the option off.
 
 ## What is verified
 
-The shared C++ core is built and tested on CI; the Unix-like WPE +
-X11/cairo port are built in CI. The Qt UI sources are not compiled on the Linux CI runner anymore.
-Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm` compiled far enough to
-find one fixed error (`WKPreferences.developerExtrasEnabled` is not public API); a complete
-macOS build and run has not been verified yet. Build it on a Mac with the commands above.
+The shared C++ core is built and tested on CI; the Unix-like WPE + X11/cairo port is built in
+CI. **The native AppKit frontend (`macos/src/main.mm`, `macos/src/app_context.cpp`) has not
+been compiled or run**: it was written in the Linux sandbox where no macOS SDK, AppKit or
+WebKit headers exist. Build it on a Mac with the commands above and expect possible
+compile/runtime fixes. Before the macOS CI job was paused, `engine/apple/engine_wkwebview.mm`
+compiled far enough to find one fixed error (`WKPreferences.developerExtrasEnabled` is not
+public API); a complete macOS build and run has not been verified yet.

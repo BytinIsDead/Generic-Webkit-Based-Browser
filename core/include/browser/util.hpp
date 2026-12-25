@@ -35,6 +35,9 @@ std::string dirName(const std::string& path);
 std::string baseName(const std::string& path);
 std::string extensionOf(const std::string& path);
 std::string getEnv(const std::string& name);
+// True on low-end machines: 4 GB of RAM or less, or two CPU cores or fewer. The GWB_LOW_END
+// environment variable (1/0) overrides the detection.
+bool lowEndDevice();
 std::string sanitizeFilename(const std::string& name);
 std::string fnv1aHex(const std::string& value);
 // Cryptographically seeded random bytes as lowercase hex (used for extension capability tokens).

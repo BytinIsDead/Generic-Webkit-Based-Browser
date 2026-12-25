@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Remote build script for macOS (run inside screen via ci/scripts/screen-run.sh).
-# Needs Xcode Command Line Tools (clang, cmake, Qt 6 from Homebrew or Qt installer).
+# Needs Xcode Command Line Tools (clang, system WebKit headers) and CMake; no Qt, no Homebrew
+# packages are required.
 # Environment: SRC, WORKDIR, ARTIFACTS, RUN_ID, BUILD_TYPE, BUILD_ARGS, BUILD_CMD.
-# Qt is located through CMAKE_PREFIX_PATH or QT_PREFIX (e.g. "$(brew --prefix qt)").
 
 set -euo pipefail
 
@@ -25,29 +25,14 @@ fi
 command -v xcodebuild >/dev/null || { echo "Xcode Command Line Tools are required (xcode-select --install)" >&2; exit 20; }
 command -v cmake >/dev/null || { echo "cmake is required (brew install cmake)" >&2; exit 21; }
 
-if [[ -z "${QT_PREFIX:-}" ]]; then
-    if command -v brew >/dev/null 2>&1 && brew --prefix qt >/dev/null 2>&1; then
-        QT_PREFIX="$(brew --prefix qt)"
-    elif [[ -d "${HOME}/Qt/6" ]]; then
-        QT_PREFIX="$(find "${HOME}/Qt/6" -maxdepth 3 -type d -name macos | head -n1 || true)"
-    fi
-fi
-if [[ -z "${QT_PREFIX:-}" || ! -d "${QT_PREFIX}" ]]; then
-    echo "Qt 6 for macOS not found. Set QT_PREFIX (e.g. export QT_PREFIX=\$(brew --prefix qt))" >&2
-    exit 22
-fi
-echo "[macos] Qt prefix: ${QT_PREFIX}"
-
 # WebKit is the system framework on macOS (WKWebView); nothing is built from the WebKit repo here.
 if [[ -x "${SRC}/scripts/build-macos.sh" ]]; then
     echo "[macos] using scripts/build-macos.sh"
-    CMAKE_BUILD_TYPE="${BUILD_TYPE}" BUILD_DIR="${BUILD_DIR}" JOBS="${JOBS}" QT_PREFIX="${QT_PREFIX}" \
+    CMAKE_BUILD_TYPE="${BUILD_TYPE}" BUILD_DIR="${BUILD_DIR}" JOBS="${JOBS}" \
         bash "${SRC}/scripts/build-macos.sh"
 else
-    cmake -S "${SRC}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-        -DCMAKE_PREFIX_PATH="${QT_PREFIX}" ${BUILD_ARGS:-} 2>/dev/null \
-        || cmake -S "${SRC}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-            -DCMAKE_PREFIX_PATH="${QT_PREFIX}" ${BUILD_ARGS:-}
+    cmake -S "${SRC}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" ${BUILD_ARGS:-} 2>/dev/null \
+        || cmake -S "${SRC}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" ${BUILD_ARGS:-}
     cmake --build "${BUILD_DIR}" --parallel "${JOBS}"
 fi
 

@@ -32,6 +32,7 @@ struct Settings {
     bool blockCrossSiteTracking = true;
     std::string userAgent; // empty = default user agent of the WebKit port
     bool clearOnExit = false;
+    bool sleepBackgroundTabs = true; // unload the engine of idle background tabs and reload on wake
     bool autofillEnabled = true;
     bool askWhereToSave = false;
     bool bookmarksBarVisible = true;
