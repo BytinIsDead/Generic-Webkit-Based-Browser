@@ -47,6 +47,11 @@ std::string injectCssJs(const std::string& css, const std::string& attribute = "
 // Removes styles with the given attribute. When css is non-empty, only the matching style is removed.
 std::string removeCssJs(const std::string& css = std::string(), const std::string& attribute = "safari-injected-style");
 
+// Extended content-blocker page script: injects a document-start script with the per-host
+// extended rules JSON (from ExtendedBlocker::rulesJsonForHost). Returns an empty string when
+// rulesJson is empty, "{}" or "[]".
+std::string blockerStartJs(const std::string& rulesJson);
+
 // Built-in start page (Top Sites grid, favorites, private banner).
 struct StartPageData {
     std::vector<SiteScore> topSites;

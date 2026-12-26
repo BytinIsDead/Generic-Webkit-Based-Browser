@@ -421,6 +421,8 @@ static void testSettingsAndAutofill()
     settings.readerFontSize = 130;
     settings.defaultZoom = 1.25;
     settings.sleepBackgroundTabs = false;
+    settings.enableCosmeticFiltering = false;
+    settings.httpsOnly = true;
     settings.userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0";
     CHECK(settings.setShortcut("newTab", "Primary+Alt+T"));
     CHECK(settings.setBlockerAllowed("https://Ads.Example.com/path", true));
@@ -450,6 +452,8 @@ static void testSettingsAndAutofill()
     CHECK_EQ(loaded.readerFontSize, 130);
     CHECK_EQ(loaded.defaultZoom, 1.25);
     CHECK(!loaded.sleepBackgroundTabs);
+    CHECK(!loaded.enableCosmeticFiltering);
+    CHECK(loaded.httpsOnly);
     CHECK_EQ(loaded.userAgent, std::string("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Custom/1.0"));
     CHECK_EQ(loaded.shortcutFor("newTab"), std::string("Primary+Alt+T"));
     CHECK_EQ(loaded.shortcutFor("closeTab"), std::string("Primary+W"));
@@ -472,6 +476,8 @@ static void testSettingsAndAutofill()
     CHECK(sanitized.shortcuts.empty());
     CHECK_EQ(sanitized.userAgent.size(), std::size_t(512));
     CHECK(sanitized.sleepBackgroundTabs);
+    CHECK(sanitized.enableCosmeticFiltering);
+    CHECK(!sanitized.httpsOnly);
     CHECK(sanitized.userAgent.find('\r') == std::string::npos);
     CHECK(sanitized.userAgent.find('\n') == std::string::npos);
     CHECK(sanitized.userAgent.find("X-Injected:") == 0 || sanitized.userAgent.find("X-Injected") == 0 || sanitized.userAgent.find("X-Injected") != std::string::npos);
@@ -1348,7 +1354,8 @@ static bool validWebkitDomains(const Json& value, bool requireStar)
 static void checkWebkitRules(const Json& rules, bool requireStarDomains)
 {
     static const char* allowedActions[] = { "block", "ignore-previous-rules", "css-display-none" };
-    static const char* allowedTypes[] = { "document", "image", "style-sheet", "script", "font", "raw", "svg-document", "media" };
+    static const char* allowedTypes[] = { "top-document", "child-document", "image", "style-sheet", "script", "font", "media",
+        "svg-document", "raw", "popup", "fetch", "websocket", "ping", "other" };
     for (const auto& rule : rules.items()) {
         CHECK(rule.isObject());
         const Json& trigger = rule.at("trigger");
@@ -1430,10 +1437,15 @@ static void testAdblock()
     CHECK(parsed.isArray());
     CHECK_EQ(stats.lists, std::size_t(1));
     CHECK_EQ(parsed.size(), stats.totalRules());
-    CHECK_EQ(stats.networkRules, std::size_t(4));
+    CHECK_EQ(stats.networkRules, std::size_t(5));
     CHECK_EQ(stats.exceptionRules, std::size_t(2));
-    CHECK_EQ(stats.cosmeticRules, std::size_t(2));
-    CHECK(stats.skipped >= 5);
+    CHECK_EQ(stats.cosmeticRules, std::size_t(1));
+    CHECK_EQ(stats.extendedCssRules, std::size_t(1));
+    CHECK_EQ(stats.proceduralRules, std::size_t(1));
+    CHECK_EQ(stats.cosmeticExceptionRules, std::size_t(1));
+    CHECK_EQ(stats.scriptletRules, std::size_t(0)); // generic scriptlet filter is ignored
+    CHECK_EQ(stats.extendedNetworkRules, std::size_t(2)); // regex line and $redirect=
+    CHECK(stats.skipped >= 2);
     checkWebkitRules(parsed, true);
 
     bool sawScriptBlock = false;
@@ -1441,8 +1453,9 @@ static void testAdblock()
     bool sawDomainBlock = false;
     bool sawWildcardImage = false;
     bool sawAllow = false;
-    bool sawCosmeticIf = false;
     bool sawCosmeticUnless = false;
+    bool sawPopupBlock = false;
+    bool sawXhrBlock = false;
     for (const auto& rule : parsed.items()) {
         const Json& trigger = rule.at("trigger");
         const Json& action = rule.at("action");
@@ -1467,14 +1480,15 @@ static void testAdblock()
         }
         if (type == "block" && trigger.contains("resource-type") && trigger.at("resource-type").at(std::size_t(0)).asString() == "image" && urlFilter.find("wild\\.test") != std::string::npos)
             sawWildcardImage = true;
+        if (type == "block" && trigger.contains("resource-type") && trigger.at("resource-type").at(std::size_t(0)).asString() == "popup"
+            && urlFilter.find("pop\\.test") != std::string::npos)
+            sawPopupBlock = true;
+        if (type == "block" && trigger.contains("resource-type") && trigger.at("resource-type").at(std::size_t(0)).asString() == "fetch"
+            && urlFilter.find("tracker\\.test") != std::string::npos)
+            sawXhrBlock = true;
         if (type == "css-display-none") {
             std::string selector = action.getString("selector");
-            if (selector == ".ad-banner") {
-                sawCosmeticIf = true;
-                CHECK_EQ(urlFilter, std::string(".*"));
-                CHECK(trigger.contains("if-domain"));
-                CHECK_EQ(trigger.at("if-domain").at(std::size_t(0)).asString(), std::string("*example.com"));
-            }
+            CHECK(selector != ".ad-banner"); // conflicted by a cosmetic exception: handled by the extended engine
             if (selector == ".promo, .sponsored") {
                 sawCosmeticUnless = true;
                 CHECK(trigger.contains("unless-domain"));
@@ -1487,8 +1501,103 @@ static void testAdblock()
     CHECK(sawCancel);
     CHECK(sawDomainBlock);
     CHECK(sawWildcardImage);
-    CHECK(sawCosmeticIf);
     CHECK(sawCosmeticUnless);
+    CHECK(sawPopupBlock);
+    CHECK(sawXhrBlock);
+
+    // Extended rules JSON and per-host filtering.
+    AdblockCompileResult full;
+    compiler.compile(full);
+    CHECK(full.ok);
+    CHECK_EQ(full.rulesJson, json);
+    Json extendedJson = Json::parse(full.extendedJson, &error);
+    CHECK(error.empty());
+    CHECK(extendedJson.isObject());
+    CHECK_EQ(extendedJson.getInt("version"), 1);
+    ExtendedBlocker blocker;
+    CHECK(blocker.loadJson(full.extendedJson));
+    CHECK_EQ(blocker.ruleCount(), std::size_t(3));
+    CHECK_EQ(blocker.rulesJsonForHost("example.com").find(".ad-banner") != std::string::npos, true);
+    CHECK_EQ(blocker.rulesJsonForHost("example.com").find("cosmeticException") != std::string::npos, true);
+    std::string procedural = blocker.rulesJsonForHost("example.com");
+    CHECK(procedural.find("procedural") != std::string::npos);
+    CHECK(procedural.find("div:has-text(Ad)") != std::string::npos);
+    CHECK(blocker.rulesJsonForHost("other.test") == "{}");
+    CHECK_EQ(ExtendedBlocker::canonicalScriptlet("nostif"), std::string("prevent-setTimeout"));
+    CHECK_EQ(ExtendedBlocker::canonicalScriptlet("ubo-set.js"), std::string("set-constant"));
+    CHECK_EQ(ExtendedBlocker::canonicalScriptlet("acs"), std::string("abort-current-script"));
+    CHECK_EQ(ExtendedBlocker::canonicalScriptlet("trusted-set"), std::string());
+    CHECK(ExtendedBlocker::domainMatches("www.example.com", "example.com"));
+    CHECK(ExtendedBlocker::domainMatches("example.com", "example.com"));
+    CHECK(!ExtendedBlocker::domainMatches("badexample.com", "example.com"));
+    CHECK(ExtendedBlocker::domainMatches("a.b.example.co.uk", "example.*"));
+
+    // Advanced uBO syntax: badfilter, hosts lines, scriptlets, exceptions, style, HTML, :style().
+    AdblockCompiler advanced;
+    advanced.addFilterList(
+        "||ads.test^\n"
+        "||remove.test^\n"
+        "||remove.test^$badfilter\n"
+        "0.0.0.0 hostsads.test\n"
+        "@@||allow.test^$document\n"
+        "@@||clean.test^$elemhide\n"
+        "site.test##.ad\n"
+        "site.test#@#.ad\n"
+        "site.test##+js(nostif, /ads/, 101-250)\n"
+        "site.test##+js(nowoif, /pop/)\n"
+        "site.test#?#div:has-text(Ad)\n"
+        "site.test#$#.x { display:none }\n"
+        "site.test##.y:style(display:none)\n"
+        "site.test##^script:has-text(ad)\n"
+        "~quiet.test##.promo\n"
+        "||a.test^$domain=x.test|~y.test\n");
+    AdblockCompileResult adv;
+    advanced.compile(adv);
+    CHECK(adv.ok);
+    checkWebkitRules(Json::parse(adv.rulesJson, &error), true);
+    CHECK(error.empty());
+    CHECK_EQ(adv.stats.badfilterRules, std::size_t(1));
+    CHECK_EQ(adv.stats.hostsRules, std::size_t(1));
+    CHECK_EQ(adv.stats.networkRules, std::size_t(3)); // ads.test, hostsads.test, a.test
+    CHECK_EQ(adv.rulesJson.find("remove") == std::string::npos, true);
+    CHECK_EQ(adv.rulesJson.find("hostsads") != std::string::npos, true);
+    CHECK_EQ(adv.stats.cosmeticExceptionRules, std::size_t(3)); // elemhide + .ad exception + document disabled
+    CHECK_EQ(adv.stats.proceduralRules, std::size_t(1));
+    CHECK_EQ(adv.stats.styleRules, std::size_t(2));
+    CHECK_EQ(adv.stats.htmlRules, std::size_t(1));
+    CHECK_EQ(adv.stats.scriptletRules, std::size_t(2));
+    ExtendedBlocker advBlocker;
+    CHECK(advBlocker.loadJson(adv.extendedJson));
+    std::string siteRules = advBlocker.rulesJsonForHost("www.site.test");
+    CHECK(siteRules.find("prevent-setTimeout") != std::string::npos);
+    CHECK(siteRules.find("101-250") != std::string::npos);
+    CHECK(siteRules.find("prevent-window-open") != std::string::npos);
+    CHECK(siteRules.find("div:has-text(Ad)") != std::string::npos);
+    CHECK(siteRules.find("script:has-text(ad)") != std::string::npos);
+    CHECK(siteRules.find("display:none") != std::string::npos);
+    CHECK(advBlocker.rulesJsonForHost("clean.test").find("\"elemhide\":true") != std::string::npos);
+    CHECK(advBlocker.rulesJsonForHost("allow.test").find("\"disabled\":true") != std::string::npos);
+    CHECK(advBlocker.rulesJsonForHost("quiet.test").find(".promo") == std::string::npos);
+    CHECK(advBlocker.rulesJsonForHost("site.test").find(".promo") == std::string::npos);
+
+    // $important blocks are placed after exceptions so WebKit lets them win; tabs separate hosts fields.
+    AdblockCompiler importantCompiler;
+    importantCompiler.addFilterList(
+        "||importantad.test^$important\n"
+        "@@||importantad.test^\n"
+        "0.0.0.0\ttabsads.test\n");
+    AdblockCompileResult importantResult;
+    importantCompiler.compile(importantResult);
+    CHECK(importantResult.ok);
+    checkWebkitRules(Json::parse(importantResult.rulesJson, &error), true);
+    CHECK(error.empty());
+    std::size_t ignorePos = importantResult.rulesJson.find("ignore-previous-rules");
+    std::size_t importantPos = importantResult.rulesJson.rfind("importantad"); // the $important block itself
+    CHECK(ignorePos != std::string::npos);
+    CHECK(importantPos != std::string::npos);
+    CHECK(ignorePos < importantPos);
+    CHECK(importantResult.rulesJson.find("tabsads") != std::string::npos);
+    CHECK_EQ(importantResult.stats.hostsRules, std::size_t(1));
 
     CHECK_EQ(mergeContentBlockerJson("[]", "[]"), std::string("[]"));
     CHECK_EQ(mergeContentBlockerJson("", ""), std::string("[]"));
@@ -1496,7 +1605,8 @@ static void testAdblock()
     CHECK_EQ(mergeContentBlockerJson("[{\"a\":1}]", "[{\"b\":2}]"), std::string("[{\"a\":1},{\"b\":2}]"));
 
     CHECK(discoverFilterLists("", {}).empty());
-    CHECK_EQ(filterListsSignature({}), util::fnv1aHex("")); // stable digest of the empty input
+    CHECK_EQ(filterListsSignature({}).size(), std::size_t(16)); // versioned digest
+    CHECK(filterListsSignature({}) != util::fnv1aHex(""));
 
     // Built-in allowlist exceptions are ignore-previous-rules with if-domain entries.
     Json allow = Json::parse(buildAllowlistExceptionsJson({ "example.com", "Bad Domain", "ads.test" }), &error);
@@ -1547,9 +1657,17 @@ static void testAdblock()
         CHECK(result.ok);
         CHECK(result.stats.lists >= 6);
         CHECK(result.stats.networkRules >= 50000);
-        CHECK(result.stats.cosmeticRules >= 15000);
+        CHECK(result.stats.cosmeticRules >= 14000);
         CHECK(result.stats.exceptionRules >= 1000);
+        CHECK(result.stats.scriptletRules >= 5000);
+        CHECK(result.stats.proceduralRules >= 100);
+        CHECK(result.stats.extendedTotalRules() >= 10000);
         CHECK(result.stats.totalRules() <= 149500);
+        ExtendedBlocker realBlocker;
+        CHECK(realBlocker.loadJson(result.extendedJson));
+        std::string youtubeRules = realBlocker.rulesJsonForHost("www.youtube.com");
+        CHECK(youtubeRules.find("scriptlets") != std::string::npos);
+        CHECK(realBlocker.rulesJsonForHost("example.invalid").size() < youtubeRules.size());
         CHECK_EQ(files[0].find("/assets/ublock/") != std::string::npos, true);
         Json real = Json::parse(result.rulesJson, &error);
         CHECK(error.empty());

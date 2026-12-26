@@ -21,6 +21,7 @@
 #include "browser/url.hpp"
 #include "browser/util.hpp"
 #include "shield.h"
+#include "settings_window.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -39,6 +40,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <exception>
@@ -724,9 +726,6 @@ enum HoverId : int {
     HoverStatusZoom,
     HoverTabBase = 1000,       // + tab index * 2 (tab), + 1 (close box)
     HoverMenuItemBase = 3000,  // + menu action
-    HoverSettingsRowBase = 3200,
-    HoverSettingsClear = 3300,
-    HoverSettingsDone = 3301,
     HoverHistoryRowBase = 3400,
     HoverHistoryClear = 3500,
     HoverHistoryClose = 3501,
@@ -746,19 +745,19 @@ enum HoverId : int {
     HoverFindCase = 4102,
     HoverFindDone = 4103,
     HoverDialogOk = 4200,
-    HoverDialogCancel = 4201
+    HoverDialogCancel = 4201,
+    HoverTabSearchRowBase = 4300,
+    HoverTabSearchDone = 4400
 };
 
 class BrowserWindow {
 public:
-    enum class Overlay { NoOverlay, Menu, Shield, Settings, History, Bookmarks, Downloads, Dialog };
-    enum class Focus { Web, Address, Search, Find, SettingsField, DialogField };
-    enum class SettingField { NoField, Homepage, UserAgent };
-    enum class EditMode { None, Address, Search, Find, SettingsHomepage, SettingsUserAgent, DialogPrompt };
-    enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit, UnloadTabs, BookmarksBar };
+    enum class Overlay { NoOverlay, Menu, Shield, History, Bookmarks, Downloads, Dialog, TabSearch };
+    enum class Focus { Web, Address, Search, Find, TabSearch, HistorySearch, DialogField };
+    enum class EditMode { None, Address, Search, Find, TabSearch, HistorySearch, DialogPrompt };
+    enum class ToggleSetting { Shield };
 
-    static constexpr int kSettingRows = 12;
-    enum MenuAction { MenuNewTab = 0, MenuNewPrivateTab, MenuReopenTab, MenuBookmarks, MenuDownloads, MenuHistory, MenuFind, MenuReader, MenuSettings, MenuQuit, MenuActionCount };
+    enum MenuAction { MenuNewTab = 0, MenuNewPrivateTab, MenuReopenTab, MenuSearchTabs, MenuDuplicateTab, MenuBookmarks, MenuDownloads, MenuHistory, MenuFind, MenuReader, MenuSettings, MenuQuit, MenuActionCount };
 
     BrowserWindow()
         : paths_(gwb::resolveWindowsPaths())
@@ -776,6 +775,8 @@ public:
     {
         if (alive_)
             *alive_ = false;
+        if (settingsWindow_)
+            settingsWindow_->destroy();
         tabs_.clear();
         for (auto& entry : faviconCache_)
             delete entry.second;
@@ -882,6 +883,11 @@ private:
         BrowserWindow* self = reinterpret_cast<BrowserWindow*>(refData);
         if (self && message == WM_KEYDOWN)
             return self->handleEditKey(hwnd, wParam, lParam);
+        if (self && message == WM_KEYUP) {
+            LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+            self->afterEditChanged();
+            return result;
+        }
         if (message == WM_NCDESTROY)
             RemoveWindowSubclass(hwnd, &BrowserWindow::editSubclassProc, subclassId);
         return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -1056,8 +1062,11 @@ private:
             showBanner(summary ? *summary : std::string(), !ok, 5000);
             if (ok) {
                 shield_.loadRules(true);
+                scriptCache_.clear();
                 applyRulesToTabs(true);
             }
+            if (settingsWindow_)
+                settingsWindow_->notifyChanged();
             return 0;
         }
         case kMsgShutdown:
@@ -1218,8 +1227,8 @@ private:
             computeMenuLayout();
         else if (overlay_ == Overlay::Shield)
             computeShieldLayout();
-        else if (overlay_ == Overlay::Settings)
-            computeSettingsLayout();
+        else if (overlay_ == Overlay::TabSearch)
+            computeTabSearchLayout();
         else if (overlay_ == Overlay::History)
             computeHistoryLayout();
         else if (overlay_ == Overlay::Bookmarks)
@@ -1236,6 +1245,8 @@ private:
             { MenuNewTab, "New Tab", "Ctrl+T", false },
             { MenuNewPrivateTab, "New Private Tab", "Ctrl+Shift+P", false },
             { MenuReopenTab, "Reopen Closed Tab", "Ctrl+Shift+T", true },
+            { MenuSearchTabs, "Search Tabs", "Ctrl+Shift+A", false },
+            { MenuDuplicateTab, "Duplicate Tab", "Alt+Shift+D", false },
             { MenuBookmarks, "Bookmarks", "Ctrl+Alt+B", true },
             { MenuDownloads, "Downloads", "Ctrl+Shift+J", false },
             { MenuHistory, "History", "Ctrl+H", false },
@@ -1281,7 +1292,7 @@ private:
     void computeShieldLayout()
     {
         int w = S(320);
-        int h = S(236);
+        int h = S(332);
         int x = std::max(S(4), std::min(width_ - w - S(4), shieldR_.x + shieldR_.w - w));
         int y = toolbarR_.y + toolbarR_.h + S(2);
         shieldPanelR_ = { x, y, w, h };
@@ -1291,23 +1302,16 @@ private:
         shieldSettingsR_ = { x + S(10), y + h - S(42), w - S(20), S(30) };
     }
 
-    void computeSettingsLayout()
+    void computeTabSearchLayout()
     {
-        int w = std::min(S(600), std::max(S(300), width_ - S(24)));
-        int h = std::min(S(560), std::max(S(280), height_ - S(24)));
+        int w = std::min(S(560), std::max(S(320), width_ - S(24)));
+        int h = std::min(S(460), std::max(S(260), height_ - S(24)));
         int x = (width_ - w) / 2;
         int y = std::max(S(8), (height_ - h) / 2);
-        settingsPanelR_ = { x, y, w, h };
-        int availableRows = std::max(S(180), h - S(44) - S(52));
-        settingsRowHeight_ = std::max(S(18), std::min(S(32), availableRows / kSettingRows));
-        for (int i = 0; i < kSettingRows; ++i)
-            settingsRowR_[i] = { x + S(12), y + S(44) + i * settingsRowHeight_, w - S(24), settingsRowHeight_ };
-        int fieldX = x + std::max(S(170), w / 2 - S(10));
-        settingsFieldR_[0] = { fieldX, settingsRowR_[1].y + S(3), x + w - S(22) - fieldX, settingsRowR_[1].h - S(6) };
-        settingsFieldR_[1] = { fieldX, settingsRowR_[2].y + S(3), x + w - S(22) - fieldX, settingsRowR_[2].h - S(6) };
-        int footerY = y + h - S(46);
-        settingsClearR_ = { x + S(12), footerY + S(8), S(160), S(30) };
-        settingsDoneR_ = { x + w - S(12) - S(90), footerY + S(8), S(90), S(30) };
+        tabSearchPanelR_ = { x, y, w, h };
+        tabSearchEditR_ = { x + S(14), y + S(44), w - S(28), S(28) };
+        tabSearchListR_ = { x + S(10), y + S(80), w - S(20), std::max(S(40), h - S(80) - S(50)) };
+        tabSearchDoneR_ = { x + w - S(12) - S(80), y + h - S(40), S(80), S(28) };
     }
 
     void computeBookmarksLayout()
@@ -1345,7 +1349,8 @@ private:
         int x = (width_ - w) / 2;
         int y = std::max(S(8), (height_ - h) / 2);
         historyPanelR_ = { x, y, w, h };
-        historyListR_ = { x + S(10), y + S(44), w - S(20), h - S(44) - S(52) };
+        historySearchR_ = { x + S(12), y + S(42), w - S(24), S(28) };
+        historyListR_ = { x + S(10), y + S(78), w - S(20), h - S(78) - S(52) };
         historyClearR_ = { x + S(12), y + h - S(42), S(140), S(30) };
         historyCloseR_ = { x + w - S(12) - S(90), y + h - S(42), S(90), S(30) };
         historyRowHeight_ = S(30);
@@ -1399,10 +1404,16 @@ private:
         return Rect { left, searchR_.y + S(5), std::max(S(10), right - left), std::max(S(10), searchR_.h - S(10)) };
     }
 
-    Rect settingsEditRect(int index) const
+    Rect tabSearchEditRect() const
     {
-        const Rect& field = settingsFieldR_[index];
-        return Rect { field.x + S(7), field.y + S(4), std::max(S(10), field.w - S(14)), std::max(S(10), field.h - S(8)) };
+        return Rect { tabSearchEditR_.x + S(7), tabSearchEditR_.y + S(4), std::max(S(10), tabSearchEditR_.w - S(14)),
+            std::max(S(10), tabSearchEditR_.h - S(8)) };
+    }
+
+    Rect historySearchEditRect() const
+    {
+        return Rect { historySearchR_.x + S(7), historySearchR_.y + S(4), std::max(S(10), historySearchR_.w - S(14)),
+            std::max(S(10), historySearchR_.h - S(8)) };
     }
 
     Rect dialogEditRect() const
@@ -1420,8 +1431,8 @@ private:
         case EditMode::Address: r = addressEditRect(); break;
         case EditMode::Search: r = searchEditRect(); break;
         case EditMode::Find: r = findTextRect(); break;
-        case EditMode::SettingsHomepage: r = settingsEditRect(0); break;
-        case EditMode::SettingsUserAgent: r = settingsEditRect(1); break;
+        case EditMode::TabSearch: r = tabSearchEditRect(); break;
+        case EditMode::HistorySearch: r = historySearchEditRect(); break;
         case EditMode::DialogPrompt: r = dialogEditRect(); break;
         default: return;
         }
@@ -1527,16 +1538,54 @@ private:
                 return 0;
             return DefSubclassProc(hwnd, WM_KEYDOWN, vk, lParam);
         }
-        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent) {
-            if (vk == VK_RETURN || vk == VK_ESCAPE) {
-                commitSettingsField();
-                invalidate();
+        if (editMode_ == EditMode::TabSearch) {
+            if (vk == VK_RETURN) {
+                if (!tabSearchIndices_.empty()) {
+                    int selected = hoverKey_ - HoverTabSearchRowBase;
+                    if (selected < 0 || selected >= static_cast<int>(tabSearchIndices_.size()))
+                        selected = 0;
+                    activateTabSearchResult(selected);
+                }
                 return 0;
             }
-            if (vk == VK_TAB) {
-                bool homepage = editMode_ == EditMode::SettingsHomepage;
-                commitSettingsField();
-                setSettingsField(homepage ? SettingField::UserAgent : SettingField::Homepage);
+            if (vk == VK_ESCAPE) {
+                closeOverlay();
+                return 0;
+            }
+            if (vk == VK_DOWN || vk == VK_UP) {
+                int count = static_cast<int>(tabSearchIndices_.size());
+                if (count > 0) {
+                    int current = hoverKey_ - HoverTabSearchRowBase;
+                    if (current < 0 || current >= count)
+                        current = vk == VK_DOWN ? -1 : count;
+                    int next = vk == VK_DOWN ? current + 1 : current - 1;
+                    next = std::max(0, std::min(count - 1, next));
+                    hoverKey_ = HoverTabSearchRowBase + next;
+                    computeTabSearchLayout();
+                    int visibleRows = std::max(1, tabSearchListR_.h / std::max(1, S(30)));
+                    if (next < tabSearchScroll_)
+                        tabSearchScroll_ = next;
+                    if (next >= tabSearchScroll_ + visibleRows)
+                        tabSearchScroll_ = next - visibleRows + 1;
+                    invalidate();
+                }
+                return 0;
+            }
+            if (tryEditBrowserShortcut(vk))
+                return 0;
+            return DefSubclassProc(hwnd, WM_KEYDOWN, vk, lParam);
+        }
+        if (editMode_ == EditMode::HistorySearch) {
+            if (vk == VK_ESCAPE) {
+                closeOverlay();
+                return 0;
+            }
+            if (vk == VK_DOWN) {
+                handleHistoryScroll(1);
+                return 0;
+            }
+            if (vk == VK_UP) {
+                handleHistoryScroll(-1);
                 return 0;
             }
             if (tryEditBrowserShortcut(vk))
@@ -1619,6 +1668,11 @@ private:
         if (!target.empty() && !isStartPageUrl(target)) {
             AddressInput input = classifyInput(target, shield_.settings.searchEngine);
             target = input.kind == InputKind::StartPage || input.url.empty() ? std::string(kStartPageUrl) : input.url;
+            if (shield_.settings.httpsOnly && !isStartPageUrl(target)) {
+                std::string upgraded = upgradeToHttps(target);
+                if (!upgraded.empty())
+                    target = upgraded;
+            }
         }
         tab->pendingUrl = target.empty() ? std::string(kStartPageUrl) : target;
         tab->url = tab->pendingUrl;
@@ -1781,10 +1835,22 @@ private:
                 return;
             showBanner("Popup blocked: " + url, false, 2500);
         };
-        cb.onNavigationPolicy = [this](const std::string& url, bool, bool) -> bool {
+        cb.onNavigationPolicy = [this, tabId](const std::string& url, bool isMainFrame, bool) -> bool {
             if (util::startsWith(url, "safari-start://")) {
                 handleStartPageLink(url);
                 return false;
+            }
+            if (isMainFrame && shield_.settings.httpsOnly) {
+                std::string upgraded = upgradeToHttps(url);
+                if (!upgraded.empty()) {
+                    scheduleAction("https:" + upgraded);
+                    return false;
+                }
+            }
+            if (isMainFrame) {
+                Tab* tab = findTab(tabId);
+                if (tab && tab->engine)
+                    tab->engine->setDocumentStartScript(scriptForHostCached(hostFromUrl(url)));
             }
             return true;
         };
@@ -1959,8 +2025,10 @@ private:
         std::string target = tab.pendingUrl.empty() ? tab.url : tab.pendingUrl;
         if (target.empty() || isStartPageUrl(target))
             loadStartPage(tab);
-        else
+        else {
+            tab.engine->setDocumentStartScript(scriptForHostCached(hostFromUrl(target)));
             tab.engine->loadUrl(target);
+        }
         return true;
     }
 
@@ -1981,6 +2049,7 @@ private:
                 activateEngine(tab);
             return;
         }
+        tab.engine->setDocumentStartScript("");
         page_scripts::StartPageData data;
         data.privateMode = tab.privateMode;
         data.searchEngine = shield_.settings.searchEngine;
@@ -2010,16 +2079,23 @@ private:
         if (input.kind == InputKind::StartPage)
             return loadStartPage(tab);
         std::string target = input.url.empty() ? text : input.url;
+        if (shield_.settings.httpsOnly) {
+            std::string upgraded = upgradeToHttps(target);
+            if (!upgraded.empty())
+                target = upgraded;
+        }
         tab.pendingUrl = target;
         tab.url = target;
         tab.title = hostFromUrl(target);
         tab.loading = true;
         tab.progress = 0.1;
         hideBanner();
-        if (tab.engine)
+        if (tab.engine) {
+            tab.engine->setDocumentStartScript(scriptForHostCached(hostFromUrl(target)));
             tab.engine->loadUrl(target);
-        else if (isActive(&tab))
+        } else if (isActive(&tab)) {
             activateEngine(tab);
+        }
         if (isActive(&tab))
             updateChrome();
     }
@@ -2059,6 +2135,8 @@ private:
             activateEngine(*tab);
         layout();
         if (tab->engine) {
+            if (!isStartPageUrl(tab->url))
+                tab->engine->setDocumentStartScript(scriptForHostCached(hostFromUrl(tab->url)));
             tab->engine->setBounds(contentR_.x, contentR_.y, contentR_.w, contentR_.h);
             tab->engine->setVisible(true);
             lastBoundsTabId_ = tab->id;
@@ -2139,8 +2217,11 @@ private:
 
     void performAction(const std::string& action)
     {
-        if (action == "settings")
-            openOverlay(Overlay::Settings);
+        if (util::startsWith(action, "https:")) {
+            if (Tab* tab = activeTab())
+                navigateTab(*tab, action.substr(6));
+        } else if (action == "settings")
+            openSettingsWindow();
         else if (action == "history")
             openOverlay(Overlay::History);
         else if (action == "bookmarks")
@@ -2230,8 +2311,6 @@ private:
             return;
         if (overlay_ != Overlay::NoOverlay)
             closeOverlay();
-        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
-            commitSettingsField();
         if (editMode_ != EditMode::None && editMode_ != EditMode::Find)
             hideEdit();
         findVisible_ = true;
@@ -2569,8 +2648,6 @@ private:
     {
         if (closing_ || !hwnd_)
             return false;
-        if (overlay_ == Overlay::Settings)
-            commitSettingsField();
         hideEdit();
         dialog_ = DialogState();
         dialog_.active = true;
@@ -2654,12 +2731,16 @@ private:
             tab->engine->setBlockPopups(shield_.settings.blockPopups);
             tab->engine->setBlockCrossSiteTracking(shield_.settings.blockCrossSiteTracking);
         }
+        addressText_ = currentAddressText();
+        if (hwnd_)
+            invalidate();
     }
 
     void applyRulesToTabs(bool reloadActiveTab)
     {
         if (closing_)
             return;
+        scriptCache_.clear();
         std::string rules = shield_.effectiveRulesJson();
         for (auto& tab : tabs_) {
             if (tab->engine)
@@ -2702,79 +2783,180 @@ private:
 
     void toggleSetting(ToggleSetting which)
     {
-        auto& settings = shield_.settings;
-        switch (which) {
-        case ToggleSetting::JavaScript:
-            settings.enableJavaScript = !settings.enableJavaScript;
-            shield_.saveSettings();
-            applySettingsToTabs();
-            break;
-        case ToggleSetting::Popups:
-            settings.blockPopups = !settings.blockPopups;
-            shield_.saveSettings();
-            applySettingsToTabs();
-            break;
-        case ToggleSetting::Tracking:
-            settings.blockCrossSiteTracking = !settings.blockCrossSiteTracking;
-            shield_.saveSettings();
-            applySettingsToTabs();
-            break;
-        case ToggleSetting::Shield:
-            settings.enableContentBlocker = !settings.enableContentBlocker;
-            shield_.saveSettings();
-            applyRulesToTabs(true);
-            break;
-        case ToggleSetting::RestoreSession:
-            settings.restoreSession = !settings.restoreSession;
-            shield_.saveSettings();
-            break;
-        case ToggleSetting::ClearOnExit:
-            settings.clearOnExit = !settings.clearOnExit;
-            shield_.saveSettings();
-            break;
-        case ToggleSetting::UnloadTabs:
-            settings.sleepBackgroundTabs = !settings.sleepBackgroundTabs;
-            shield_.saveSettings();
-            break;
-        case ToggleSetting::BookmarksBar:
-            settings.bookmarksBarVisible = !settings.bookmarksBarVisible;
-            shield_.saveSettings();
-            if (Tab* tab = activeTab()) {
-                if (isStartPageUrl(tab->url) && tab->engine)
-                    loadStartPage(*tab);
-            }
-            break;
-        }
+        if (which != ToggleSetting::Shield)
+            return;
+        shield_.settings.enableContentBlocker = !shield_.settings.enableContentBlocker;
+        shield_.saveSettings();
+        applyRulesToTabs(true);
         invalidate();
     }
 
-    void commitSettingsField()
+    std::string scriptForHostCached(const std::string& host)
     {
-        if (editMode_ == EditMode::SettingsHomepage) {
-            shield_.settings.homepage = util::trim(readEditText());
-            shield_.saveSettings();
-            hideEdit();
-        } else if (editMode_ == EditMode::SettingsUserAgent) {
-            shield_.settings.userAgent = sanitizeUserAgent(readEditText());
-            shield_.saveSettings();
-            applySettingsToTabs();
-            hideEdit();
-        }
-        settingsField_ = SettingField::NoField;
+        if (host.empty() || !shield_.settings.enableContentBlocker || !shield_.settings.enableCosmeticFiltering)
+            return std::string();
+        std::string key = host + "|" + (shield_.settings.enableContentBlocker ? "1" : "0") + (shield_.settings.enableCosmeticFiltering ? "1" : "0");
+        auto it = scriptCache_.find(key);
+        if (it != scriptCache_.end())
+            return it->second;
+        std::string script = shield_.scriptForHost(host);
+        if (scriptCache_.size() >= 96)
+            scriptCache_.clear();
+        scriptCache_[key] = script;
+        return script;
     }
 
-    void setSettingsField(SettingField field)
+    // HTTPS-Only mode: returns the https:// form of an http:// URL, or an empty string when
+    // the URL is already HTTPS or points to a local address.
+    std::string upgradeToHttps(const std::string& url) const
     {
-        if (settingsField_ == field && (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent))
+        if (url.rfind("http://", 0) != 0)
+            return std::string();
+        std::string host = util::toLower(hostFromUrl(url));
+        bool localSuffix = host.size() > 6 && host.compare(host.size() - 6, 6, ".local") == 0;
+        if (host.empty() || host == "localhost" || host == "::1" || host == "[::1]" || localSuffix
+            || util::startsWith(host, "127.") || util::startsWith(host, "10.") || util::startsWith(host, "192.168."))
+            return std::string();
+        if (util::startsWith(host, "172.")) {
+            int second = std::atoi(host.c_str() + 4);
+            if (second >= 16 && second <= 31)
+                return std::string();
+        }
+        if (host.find('.') == std::string::npos)
+            return std::string();
+        return "https://" + url.substr(7);
+    }
+
+    void unloadBackgroundTabsNow()
+    {
+        bool changed = false;
+        for (auto& tab : tabs_) {
+            if (!tab->engine || isActive(tab.get()) || tab->loading || tab->downloading || tab->id == crashTabId_)
+                continue;
+            suspendTab(*tab);
+            if (tab->suspended)
+                changed = true;
+        }
+        if (changed)
+            invalidate();
+        showBanner(changed ? "Background tabs unloaded." : "No background tabs to unload.", false, 2500);
+    }
+
+    void openSettingsWindow(const std::string& section = std::string())
+    {
+        if (closing_ || !hwnd_)
             return;
-        commitSettingsField();
-        settingsField_ = field;
-        focus_ = Focus::SettingsField;
-        computeSettingsLayout();
-        if (field == SettingField::Homepage)
-            showEdit(EditMode::SettingsHomepage, shield_.settings.homepage, settingsEditRect(0), true);
-        else if (field == SettingField::UserAgent)
-            showEdit(EditMode::SettingsUserAgent, shield_.settings.userAgent, settingsEditRect(1), true);
+        if (!settingsWindow_) {
+            gwb::SettingsWindow::Callbacks cb;
+            cb.onApplySettings = [this]() { applySettingsToTabs(); };
+            cb.onShieldReload = [this]() {
+                shield_.loadRules(true);
+                scriptCache_.clear();
+                applyRulesToTabs(true);
+                if (settingsWindow_)
+                    settingsWindow_->notifyChanged();
+            };
+            cb.onClearHistory = [this]() { clearHistoryNow(); };
+            cb.onUnloadTabs = [this]() { unloadBackgroundTabsNow(); };
+            cb.onUpdateLists = [this]() { updateFilterLists(); };
+            cb.currentHost = [this]() {
+                Tab* tab = activeTab();
+                return tab ? hostFromUrl(tab->url) : std::string();
+            };
+            settingsWindow_ = std::make_unique<gwb::SettingsWindow>(shield_, cb);
+            settingsWindow_->create(hwnd_);
+        }
+        if (overlay_ != Overlay::NoOverlay && overlay_ != Overlay::Dialog)
+            closeOverlay();
+        focus_ = Focus::Web;
+        if (settingsWindow_)
+            settingsWindow_->show(section);
+    }
+
+    void duplicateActiveTab()
+    {
+        Tab* tab = activeTab();
+        if (!tab)
+            return;
+        std::string url = tab->url;
+        bool privateMode = tab->privateMode;
+        if (overlay_ != Overlay::NoOverlay && overlay_ != Overlay::Dialog)
+            closeOverlay();
+        createTab(url, privateMode, true, false);
+        focusWeb();
+    }
+
+    // ---- Tab Search -------------------------------------------------------------------------------
+
+    void refreshTabSearch()
+    {
+        std::string query = editMode_ == EditMode::TabSearch && edit_ ? util::toLower(util::trim(readEditText())) : util::toLower(util::trim(tabSearchQuery_));
+        tabSearchIndices_.clear();
+        tabSearchScroll_ = 0;
+        for (std::size_t i = 0; i < tabs_.size(); ++i) {
+            const Tab& tab = *tabs_[i];
+            std::string haystack = util::toLower(tab.title + " " + tab.url + " " + hostFromUrl(tab.url));
+            if (query.empty() || haystack.find(query) != std::string::npos)
+                tabSearchIndices_.push_back(static_cast<int>(i));
+        }
+        computeTabSearchLayout();
+        invalidate();
+    }
+
+    void openTabSearch()
+    {
+        if (closing_ || overlay_ == Overlay::Dialog)
+            return;
+        hideEdit();
+        if (overlay_ != Overlay::NoOverlay)
+            closeOverlay();
+        if (findVisible_) {
+            if (Tab* tab = activeTab()) {
+                if (tab->engine && !isStartPageUrl(tab->url))
+                    tab->engine->evaluateJavaScript(page_scripts::findClearJs(), nullptr);
+            }
+            resetFindState();
+        }
+        overlay_ = Overlay::TabSearch;
+        focus_ = Focus::TabSearch;
+        tabSearchQuery_.clear();
+        hoverKey_ = HoverNone;
+        setEngineShown(false);
+        layout();
+        computeTabSearchLayout();
+        refreshTabSearch();
+        showEdit(EditMode::TabSearch, "", tabSearchEditRect(), true);
+        invalidate();
+    }
+
+    void activateTabSearchResult(int row)
+    {
+        if (row < 0 || row >= static_cast<int>(tabSearchIndices_.size()))
+            return;
+        int tabIndex = tabSearchIndices_[static_cast<std::size_t>(row)];
+        closeOverlay();
+        selectTab(tabIndex);
+    }
+
+    void afterEditChanged()
+    {
+        if (editMode_ == EditMode::TabSearch)
+            refreshTabSearch();
+        else if (editMode_ == EditMode::HistorySearch)
+            refreshHistoryFromEdit();
+    }
+
+    void refreshHistoryFromEdit()
+    {
+        std::string query = edit_ ? util::toLower(util::trim(readEditText())) : std::string();
+        historyQuery_ = query;
+        historyEntries_.clear();
+        for (const HistoryEntry& entry : historyAll_) {
+            if (query.empty() || util::toLower(entry.title + " " + entry.url).find(query) != std::string::npos)
+                historyEntries_.push_back(entry);
+        }
+        historyScroll_ = 0;
+        computeHistoryLayout();
         invalidate();
     }
 
@@ -2799,8 +2981,6 @@ private:
     {
         if (overlay_ == Overlay::Dialog || closing_)
             return;
-        if (overlay_ == Overlay::Settings)
-            commitSettingsField();
         hideEdit();
         if (findVisible_) {
             if (Tab* tab = activeTab()) {
@@ -2809,9 +2989,13 @@ private:
             }
             resetFindState();
         }
+        bool historySearchFocus = false;
         if (overlay == Overlay::History) {
-            historyEntries_ = history_.recent(200);
+            historyAll_ = history_.recent(200);
+            historyEntries_ = historyAll_;
+            historyQuery_.clear();
             historyScroll_ = 0;
+            historySearchFocus = true;
         } else if (overlay == Overlay::Bookmarks) {
             computeBookmarksLayout();
             bookmarkScroll_ = 0;
@@ -2823,10 +3007,13 @@ private:
         hoverKey_ = HoverNone;
         overlay_ = overlay;
         focus_ = Focus::Web;
-        settingsField_ = SettingField::NoField;
         setEngineShown(false);
         layout();
         SetFocus(hwnd_);
+        if (historySearchFocus) {
+            focus_ = Focus::HistorySearch;
+            showEdit(EditMode::HistorySearch, "", historySearchEditRect(), true);
+        }
         invalidate();
     }
 
@@ -2834,11 +3021,10 @@ private:
     {
         if (overlay_ == Overlay::Dialog)
             return;
-        if (overlay_ == Overlay::Settings)
-            commitSettingsField();
+        if (overlay_ != Overlay::NoOverlay)
+            hideEdit();
         hoverKey_ = HoverNone;
         overlay_ = Overlay::NoOverlay;
-        settingsField_ = SettingField::NoField;
         focusWeb();
     }
 
@@ -2854,12 +3040,9 @@ private:
     {
         if (overlay_ == Overlay::Dialog || closing_)
             return;
-        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
-            commitSettingsField();
         if (editMode_ == EditMode::Find)
             findQuery_ = currentFindText();
         overlay_ = Overlay::NoOverlay;
-        settingsField_ = SettingField::NoField;
         focus_ = Focus::Address;
         Tab* tab = activeTab();
         if (tab && tab->engine) {
@@ -2904,12 +3087,9 @@ private:
     {
         if (overlay_ == Overlay::Dialog || closing_)
             return;
-        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
-            commitSettingsField();
         if (editMode_ == EditMode::Find)
             findQuery_ = currentFindText();
         overlay_ = Overlay::NoOverlay;
-        settingsField_ = SettingField::NoField;
         focus_ = Focus::Search;
         Tab* tab = activeTab();
         if (tab && tab->engine) {
@@ -2954,12 +3134,9 @@ private:
     {
         if (overlay_ == Overlay::Dialog || closing_)
             return;
-        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
-            commitSettingsField();
         if (editMode_ != EditMode::None)
             hideEdit();
         overlay_ = Overlay::NoOverlay;
-        settingsField_ = SettingField::NoField;
         focus_ = Focus::Web;
         addressText_ = currentAddressText();
         layout();
@@ -3299,6 +3476,14 @@ private:
             reopenClosedTab();
             return true;
         }
+        if (matches("Primary+Shift+A")) {
+            openTabSearch();
+            return true;
+        }
+        if (matches("Alt+Shift+D")) {
+            duplicateActiveTab();
+            return true;
+        }
         if (matches("Control+Tab")) {
             cycleTab(1);
             return true;
@@ -3367,7 +3552,7 @@ private:
             return true;
         }
         if (matches("Primary+,")) {
-            openOverlay(Overlay::Settings);
+            openSettingsWindow();
             return true;
         }
         if (matches("Primary+=")) {
@@ -3489,14 +3674,19 @@ private:
             }
             return false;
         }
-        if (overlay_ == Overlay::Settings) {
+        if (overlay_ == Overlay::TabSearch) {
             if (vk == VK_ESCAPE) {
                 closeOverlay();
                 return true;
             }
+            if (vk == VK_RETURN && editMode_ != EditMode::TabSearch) {
+                if (!tabSearchIndices_.empty())
+                    activateTabSearchResult(0);
+                return true;
+            }
             return false;
         }
-        if (focus_ == Focus::Address || focus_ == Focus::Search || focus_ == Focus::Find)
+        if (focus_ == Focus::Address || focus_ == Focus::Search || focus_ == Focus::Find || focus_ == Focus::TabSearch || focus_ == Focus::HistorySearch)
             return false;
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -3537,6 +3727,12 @@ private:
         case MenuReopenTab:
             reopenClosedTab();
             break;
+        case MenuSearchTabs:
+            openTabSearch();
+            break;
+        case MenuDuplicateTab:
+            duplicateActiveTab();
+            break;
         case MenuBookmarks:
             openOverlay(Overlay::Bookmarks);
             break;
@@ -3553,7 +3749,7 @@ private:
             toggleReader();
             break;
         case MenuSettings:
-            openOverlay(Overlay::Settings);
+            openSettingsWindow();
             break;
         case MenuQuit:
             requestClose();
@@ -3595,17 +3791,16 @@ private:
                 return HoverShieldSettings;
             return HoverNone;
         }
-        if (overlay_ == Overlay::Settings) {
-            computeSettingsLayout();
-            if (!settingsPanelR_.contains(x, y))
+        if (overlay_ == Overlay::TabSearch) {
+            computeTabSearchLayout();
+            if (!tabSearchPanelR_.contains(x, y))
                 return HoverNone;
-            if (settingsClearR_.contains(x, y))
-                return HoverSettingsClear;
-            if (settingsDoneR_.contains(x, y))
-                return HoverSettingsDone;
-            for (int i = 0; i < kSettingRows; ++i) {
-                if (settingsRowR_[i].contains(x, y))
-                    return HoverSettingsRowBase + i;
+            if (tabSearchDoneR_.contains(x, y))
+                return HoverTabSearchDone;
+            if (tabSearchListR_.contains(x, y)) {
+                int row = (y - tabSearchListR_.y) / std::max(1, S(30)) + tabSearchScroll_;
+                if (row >= 0 && row < static_cast<int>(tabSearchIndices_.size()))
+                    return HoverTabSearchRowBase + row;
             }
             return HoverNone;
         }
@@ -3793,60 +3988,30 @@ private:
                 closeOverlay();
                 updateFilterLists();
             } else if (shieldSettingsR_.contains(x, y)) {
-                openOverlay(Overlay::Settings);
+                openSettingsWindow("shield");
             }
             return;
         }
-        if (overlay_ == Overlay::Settings) {
-            computeSettingsLayout();
-            if (!settingsPanelR_.contains(x, y)) {
+        if (overlay_ == Overlay::TabSearch) {
+            computeTabSearchLayout();
+            if (!tabSearchPanelR_.contains(x, y)) {
                 closeOverlay();
                 return;
             }
-            if (settingsClearR_.contains(x, y)) {
-                clearHistoryNow();
-                invalidate();
-                return;
-            }
-            if (settingsDoneR_.contains(x, y)) {
+            if (tabSearchDoneR_.contains(x, y)) {
                 closeOverlay();
                 return;
             }
-            if (settingsRowR_[0].contains(x, y)) {
-                int next = (static_cast<int>(shield_.settings.searchEngine) + 1) % 6;
-                shield_.settings.searchEngine = static_cast<SearchEngine>(next);
-                shield_.saveSettings();
-                invalidate();
+            if (tabSearchEditR_.contains(x, y)) {
+                focus_ = Focus::TabSearch;
+                if (editMode_ != EditMode::TabSearch)
+                    showEdit(EditMode::TabSearch, tabSearchQuery_, tabSearchEditRect(), false);
                 return;
             }
-            if (settingsRowR_[1].contains(x, y)) {
-                setSettingsField(SettingField::Homepage);
-                return;
-            }
-            if (settingsRowR_[2].contains(x, y)) {
-                setSettingsField(SettingField::UserAgent);
-                return;
-            }
-            static const ToggleSetting rowToggles[8] = { ToggleSetting::JavaScript, ToggleSetting::Popups, ToggleSetting::Tracking,
-                ToggleSetting::Shield, ToggleSetting::RestoreSession, ToggleSetting::ClearOnExit, ToggleSetting::UnloadTabs,
-                ToggleSetting::BookmarksBar };
-            for (int i = 0; i < 8; ++i) {
-                if (settingsRowR_[3 + i].contains(x, y)) {
-                    toggleSetting(rowToggles[i]);
-                    return;
-                }
-            }
-            if (settingsRowR_[11].contains(x, y)) {
-                static const char* themes[3] = { "light", "sepia", "dark" };
-                int next = 0;
-                for (int i = 0; i < 3; ++i) {
-                    if (shield_.settings.readerTheme == themes[i])
-                        next = (i + 1) % 3;
-                }
-                shield_.settings.readerTheme = themes[next];
-                shield_.saveSettings();
-                invalidate();
-                return;
+            if (tabSearchListR_.contains(x, y)) {
+                int row = (y - tabSearchListR_.y) / std::max(1, S(30)) + tabSearchScroll_;
+                if (row >= 0 && row < static_cast<int>(tabSearchIndices_.size()))
+                    activateTabSearchResult(row);
             }
             return;
         }
@@ -3854,6 +4019,12 @@ private:
             computeHistoryLayout();
             if (!historyPanelR_.contains(x, y)) {
                 closeOverlay();
+                return;
+            }
+            if (historySearchR_.contains(x, y)) {
+                focus_ = Focus::HistorySearch;
+                if (editMode_ != EditMode::HistorySearch)
+                    showEdit(EditMode::HistorySearch, historyQuery_, historySearchEditRect(), false);
                 return;
             }
             if (historyClearR_.contains(x, y)) {
@@ -4429,8 +4600,8 @@ private:
             drawMenuOverlay(g);
         else if (overlay_ == Overlay::Shield)
             drawShieldOverlay(g);
-        else if (overlay_ == Overlay::Settings)
-            drawSettingsOverlay(g);
+        else if (overlay_ == Overlay::TabSearch)
+            drawTabSearchOverlay(g);
         else if (overlay_ == Overlay::History)
             drawHistoryOverlay(g);
         else if (overlay_ == Overlay::Bookmarks)
@@ -4495,65 +4666,65 @@ private:
         drawAquaButton(g, shieldSettingsR_, u8"Shield settings\u2026", false, true, hoverKey_ == HoverShieldSettings);
     }
 
-    void drawSettingsOverlay(Gdiplus::Graphics& g)
+    void drawTabSearchOverlay(Gdiplus::Graphics& g)
     {
-        computeSettingsLayout();
-        drawPanel(g, settingsPanelR_);
-        Rect header { settingsPanelR_.x + S(16), settingsPanelR_.y + S(10), settingsPanelR_.w - S(32), S(26) };
-        drawTextLeft(g, header, "Settings", 16.0, true, kInk, 2);
-
-        static const char* labels[kSettingRows] = { "Search engine", "Homepage", "Custom User-Agent", "Enable JavaScript",
-            "Block pop-ups", "Block cross-site tracking", "GWB Shield", "Restore session on start", "Clear history on exit",
-            "Unload idle tabs", "Bookmarks bar on Start Page", "Reader theme" };
-        const Settings& s = shield_.settings;
-        bool toggles[8] = { s.enableJavaScript, s.blockPopups, s.blockCrossSiteTracking, s.enableContentBlocker, s.restoreSession,
-            s.clearOnExit, s.sleepBackgroundTabs, s.bookmarksBarVisible };
-        for (int i = 0; i < kSettingRows; ++i) {
-            Rect row = settingsRowR_[i];
-            bool rowHover = hoverKey_ == HoverSettingsRowBase + i;
-            if (rowHover)
-                fillRect(g, row, 0xeaf3ff);
-            if (i > 0)
-                fillRect(g, Rect { row.x, row.y, row.w, std::max(1, S(1)) }, 0xdcdcde);
-            drawTextLeft(g, row, labels[i], 12.5, false, kInk, 6);
-            if (i == 0) {
-                std::string value = searchEngineName(s.searchEngine) + "  " + std::string(u8"\u203A");
-                drawTextLeft(g, Rect { row.x + std::max(S(170), settingsPanelR_.w / 2 - S(16)), row.y, row.w, row.h }, value, 12.5, false,
-                    kAccent, 0);
-            } else if (i == 1 || i == 2) {
-                bool editing = (i == 1 && editMode_ == EditMode::SettingsHomepage)
-                    || (i == 2 && editMode_ == EditMode::SettingsUserAgent);
-                Rect field = settingsFieldR_[i - 1];
-                fillGlossRect(g, field, 6, 0xffffff, 0xf4f4f4, editing ? kFocusRing : 0xb5b6b8);
-                if (!editing) {
-                    std::string text;
-                    bool placeholder = false;
-                    if (i == 1) {
-                        text = s.homepage.empty() ? std::string("about:start") : s.homepage;
-                        placeholder = s.homepage.empty();
-                    } else {
-                        text = s.userAgent.empty() ? std::string("(default)") : s.userAgent;
-                        placeholder = s.userAgent.empty();
-                    }
-                    drawTextEllipsized(g, field, text, 12.5, false, false, placeholder ? 0x8a8a8e : kInk, 7);
-                }
-            } else if (i >= 3 && i <= 10) {
-                bool on = toggles[i - 3];
-                Rect pill { row.x + row.w - S(56), row.y + (row.h - S(22)) / 2, S(48), S(22) };
-                if (on)
-                    fillGlossRect(g, pill, 11, 0x5ea2ff, kAccentBottom, 0x123f88);
-                else
-                    fillGlossRect(g, pill, 11, 0xf6f6f6, 0xc9cbcd, 0x8a8b8c);
-                drawTextCentered(g, pill, on ? "ON" : "OFF", 10.5, true, on ? 0xffffff : 0x2b2b2e);
-            } else {
-                std::string theme = s.readerTheme.empty() ? std::string("light") : s.readerTheme;
-                std::string value = theme + "  " + std::string(u8"\u203A");
-                drawTextLeft(g, Rect { row.x + std::max(S(170), settingsPanelR_.w / 2 - S(16)), row.y, row.w, row.h }, value, 12.5, false,
-                    kAccent, 0);
-            }
+        computeTabSearchLayout();
+        drawPanel(g, tabSearchPanelR_);
+        Rect header { tabSearchPanelR_.x + S(16), tabSearchPanelR_.y + S(10), tabSearchPanelR_.w - S(32), S(26) };
+        drawTextLeft(g, header, "Search Tabs", 16.0, true, kInk, 2);
+        fillGlossRect(g, tabSearchEditR_, 5, 0xffffff, 0xf4f4f4,
+            focus_ == Focus::TabSearch && editMode_ == EditMode::TabSearch ? kFocusRing : 0x8a8b8c);
+        if (editMode_ != EditMode::TabSearch) {
+            if (tabSearchQuery_.empty())
+                drawTextEllipsized(g, tabSearchEditR_, "Type to filter open tabs", 12.5, false, false, 0x7a7a7e, 8);
+            else
+                drawTextEllipsized(g, tabSearchEditR_, tabSearchQuery_, 12.5, false, false, kInk, 8);
         }
-        drawAquaButton(g, settingsClearR_, "Clear history now", false, true, hoverKey_ == HoverSettingsClear);
-        drawAquaButton(g, settingsDoneR_, "Done", true, true, hoverKey_ == HoverSettingsDone);
+        if (tabSearchIndices_.empty()) {
+            drawTextLeft(g, Rect { tabSearchListR_.x + S(6), tabSearchListR_.y + S(8), tabSearchListR_.w, S(24) },
+                tabs_.empty() ? "No open tabs." : "No tabs match your search.", 12.5, false, kMuted, 0);
+        } else {
+            Gdiplus::GraphicsState clipState = g.Save();
+            g.SetClip(Gdiplus::Rect(tabSearchListR_.x, tabSearchListR_.y, tabSearchListR_.w, tabSearchListR_.h));
+            int rowH = std::max(1, S(30));
+            int visibleRows = std::max(1, tabSearchListR_.h / rowH);
+            int maxScroll = std::max(0, static_cast<int>(tabSearchIndices_.size()) - visibleRows);
+            tabSearchScroll_ = std::max(0, std::min(maxScroll, tabSearchScroll_));
+            for (int row = 0; row < visibleRows; ++row) {
+                int index = tabSearchScroll_ + row;
+                if (index >= static_cast<int>(tabSearchIndices_.size()))
+                    break;
+                int tabIndex = tabSearchIndices_[static_cast<std::size_t>(index)];
+                if (tabIndex < 0 || tabIndex >= static_cast<int>(tabs_.size()))
+                    continue;
+                const Tab& tab = *tabs_[static_cast<std::size_t>(tabIndex)];
+                Rect rowRect { tabSearchListR_.x, tabSearchListR_.y + row * rowH, tabSearchListR_.w, rowH };
+                if (hoverKey_ == HoverTabSearchRowBase + index)
+                    fillGlossRect(g, rowRect, 5, 0x6fb0ff, 0x2f6fd8, 0x123f88);
+                bool hov = hoverKey_ == HoverTabSearchRowBase + index;
+                std::string title = tab.title.empty() ? hostFromUrl(tab.url) : tab.title;
+                if (title.empty())
+                    title = "New Tab";
+                if (tab.privateMode)
+                    title = "Private " + std::string(u8"\u00B7") + " " + title;
+                if (tabIndex == activeIndex_)
+                    title += "  (current)";
+                std::string detail = tab.suspended ? "(unloaded) " + displayAddress(tab.url, true) : displayAddress(tab.url, true);
+                drawTextEllipsized(g, Rect { rowRect.x + S(4), rowRect.y + S(1), rowRect.w - S(12), S(17) }, title, 12.5, true, false,
+                    hov ? 0xffffff : kInk, 0);
+                drawTextEllipsized(g, Rect { rowRect.x + S(4), rowRect.y + S(15), rowRect.w - S(12), S(14) }, detail, 10.5, false, false,
+                    hov ? 0xeaf3ff : kMuted, 0);
+                fillRect(g, Rect { rowRect.x, rowRect.y + rowRect.h - std::max(1, S(1)), rowRect.w, std::max(1, S(1)) }, 0xdcdcde);
+            }
+            if (maxScroll > 0) {
+                int thumb = std::max(S(20), tabSearchListR_.h * visibleRows / static_cast<int>(tabSearchIndices_.size()));
+                int track = tabSearchListR_.h - thumb;
+                int y = tabSearchListR_.y + (maxScroll > 0 ? track * tabSearchScroll_ / maxScroll : 0);
+                fillRoundedRect(g, Rect { tabSearchListR_.x + tabSearchListR_.w - S(5), y, S(4), thumb }, 2, 0xb9babc);
+            }
+            g.Restore(clipState);
+        }
+        drawAquaButton(g, tabSearchDoneR_, "Done", true, true, hoverKey_ == HoverTabSearchDone);
     }
 
     void drawHistoryOverlay(Gdiplus::Graphics& g)
@@ -4562,8 +4733,19 @@ private:
         drawPanel(g, historyPanelR_);
         Rect header { historyPanelR_.x + S(16), historyPanelR_.y + S(10), historyPanelR_.w - S(32), S(26) };
         drawTextLeft(g, header, "History", 16.0, true, kInk, 2);
-        if (historyEntries_.empty()) {
+        fillGlossRect(g, historySearchR_, 5, 0xffffff, 0xf4f4f4,
+            focus_ == Focus::HistorySearch && editMode_ == EditMode::HistorySearch ? kFocusRing : 0x8a8b8c);
+        if (editMode_ != EditMode::HistorySearch) {
+            if (historyQuery_.empty())
+                drawTextEllipsized(g, historySearchR_, "Search history", 12.5, false, false, 0x7a7a7e, 8);
+            else
+                drawTextEllipsized(g, historySearchR_, historyQuery_, 12.5, false, false, kInk, 8);
+        }
+        if (historyAll_.empty()) {
             drawTextLeft(g, Rect { historyListR_.x + S(6), historyListR_.y + S(8), historyListR_.w, S(24) }, "No history yet.", 13.0, false,
+                kMuted, 0);
+        } else if (historyEntries_.empty()) {
+            drawTextLeft(g, Rect { historyListR_.x + S(6), historyListR_.y + S(8), historyListR_.w, S(24) }, "No history entries match your search.", 13.0, false,
                 kMuted, 0);
         } else {
             Gdiplus::GraphicsState clipState = g.Save();
@@ -4811,19 +4993,25 @@ private:
     Rect shieldGlobalR_;
     Rect shieldUpdateR_;
     Rect shieldSettingsR_;
-    Rect settingsPanelR_;
-    Rect settingsRowR_[kSettingRows];
-    Rect settingsFieldR_[2];
-    Rect settingsClearR_;
-    Rect settingsDoneR_;
-    int settingsRowHeight_ = 34;
+    Rect tabSearchPanelR_;
+    Rect tabSearchListR_;
+    Rect tabSearchEditR_;
+    Rect tabSearchDoneR_;
+    int tabSearchScroll_ = 0;
+    std::vector<int> tabSearchIndices_;
+    std::string tabSearchQuery_;
     Rect historyPanelR_;
     Rect historyListR_;
+    Rect historySearchR_;
     Rect historyClearR_;
     Rect historyCloseR_;
     int historyRowHeight_ = 30;
     int historyScroll_ = 0;
     std::vector<HistoryEntry> historyEntries_;
+    std::vector<HistoryEntry> historyAll_;
+    std::string historyQuery_;
+    std::map<std::string, std::string> scriptCache_;
+    std::unique_ptr<gwb::SettingsWindow> settingsWindow_;
     Rect bookmarksPanelR_;
     Rect bookmarksListR_;
     Rect bookmarksAddR_;
@@ -4864,7 +5052,6 @@ private:
     Overlay overlay_ = Overlay::NoOverlay;
     DialogState dialog_;
     Focus focus_ = Focus::Web;
-    SettingField settingsField_ = SettingField::NoField;
     EditMode editMode_ = EditMode::None;
 };
 

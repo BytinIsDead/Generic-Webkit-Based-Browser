@@ -1,6 +1,7 @@
 #include "shield.h"
 
 #include "browser/json.hpp"
+#include "browser/page_scripts.hpp"
 #include "browser/url.hpp"
 #include "browser/util.hpp"
 
@@ -286,6 +287,14 @@ void WindowsShield::loadRules(bool force)
     std::string bundledDir = paths_.resourcesDir.empty() ? std::string() : util::pathJoin(paths_.resourcesDir, "filters");
     std::vector<std::string> files = discoverFilterLists(paths_.dataDir, {}, bundledDir);
     std::string signature = filterListsSignature(files);
+    const std::string extCachePath = util::pathJoin(paths_.dataDir, "adblock-cache.ext.json");
+    auto reloadExtended = [&]() {
+        std::string extJson;
+        extended_.clear();
+        extendedLoaded_ = false;
+        if (util::readFile(extCachePath, extJson) && extended_.loadJson(extJson))
+            extendedLoaded_ = true;
+    };
     if (!force && signature == adblockSignature_ && !adblockRulesJson_.empty()) {
         combinedKey_.clear();
         return;
@@ -299,6 +308,7 @@ void WindowsShield::loadRules(bool force)
     if (!force && util::readFile(sigPath, cachedSig) && util::trim(cachedSig) == signature
         && util::readFile(cachePath, cachedJson) && cachedJson.size() > 1) {
         adblockRulesJson_ = cachedJson;
+        reloadExtended();
         adblockStats_ = AdblockStats();
         adblockStats_.lists = files.size();
         std::string statsJson;
@@ -306,12 +316,25 @@ void WindowsShield::loadRules(bool force)
             std::string parseError;
             Json stats = Json::parse(statsJson, &parseError);
             if (parseError.empty() && stats.isObject()) {
-                adblockStats_.lines = static_cast<std::size_t>(stats.getInt("lines", 0));
-                adblockStats_.networkRules = static_cast<std::size_t>(stats.getInt("networkRules", 0));
-                adblockStats_.exceptionRules = static_cast<std::size_t>(stats.getInt("exceptionRules", 0));
-                adblockStats_.cosmeticRules = static_cast<std::size_t>(stats.getInt("cosmeticRules", 0));
-                adblockStats_.skipped = static_cast<std::size_t>(stats.getInt("skipped", 0));
-                adblockStats_.truncated = static_cast<std::size_t>(stats.getInt("truncated", 0));
+                auto readStat = [&stats](const char* key) {
+                    return static_cast<std::size_t>(stats.getInt(key, 0));
+                };
+                adblockStats_.lines = readStat("lines");
+                adblockStats_.networkRules = readStat("networkRules");
+                adblockStats_.exceptionRules = readStat("exceptionRules");
+                adblockStats_.cosmeticRules = readStat("cosmeticRules");
+                adblockStats_.skipped = readStat("skipped");
+                adblockStats_.truncated = readStat("truncated");
+                adblockStats_.extendedCssRules = readStat("extendedCssRules");
+                adblockStats_.proceduralRules = readStat("proceduralRules");
+                adblockStats_.styleRules = readStat("styleRules");
+                adblockStats_.htmlRules = readStat("htmlRules");
+                adblockStats_.scriptletRules = readStat("scriptletRules");
+                adblockStats_.cosmeticExceptionRules = readStat("cosmeticExceptionRules");
+                adblockStats_.scriptletExceptionRules = readStat("scriptletExceptionRules");
+                adblockStats_.extendedNetworkRules = readStat("extendedNetworkRules");
+                adblockStats_.hostsRules = readStat("hostsRules");
+                adblockStats_.badfilterRules = readStat("badfilterRules");
             }
         }
         if (adblockStats_.totalRules() == 0) {
@@ -336,8 +359,11 @@ void WindowsShield::loadRules(bool force)
     adblockRulesJson_ = result.rulesJson.empty() ? std::string("[]") : result.rulesJson;
     adblockSignature_ = signature;
     combinedKey_.clear();
+    extended_.clear();
+    extendedLoaded_ = extended_.loadJson(result.extendedJson);
     if (!files.empty()) {
         util::writeFileAtomic(cachePath, adblockRulesJson_);
+        util::writeFileAtomic(extCachePath, result.extendedJson);
         util::writeFileAtomic(sigPath, signature);
         Json stats = Json::object();
         stats["lists"] = static_cast<long long>(adblockStats_.lists);
@@ -347,6 +373,16 @@ void WindowsShield::loadRules(bool force)
         stats["cosmeticRules"] = static_cast<long long>(adblockStats_.cosmeticRules);
         stats["skipped"] = static_cast<long long>(adblockStats_.skipped);
         stats["truncated"] = static_cast<long long>(adblockStats_.truncated);
+        stats["extendedCssRules"] = static_cast<long long>(adblockStats_.extendedCssRules);
+        stats["proceduralRules"] = static_cast<long long>(adblockStats_.proceduralRules);
+        stats["styleRules"] = static_cast<long long>(adblockStats_.styleRules);
+        stats["htmlRules"] = static_cast<long long>(adblockStats_.htmlRules);
+        stats["scriptletRules"] = static_cast<long long>(adblockStats_.scriptletRules);
+        stats["cosmeticExceptionRules"] = static_cast<long long>(adblockStats_.cosmeticExceptionRules);
+        stats["scriptletExceptionRules"] = static_cast<long long>(adblockStats_.scriptletExceptionRules);
+        stats["extendedNetworkRules"] = static_cast<long long>(adblockStats_.extendedNetworkRules);
+        stats["hostsRules"] = static_cast<long long>(adblockStats_.hostsRules);
+        stats["badfilterRules"] = static_cast<long long>(adblockStats_.badfilterRules);
         util::writeFileAtomic(statsPath, stats.dump(-1));
     }
 }
@@ -382,6 +418,25 @@ bool WindowsShield::hostAllowed(const std::string& host) const
     return settings.isBlockerAllowed(host);
 }
 
+std::string WindowsShield::extendedRulesJsonForHost(const std::string& host) const
+{
+    if (!settings.enableContentBlocker || !settings.enableCosmeticFiltering)
+        return std::string();
+    if (host.empty() || !extendedLoaded_ || extended_.empty())
+        return std::string();
+    if (settings.isBlockerAllowed(host))
+        return std::string();
+    std::string json = extended_.rulesJsonForHost(host);
+    if (json == "{\"disabled\":true}" || json == "{}")
+        return std::string();
+    return json;
+}
+
+std::string WindowsShield::scriptForHost(const std::string& host) const
+{
+    return page_scripts::blockerStartJs(extendedRulesJsonForHost(host));
+}
+
 bool WindowsShield::setHostAllowed(const std::string& host, bool allowed)
 {
     if (!settings.setBlockerAllowed(host, allowed))
@@ -396,6 +451,15 @@ std::string WindowsShield::statsSummary() const
     if (!baseLoaded_)
         out += " (not loaded)";
     out += "\nFilter lists: " + std::to_string(adblockStats_.lists) + " (" + std::to_string(adblockStats_.totalRules()) + " rules)";
+    out += "\nNetwork rules: " + std::to_string(adblockStats_.networkRules) + "  Exception rules: " + std::to_string(adblockStats_.exceptionRules)
+        + "  Cosmetic rules: " + std::to_string(adblockStats_.cosmeticRules);
+    out += "\nExtended rules: " + std::to_string(adblockStats_.extendedTotalRules()) + " (CSS " + std::to_string(adblockStats_.extendedCssRules)
+        + ", procedural " + std::to_string(adblockStats_.proceduralRules) + ", style " + std::to_string(adblockStats_.styleRules)
+        + ", HTML " + std::to_string(adblockStats_.htmlRules) + ", scriptlets " + std::to_string(adblockStats_.scriptletRules) + ")";
+    out += "\nCosmetic exceptions: " + std::to_string(adblockStats_.cosmeticExceptionRules + adblockStats_.scriptletExceptionRules)
+        + "  Hosts rules: " + std::to_string(adblockStats_.hostsRules) + "  Badfilter: " + std::to_string(adblockStats_.badfilterRules);
+    out += "\nSkipped: " + std::to_string(adblockStats_.skipped) + "  Truncated: " + std::to_string(adblockStats_.truncated)
+        + "  Unsupported network options: " + std::to_string(adblockStats_.extendedNetworkRules);
     out += "\nAllowlisted sites: " + std::to_string(settings.blockerAllowlist.size());
     return out;
 }

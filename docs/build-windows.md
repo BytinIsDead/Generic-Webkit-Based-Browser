@@ -303,14 +303,23 @@ open, like Safari 2; tabs have rounded top corners, a close box on the left edge
 a site favicon (globe fallback), a bold active title, a gray `z` while unloaded, close on middle
 click, and scroll arrows with mouse-wheel scrolling when many tabs do not fit. A slim Safari-style
 status bar at the bottom shows the hovered link target and the zoom level; click the zoom text to
-reset to 100%. The menu lists New Tab, New Private Tab, Reopen Closed Tab, Bookmarks, Downloads,
-History, Find on Page, Reader, Settings and Quit with their shortcuts.
+reset to 100%. The menu lists New Tab, New Private Tab, Reopen Closed Tab, Search Tabs, Duplicate
+Tab, Bookmarks, Downloads, History, Find on Page, Reader, Settings and Quit with their shortcuts.
+
+Tab Search (`Ctrl+Shift+A` or the menu) opens an overlay with a filter field and a list of open
+tabs; type to filter by title, host or URL, then click a row or press `Enter` for the first match.
+Duplicate Tab (`Alt+Shift+D` or the menu) opens a copy of the active tab. The History overlay has
+a search field at the top (focused when the overlay opens) that filters entries by title and URL
+as you type. HTTPS-Only mode (Privacy settings, `httpsOnly` in `settings.json`) upgrades typed and
+clicked `http://` navigations to `https://` for public host names; local addresses (`localhost`,
+`*.local`, `127.*`, `10.*`, `172.16-31.*`, `192.168.*`) are left unchanged.
 
 Find on Page uses a bar above the page: type in the field and press `Enter` or `F3` for the next
 match, `Shift+Enter` or `Shift+F3` for the previous one, `Aa` toggles match case, the count shows
 `1 of N` or `Not found`, and `Esc` or **Done** closes the bar and clears the highlights. Reader
 mode uses the shared extraction script; the `R` button in the address field (or `Ctrl+Shift+R`,
-or the menu) opens and closes it, and **Reader theme** in Settings cycles light, sepia and dark.
+or the menu) opens and closes it, and the Reader theme and font size in the Settings window set
+light, sepia or dark and 70-200%.
 Bookmarks: the star in the address field (or `Ctrl+D`) adds or removes the current page in the
 bookmarks bar; `Ctrl+Alt+B` or `Ctrl+B` (or the menu) opens the Bookmarks overlay with open and
 remove per row and **Add this page**; the start page shows the bookmarks bar when **Bookmarks bar
@@ -318,6 +327,40 @@ on Start Page** is on. Downloads: records are stored in `downloads.json` and lis
 Downloads overlay (`Ctrl+Shift+J` or the menu) with progress bars, **Open folder**, **Clear list**
 and click-to-show for finished files. `Ctrl+Shift+T` reopens the most recently closed non-private
 tab (up to 20 are remembered for the session).
+
+Settings open in a separate top-level window (its own HWND and GDI+ painting in
+`windows/src/settings_window.cpp`; `Ctrl+,` or the menu opens it) with a sidebar and these
+sections: **General** (search engine, homepage, custom User-Agent, restore session, clear history
+on exit, show full URL, clear history now), **Appearance** (bookmarks bar on Start Page, Reader
+theme, Reader font size, default zoom), **Privacy** (JavaScript, pop-ups, cross-site tracking,
+HTTPS-Only, extended cosmetic filtering), **Shield** with sub-tabs **Filter lists** (stats,
+content blocker and cosmetic toggles, update filter lists, open filters folder), **My filters**
+(multiline editor saving `filters/my-filters.txt`, then Save & Apply recompiles) and **Trusted
+sites** (add, trust current site, remove), **Tabs** (unload idle tabs, unload background tabs
+now), **Downloads** (download folder, open folder), **Shortcuts** (read-only list of the current
+bindings) and **About**. The Shield popup's **Shield settings...** button opens the window on the
+Shield section. Editable fields are native EDIT controls; values save when you press `Enter`,
+leave the field or close the window.
+
+GWB Shield compiles Adblock Plus / uBlock Origin filter lists with the shared compiler and runs
+an extended in-page engine (`resources/js/blocker.js`, injected at document start through
+`setDocumentStartScript`). The native WebKit content blocker gets network blocks and exceptions
+(including `top-document`, `child-document`, `fetch`, `websocket`, `ping`, `other`, `popup`
+resource types, `domain=`/`from=`, first/third-party, `match-case`, `@@` exceptions and
+`@@||site^$document` site allowlist rules) plus simple `css-display-none` rules, capped below
+WebKit's 150,000-rule limit. The extended engine receives only the rules for the current host
+(`ExtendedBlocker::rulesJsonForHost`, cached in the frontend) and handles the rest: procedural
+cosmetic operators (`:has-text`, `:matches-css` and `-before`/`-after`, `:matches-attr`,
+`:matches-path`, `:upward`, `:xpath`, `:nth-ancestor`, `:min-text-length`, `:if`/`:if-not`,
+`:has`, `:remove`, `:style`, `:matches-prop`), style filters (`#$#`, `##selector:style(...)`),
+HTML filters (`##^`), scriptlets (`##+js(...)` and `#%#//scriptlet(...)`) with uBO aliases
+(`nostif`, `aopr`, `acs`, `nowoif`, `rmnt`, `aeld`, `ra`, `rc`, ...), cosmetic exceptions
+(`#@#`), `$elemhide`/`$generichide`/`$specifichide` exceptions, hosts-file lines (`0.0.0.0
+domain`), `$badfilter`, and overflow CSS rules that do not fit the native caps. Network options
+WebKit content blockers cannot express (`redirect=`, `removeparam`, `csp=`, `to=`, `denyallow=`,
+`method=`, regex lines, ...) are counted in Shield stats but never turned into a broader rule.
+The cache stores both JSON files (`adblock-cache.json`, `adblock-cache.ext.json`) keyed by a
+compiler-versioned signature, so the lists recompile once after an update.
 
 Idle background tabs unload: after 2 minutes without being active when the machine has fewer
 than 2 CPU cores or 4 GB of RAM or less (15 minutes otherwise), or after about 10 seconds when
@@ -337,8 +380,9 @@ close tab, `Ctrl+Shift+T` reopen closed tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` next/
 `Ctrl+L` address/search field, `Ctrl+F` Find on Page, `F3` / `Shift+F3` / `Ctrl+G` / `Ctrl+Shift+G`
 find next/previous, `Ctrl+D` add or remove bookmark, `Ctrl+Alt+B` (or `Ctrl+B`) bookmarks,
 `Ctrl+Shift+J` downloads, `Ctrl+H` (or `Ctrl+Y`) history, `Ctrl+Shift+R` Reader, `Ctrl+,` settings,
-`Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom, `Ctrl+R` / `F5` reload, `Ctrl+Alt+R` reload ignoring cache,
-`Alt+Left` / `Alt+Right` back/forward, `F11` maximize or restore.
+`Ctrl+Shift+A` tab search, `Alt+Shift+D` duplicate tab, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom,
+`Ctrl+R` / `F5` reload, `Ctrl+Alt+R` reload ignoring cache, `Alt+Left` / `Alt+Right`
+back/forward, `F11` maximize or restore.
 
 Data is stored under `%LOCALAPPDATA%\GWB` (settings, history, bookmarks, downloads, session,
 filter lists, WebKit data, favicon cache and content-filter cache). The frontend looks for

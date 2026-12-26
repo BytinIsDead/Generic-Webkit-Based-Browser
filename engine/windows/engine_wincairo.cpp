@@ -1111,8 +1111,14 @@ void WinCairoEngine::setDocumentStartScript(const std::string& js)
 
 bool WinCairoEngine::installContentBlocker(const std::string& rulesJson)
 {
-    if (rulesJson.empty() || rulesJson == "[]" || !userContentController_)
+    if (!userContentController_)
         return false;
+    if (rulesJson.empty() || rulesJson == "[]") {
+        WKUserContentControllerRemoveAllUserContentFilters(userContentController_.get());
+        contentFilterPending_ = false;
+        filterInstalled_ = false;
+        return true;
+    }
     std::string base = options_.dataDirectory.empty() ? browser::util::getEnv("TEMP") : options_.dataDirectory;
     if (base.empty())
         base = ".";

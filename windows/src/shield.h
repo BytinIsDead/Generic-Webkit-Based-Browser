@@ -48,6 +48,13 @@ public:
     // exceptions. Returns an empty string when the shield is disabled in settings.
     std::string effectiveRulesJson();
 
+    // Document-start script for host with the extended rules that apply to it (procedural
+    // filters, style/HTML filters, scriptlets). Empty when the shield, cosmetic filtering or
+    // the site allowlist disables it or when there are no rules for this host.
+    std::string scriptForHost(const std::string& host) const;
+    // Raw per-host extended rules JSON (for caching in the frontend).
+    std::string extendedRulesJsonForHost(const std::string& host) const;
+
     bool hostAllowed(const std::string& host) const;
     bool setHostAllowed(const std::string& host, bool allowed);
 
@@ -70,6 +77,8 @@ private:
     std::string baseRulesJson_ = "[]";
     std::string adblockRulesJson_ = "[]";
     std::string adblockSignature_;
+    browser::ExtendedBlocker extended_;
+    bool extendedLoaded_ = false;
     browser::AdblockStats adblockStats_;
     std::size_t baseRuleCount_ = 0;
     bool baseLoaded_ = false;

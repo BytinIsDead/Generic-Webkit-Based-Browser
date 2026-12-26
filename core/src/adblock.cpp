@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <unordered_set>
 
@@ -14,6 +15,8 @@ namespace browser {
 
 namespace {
 
+// Bump when the compiled output changes so cached filter lists are rebuilt.
+constexpr const char* kAdblockCompilerVersion = "gwb-adblock-3";
 constexpr std::size_t kMaxUrlFilterLength = 900;
 constexpr std::size_t kMaxSelectorLength = 1024;
 
@@ -45,27 +48,41 @@ bool isValidDomain(const std::string& domain)
     return hasLabel;
 }
 
-// Escapes regex metacharacters in a literal run. The WebKit URL filter parser supports literals,
-// ".", character classes, groups, "?" "*" "+" quantifiers and "^"/"$" assertions, but no
-// alternation, backreferences or arbitrary repetition counts.
-std::string escapeRegexLiteral(const std::string& text)
+// Domain pattern as written in a filter list: plain domain, or labels containing '*' (uBO
+// entity syntax such as "example.*", or a leading "*."). Stored lowercase.
+bool isValidDomainPattern(const std::string& pattern)
 {
-    static const char* specials = ".+?()[]{}^$|\\";
-    std::string out;
-    out.reserve(text.size() + 8);
-    for (char c : text) {
-        if (std::strchr(specials, c))
-            out.push_back('\\');
-        out.push_back(c);
+    if (pattern.empty() || pattern.size() > 253)
+        return false;
+    if (pattern.front() == '.' || pattern.back() == '.')
+        return false;
+    if (pattern.find("..") != std::string::npos)
+        return false;
+    if (pattern.find('*') == std::string::npos)
+        return isValidDomain(pattern);
+    bool hasLabel = false;
+    bool hasNonWildcard = false;
+    for (char c : pattern) {
+        if (c == '.') {
+            if (!hasLabel)
+                return false;
+            hasLabel = false;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '*'))
+            return false;
+        if (c != '*')
+            hasNonWildcard = true;
+        hasLabel = true;
     }
-    return out;
+    return hasLabel && hasNonWildcard;
 }
 
 // ABP separator (^): any character that is not a letter, digit, "_", "-", "." or "%".
 constexpr const char* kSeparatorRegex = "[^a-zA-Z0-9_.%-]";
 
 // Converts one ABP/uBO network pattern to a WebKit url-filter regex. Returns "" when the pattern
-// is unsupported (regex filters, non-ASCII, empty).
+// is unsupported (regex filters, alternation, non-ASCII, empty).
 std::string convertNetworkPattern(const std::string& rawPattern)
 {
     if (rawPattern.empty())
@@ -137,30 +154,260 @@ bool parseDomainList(const std::string& value, char separator, std::vector<std::
             negative = true;
             part.erase(0, 1);
         }
-        if (part.empty() || part[0] == '*' || part.find('*') != std::string::npos)
-            return false;
         part = util::toLower(part);
-        if (!isValidDomain(part))
+        if (part.rfind("*.", 0) == 0)
+            part.erase(0, 2);
+        while (!part.empty() && part.back() == '.')
+            part.pop_back();
+        if (!isValidDomainPattern(part))
             return false;
-        std::string webkitDomain = "*" + part;
         std::vector<std::string>& target = negative ? exclude : include;
-        if (std::find(target.begin(), target.end(), webkitDomain) == target.end())
-            target.push_back(webkitDomain);
+        if (std::find(target.begin(), target.end(), part) == target.end())
+            target.push_back(part);
     }
     return true;
 }
 
+bool domainsArePlain(const std::vector<std::string>& domains)
+{
+    for (const auto& d : domains) {
+        if (d.find('*') != std::string::npos || !isValidDomain(d))
+            return false;
+    }
+    return true;
+}
+
+std::string webkitDomain(const std::string& domain)
+{
+    return "*" + domain;
+}
+
+bool domainCovers(const std::string& entry, const std::string& host)
+{
+    if (entry.empty() || host.size() < entry.size())
+        return false;
+    if (host == entry)
+        return true;
+    return host.size() > entry.size() && host.compare(host.size() - entry.size(), entry.size(), entry) == 0
+        && host[host.size() - entry.size() - 1] == '.';
+}
+
+bool addUniqueString(std::vector<std::string>& list, const std::string& value)
+{
+    if (std::find(list.begin(), list.end(), value) != list.end())
+        return false;
+    list.push_back(value);
+    return true;
+}
+
+// Returns the host of a pure host-anchored pattern ("||example.com^", "||example.com").
+std::string pureHostFromPattern(const std::string& pattern)
+{
+    if (pattern.rfind("||", 0) != 0)
+        return std::string();
+    std::string host = pattern.substr(2);
+    if (!host.empty() && (host.back() == '^' || host.back() == '|'))
+        host.pop_back();
+    if (host.empty() || host.find_first_of("/?*:${}[]\\") != std::string::npos)
+        return std::string();
+    host = util::toLower(host);
+    return isValidDomain(host) ? host : std::string();
+}
+
+// ---- scriptlet parsing -----------------------------------------------------------------------
+
+std::string canonicalScriptletName(const std::string& rawName)
+{
+    std::string name = util::toLower(util::trim(rawName));
+    if (name.rfind("ubo-", 0) == 0)
+        name.erase(0, 4);
+    if (name.size() > 3 && name.compare(name.size() - 3, 3, ".js") == 0)
+        name.resize(name.size() - 3);
+    static const std::pair<const char*, const char*> aliases[] = {
+        { "set", "set-constant" },
+        { "set-constant", "set-constant" },
+        { "aopr", "abort-on-property-read" },
+        { "abort-on-property-read", "abort-on-property-read" },
+        { "aopw", "abort-on-property-write" },
+        { "abort-on-property-write", "abort-on-property-write" },
+        { "acs", "abort-current-script" },
+        { "acis", "abort-current-script" },
+        { "abort-current-script", "abort-current-script" },
+        { "abort-current-inline-script", "abort-current-script" },
+        { "set-local-storage-item", "set-local-storage-item" },
+        { "set-session-storage-item", "set-session-storage-item" },
+        { "remove-cookie", "remove-cookie" },
+        { "cookie-remover", "remove-cookie" },
+        { "set-cookie", "set-cookie" },
+        { "json-prune", "json-prune" },
+        { "json-prune-fetch-response", "json-prune-fetch-response" },
+        { "no-fetch-if", "prevent-fetch" },
+        { "prevent-fetch", "prevent-fetch" },
+        { "no-xhr-if", "prevent-xhr" },
+        { "prevent-xhr", "prevent-xhr" },
+        { "nostif", "prevent-setTimeout" },
+        { "no-setTimeout-if", "prevent-setTimeout" },
+        { "setTimeout-defuser", "prevent-setTimeout" },
+        { "prevent-setTimeout", "prevent-setTimeout" },
+        { "nosiif", "prevent-setInterval" },
+        { "no-setInterval-if", "prevent-setInterval" },
+        { "setInterval-defuser", "prevent-setInterval" },
+        { "prevent-setInterval", "prevent-setInterval" },
+        { "nano-stb", "adjust-setTimeout" },
+        { "nano-setTimeout-booster", "adjust-setTimeout" },
+        { "adjust-setTimeout", "adjust-setTimeout" },
+        { "nano-sib", "adjust-setInterval" },
+        { "nano-setInterval-booster", "adjust-setInterval" },
+        { "adjust-setInterval", "adjust-setInterval" },
+        { "norafif", "prevent-requestAnimationFrame" },
+        { "no-requestAnimationFrame-if", "prevent-requestAnimationFrame" },
+        { "prevent-requestAnimationFrame", "prevent-requestAnimationFrame" },
+        { "aeld", "prevent-addEventListener" },
+        { "addEventListener-defuser", "prevent-addEventListener" },
+        { "prevent-addEventListener", "prevent-addEventListener" },
+        { "nowoif", "prevent-window-open" },
+        { "no-window-open-if", "prevent-window-open" },
+        { "window.open-defuser", "prevent-window-open" },
+        { "prevent-window-open", "prevent-window-open" },
+        { "noeval-if", "prevent-eval-if" },
+        { "prevent-eval-if", "prevent-eval-if" },
+        { "noeval", "noeval" },
+        { "nowebrtc", "nowebrtc" },
+        { "ra", "remove-attr" },
+        { "remove-attr", "remove-attr" },
+        { "rc", "remove-class" },
+        { "remove-class", "remove-class" },
+        { "set-attr", "set-attr" },
+        { "rmnt", "remove-node-text" },
+        { "remove-node-text", "remove-node-text" },
+        { "rpnt", "replace-node-text" },
+        { "replace-node-text", "replace-node-text" },
+        { "disable-newtab-links", "disable-newtab-links" },
+    };
+    for (const auto& alias : aliases) {
+        if (name == alias.first)
+            return alias.second;
+    }
+    return std::string();
+}
+
+std::string unquoteScriptletArg(const std::string& raw)
+{
+    std::string value = util::trim(raw);
+    if (value.size() >= 2) {
+        char quote = value.front();
+        if ((quote == '\'' || quote == '"') && value.back() == quote) {
+            std::string inner = value.substr(1, value.size() - 2);
+            std::string out;
+            out.reserve(inner.size());
+            for (std::size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '\\' && i + 1 < inner.size()) {
+                    out.push_back(inner[++i]);
+                } else {
+                    out.push_back(inner[i]);
+                }
+            }
+            return out;
+        }
+    }
+    return value;
+}
+
+// Splits scriptlet arguments on commas that are outside quotes and /regex/ literals. Empty
+// tokens are kept because uBO uses them as placeholders ("##+js(nostif, , 101-250)").
+bool splitScriptletArgs(const std::string& text, std::vector<std::string>& out)
+{
+    out.clear();
+    std::string current;
+    char quote = 0;
+    bool regex = false;
+    bool regexClosed = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (quote) {
+            current.push_back(c);
+            if (c == '\\' && i + 1 < text.size())
+                current.push_back(text[++i]);
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (regex) {
+            current.push_back(c);
+            if (c == '\\' && i + 1 < text.size()) {
+                current.push_back(text[++i]);
+            } else if (c == '/') {
+                regex = false;
+                regexClosed = true;
+            }
+            continue;
+        }
+        if (c == ',') {
+            out.push_back(unquoteScriptletArg(current));
+            current.clear();
+            regexClosed = false;
+            continue;
+        }
+        if ((c == '\'' || c == '"') && util::trim(current).empty()) {
+            quote = c;
+            current.push_back(c);
+            continue;
+        }
+        if (c == '/' && util::trim(current).empty()) {
+            regex = true;
+            regexClosed = false;
+            current.push_back(c);
+            continue;
+        }
+        if (regexClosed && std::isalpha(static_cast<unsigned char>(c))) {
+            current.push_back(c); // regex flags
+            continue;
+        }
+        if (regexClosed && c != ' ' && c != ',') {
+            // Not a regex after all (for example a path "/ads/"). Keep parsing normally.
+            regexClosed = false;
+        }
+        current.push_back(c);
+    }
+    if (!util::trim(current).empty() || !out.empty())
+        out.push_back(unquoteScriptletArg(current));
+    if (out.empty() && !util::trim(text).empty())
+        return false;
+    return true;
+}
+
+std::string scriptletKey(const std::string& name, const std::vector<std::string>& args)
+{
+    std::string key = name;
+    for (const auto& arg : args) {
+        key += '\x1f';
+        key += arg;
+    }
+    return key;
+}
+
+// ---- network options -------------------------------------------------------------------------
+
 struct NetworkOptions {
-    std::vector<std::string> includeDomains;
+    std::vector<std::string> includeDomains; // lowercased patterns from domain=/from=
     std::vector<std::string> excludeDomains;
-    std::vector<std::string> resourceTypes;
+    std::vector<std::string> positiveTypes; // WebKit resource-type names
+    std::vector<std::string> negativeTypes;
     std::vector<std::string> loadTypes;
     bool important = false;
+    bool matchCase = false;
+    bool badfilter = false;
+    bool elemHide = false;
+    bool genericHide = false;
+    bool specificHide = false;
+    bool genericBlock = false;
+    bool hasDocumentType = false;
+    bool nativeUnsupported = false;
 };
 
-bool addResourceType(const std::string& name, std::vector<std::string>& types)
+bool mapResourceType(const std::string& name, std::vector<std::string>& types)
 {
-    std::string type;
+    const char* type = nullptr;
     if (name == "script")
         type = "script";
     else if (name == "image" || name == "imageset")
@@ -171,70 +418,469 @@ bool addResourceType(const std::string& name, std::vector<std::string>& types)
         type = "font";
     else if (name == "media")
         type = "media";
-    else if (name == "xmlhttprequest" || name == "xhr" || name == "websocket" || name == "other" || name == "ping" || name == "beacon" || name == "object" || name == "object-subrequest")
-        type = "raw";
-    else if (name == "subdocument" || name == "frame" || name == "document" || name == "doc")
-        type = "document";
+    else if (name == "object" || name == "object-subrequest")
+        type = "other";
+    else if (name == "xmlhttprequest" || name == "xhr")
+        type = "fetch";
+    else if (name == "websocket")
+        type = "websocket";
+    else if (name == "ping" || name == "beacon")
+        type = "ping";
+    else if (name == "other")
+        type = "other";
+    else if (name == "subdocument" || name == "frame")
+        type = "child-document";
+    else if (name == "document" || name == "doc")
+        type = "top-document";
+    else if (name == "popup" || name == "popunder")
+        type = "popup";
     else
         return false;
-    if (std::find(types.begin(), types.end(), type) == types.end())
+    if (std::find(types.begin(), types.end(), std::string(type)) == types.end())
         types.push_back(type);
     return true;
 }
 
 bool parseNetworkOptions(const std::string& optionsText, NetworkOptions& options)
 {
+    if (optionsText.empty())
+        return true;
     for (const std::string& raw : util::split(optionsText, ',')) {
         std::string opt = util::trim(raw);
         if (opt.empty())
-            return false;
+            continue;
         std::string lower = util::toLower(opt);
-        if (lower.rfind("domain=", 0) == 0 || lower.rfind("from=", 0) == 0) {
-            std::size_t eq = lower.find('=');
-            std::string value = util::toLower(opt.substr(eq + 1));
-            if (!parseDomainList(value, '|', options.includeDomains, options.excludeDomains))
+        std::string name = lower;
+        std::string value;
+        std::size_t eq = lower.find('=');
+        if (eq != std::string::npos) {
+            name = lower.substr(0, eq);
+            value = opt.substr(eq + 1);
+        }
+        if (name == "domain" || name == "from") {
+            if (!parseDomainList(util::toLower(value), '|', options.includeDomains, options.excludeDomains))
                 return false;
             continue;
         }
+        if (name == "to" || name == "denyallow") {
+            options.nativeUnsupported = true;
+            continue;
+        }
+        if (name == "redirect" || name == "redirect-rule" || name == "rewrite" || name == "csp" || name == "removeparam"
+            || name == "removeheader" || name == "permissions" || name == "urlskip" || name == "header" || name == "replace") {
+            options.nativeUnsupported = true;
+            continue;
+        }
+        if (name == "method" && eq != std::string::npos) {
+            options.nativeUnsupported = true;
+            continue;
+        }
+        if (lower == "empty" || lower == "mp4" || lower == "ipaddress" || lower == "strict1p" || lower == "strict-first-party"
+            || lower == "strict3p" || lower == "strict-third-party" || lower == "cname" || lower == "webrtc"
+            || lower == "inline-script" || lower == "inline-font") {
+            options.nativeUnsupported = true;
+            continue;
+        }
         if (lower == "third-party" || lower == "3p") {
-            if (std::find(options.loadTypes.begin(), options.loadTypes.end(), std::string("third-party")) == options.loadTypes.end())
-                options.loadTypes.push_back("third-party");
+            addUniqueString(options.loadTypes, "third-party");
             continue;
         }
         if (lower == "first-party" || lower == "1p" || lower == "~third-party") {
-            if (std::find(options.loadTypes.begin(), options.loadTypes.end(), std::string("first-party")) == options.loadTypes.end())
-                options.loadTypes.push_back("first-party");
+            addUniqueString(options.loadTypes, "first-party");
+            continue;
+        }
+        if (lower == "~first-party") {
+            addUniqueString(options.loadTypes, "third-party");
             continue;
         }
         if (lower == "important") {
             options.important = true;
             continue;
         }
+        if (lower == "match-case") {
+            options.matchCase = true;
+            continue;
+        }
+        if (lower == "badfilter") {
+            options.badfilter = true;
+            continue;
+        }
+        if (lower == "elemhide" || lower == "ehide") {
+            options.elemHide = true;
+            continue;
+        }
+        if (lower == "generichide" || lower == "ghide") {
+            options.genericHide = true;
+            continue;
+        }
+        if (lower == "specifichide" || lower == "shide") {
+            options.specificHide = true;
+            continue;
+        }
+        if (lower == "genericblock") {
+            options.genericBlock = true;
+            continue;
+        }
         if (lower == "all") {
             continue; // no resource-type restriction
         }
-        if (!lower.empty() && lower[0] == '~')
-            return false; // negated resource types / load types cannot be expressed safely
-        // Known-positive resource types.
-        std::vector<std::string> probe;
-        if (addResourceType(lower, probe)) {
-            for (const auto& t : probe) {
-                if (std::find(options.resourceTypes.begin(), options.resourceTypes.end(), t) == options.resourceTypes.end())
-                    options.resourceTypes.push_back(t);
-            }
-            continue;
+        bool negative = false;
+        std::string typeName = lower;
+        if (!typeName.empty() && typeName[0] == '~') {
+            negative = true;
+            typeName.erase(0, 1);
         }
-        // Everything else (redirect, csp, removeparam, popup, match-case, badfilter, generichide,
-        // elemhide, ...) is skipped so the blocking rule never gets broader than intended.
+        std::vector<std::string> mapped;
+        if (!mapResourceType(typeName, mapped))
+            return false; // unknown option: skip the rule instead of making it broader
+        if (typeName == "document" || typeName == "doc")
+            options.hasDocumentType = !negative;
+        for (const auto& t : mapped) {
+            if (negative)
+                addUniqueString(options.negativeTypes, t);
+            else
+                addUniqueString(options.positiveTypes, t);
+        }
+    }
+    if (options.loadTypes.size() > 1)
+        options.loadTypes.clear(); // both first-party and third-party = any
+    return true;
+}
+
+std::string canonicalNetworkKey(bool exception, const std::string& pattern, const std::string& optionsText)
+{
+    std::vector<std::string> parts;
+    for (const std::string& raw : util::split(optionsText, ',')) {
+        std::string opt = util::toLower(util::trim(raw));
+        if (opt.empty() || opt == "badfilter")
+            continue;
+        parts.push_back(opt);
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string key = exception ? "@@" : "";
+    key += pattern;
+    key += "$";
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i)
+            key += ',';
+        key += parts[i];
+    }
+    return key;
+}
+
+// ---- cosmetic filter parsing -----------------------------------------------------------------
+
+enum class CosmeticKind { Css, Procedural, Style, Html, Scriptlet };
+
+struct CosmeticEntry {
+    bool exception = false;
+    CosmeticKind kind = CosmeticKind::Css;
+    std::vector<std::string> include;
+    std::vector<std::string> exclude;
+    std::string raw;      // selector text as written (after the marker); used by #@# exceptions
+    std::string selector; // CSS selector / procedural selector / HTML selector (no leading ^)
+    std::string css;      // style declarations for style filters
+    std::string scriptlet; // canonical scriptlet name
+    std::vector<std::string> args;
+
+    bool generic() const { return include.empty(); }
+};
+
+bool hasProceduralToken(const std::string& selector)
+{
+    static const char* tokens[] = {
+        ":has-text(", ":matches-css(", ":matches-css-before(", ":matches-css-after(", ":matches-attr(",
+        ":matches-path(", ":matches-prop(", ":matches-media(", ":upward(", ":xpath(", ":nth-ancestor(",
+        ":min-text-length(", ":watch-attr(", ":remove(", ":others(", ":if(", ":if-not(", ":spath(",
+        ":shadow(", ":remove-attr(", ":remove-class(", ":-abp-", ":contains("
+    };
+    for (const char* token : tokens) {
+        if (selector.find(token) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+bool selectorHasBraces(const std::string& selector)
+{
+    return selector.find('{') != std::string::npos || selector.find('}') != std::string::npos
+        || selector.find('\n') != std::string::npos || selector.find('\r') != std::string::npos;
+}
+
+std::string translateAbpSelector(const std::string& selector)
+{
+    std::string out = selector;
+    auto replaceAll = [&out](const std::string& from, const std::string& to) {
+        std::size_t pos = 0;
+        while ((pos = out.find(from, pos)) != std::string::npos) {
+            out.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replaceAll(":-abp-has(", ":has(");
+    replaceAll(":-abp-contains(", ":has-text(");
+    replaceAll(":-abp-properties(", ":matches-css(");
+    return out;
+}
+
+bool findCosmeticMarker(const std::string& line, std::size_t& markerPos, std::string& marker)
+{
+    static const char* markers[] = { "##+js(", "#@#+js(", "#@?#", "#@$#", "#@%#", "##^", "#@#", "#?#", "#$#", "#%#", "##" };
+    bool found = false;
+    std::size_t bestPos = std::string::npos;
+    std::string best;
+    for (const char* candidate : markers) {
+        std::size_t pos = line.find(candidate);
+        if (pos == std::string::npos)
+            continue;
+        if (!found || pos < bestPos || (pos == bestPos && std::strlen(candidate) > best.size())) {
+            found = true;
+            bestPos = pos;
+            best = candidate;
+        }
+    }
+    if (!found)
         return false;
+    markerPos = bestPos;
+    marker = best;
+    return true;
+}
+
+// Returns false when the line is not a cosmetic filter. Sets unsupported when a marker was found
+// but the filter cannot be used (skipped is counted by the caller).
+bool parseCosmeticLine(const std::string& line, std::size_t markerPos, const std::string& marker, CosmeticEntry& entry, bool& unsupported)
+{
+    unsupported = false;
+    std::string domainPart = util::toLower(util::trim(line.substr(0, markerPos)));
+    std::string rest = line.substr(markerPos + marker.size());
+    bool exception = marker.rfind("#@", 0) == 0;
+
+    auto parseDomains = [&entry, &domainPart]() -> bool {
+        if (domainPart.empty())
+            return true;
+        return parseDomainList(domainPart, ',', entry.include, entry.exclude);
+    };
+
+    if (marker == "##+js(" || marker == "#@#+js(") {
+        std::string argsText = util::trim(rest);
+        if (!argsText.empty() && argsText.back() == ')')
+            argsText.pop_back();
+        std::vector<std::string> tokens;
+        if (!splitScriptletArgs(argsText, tokens) || tokens.empty()) {
+            unsupported = true;
+            return true;
+        }
+        std::string canonical = canonicalScriptletName(tokens[0]);
+        if (canonical.empty()) {
+            unsupported = true; // unknown, trusted-* or unsupported scriptlet
+            return true;
+        }
+        entry.exception = exception;
+        entry.kind = CosmeticKind::Scriptlet;
+        entry.scriptlet = canonical;
+        entry.args.assign(tokens.begin() + 1, tokens.end());
+        entry.raw = util::trim(rest);
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        if (!exception && entry.include.empty()) {
+            unsupported = true; // uBO ignores generic scriptlet filters
+            return true;
+        }
+        return true;
+    }
+
+    if (marker == "#%#" || marker == "#@%#") {
+        std::string content = util::trim(rest);
+        const std::string prefix = "//scriptlet(";
+        if (content.empty() || content.rfind(prefix, 0) != 0 || content.back() != ')') {
+            unsupported = true;
+            return true;
+        }
+        std::string argsText = content.substr(prefix.size(), content.size() - prefix.size() - 1);
+        std::vector<std::string> tokens;
+        if (!splitScriptletArgs(argsText, tokens) || tokens.empty()) {
+            unsupported = true;
+            return true;
+        }
+        std::string canonical = canonicalScriptletName(tokens[0]);
+        if (canonical.empty()) {
+            unsupported = true;
+            return true;
+        }
+        entry.exception = exception;
+        entry.kind = CosmeticKind::Scriptlet;
+        entry.scriptlet = canonical;
+        entry.args.assign(tokens.begin() + 1, tokens.end());
+        entry.raw = content;
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        if (!exception && entry.include.empty()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+
+    if (marker == "##^" || (marker == "#@#" && !rest.empty() && rest[0] == '^')) {
+        std::string selector = util::trim(marker == "##^" ? rest : rest.substr(1));
+        if (selector.empty() || selector.size() > kMaxSelectorLength || selector == "#" || selectorHasBraces(selector)) {
+            unsupported = true;
+            return true;
+        }
+        entry.exception = exception;
+        entry.kind = CosmeticKind::Html;
+        entry.selector = selector;
+        entry.raw = "^" + selector;
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+
+    if (marker == "#?#" || marker == "#@?#") {
+        std::string raw = util::trim(rest);
+        if (raw.empty() || raw.size() > kMaxSelectorLength || raw == "#" || selectorHasBraces(raw)) {
+            unsupported = true;
+            return true;
+        }
+        std::string selector = translateAbpSelector(raw);
+        if (selector.find(":-abp-") != std::string::npos) {
+            unsupported = true;
+            return true;
+        }
+        entry.exception = exception;
+        entry.raw = raw;
+        if (hasProceduralToken(selector)) {
+            entry.kind = CosmeticKind::Procedural;
+            entry.selector = selector;
+        } else {
+            entry.kind = CosmeticKind::Css;
+            entry.selector = selector;
+        }
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+
+    if (marker == "#$#" || marker == "#@$#") {
+        std::string raw = util::trim(rest);
+        entry.exception = exception;
+        entry.raw = raw;
+        if (raw.empty() || raw.size() > kMaxSelectorLength) {
+            unsupported = true;
+            return true;
+        }
+        if (exception) {
+            entry.kind = CosmeticKind::Css;
+            entry.selector = raw;
+            if (!parseDomains()) {
+                unsupported = true;
+                return true;
+            }
+            return true;
+        }
+        std::size_t brace = raw.find('{');
+        if (brace == std::string::npos || raw.back() != '}') {
+            unsupported = true;
+            return true;
+        }
+        std::string selector = util::trim(raw.substr(0, brace));
+        std::string css = util::trim(raw.substr(brace + 1, raw.size() - brace - 2));
+        if (selector.empty() || selector == "#" || css.empty() || css.find('{') != std::string::npos || css.find('}') != std::string::npos) {
+            unsupported = true;
+            return true;
+        }
+        if (hasProceduralToken(selector)) {
+            entry.kind = CosmeticKind::Procedural;
+            entry.selector = selector + ":style(" + css + ")";
+        } else {
+            entry.kind = CosmeticKind::Style;
+            entry.selector = selector;
+            entry.css = css;
+        }
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+
+    // "##" and "#@#"
+    std::string raw = util::trim(rest);
+    if (raw.empty() || raw.size() > kMaxSelectorLength || raw == "#") {
+        unsupported = true;
+        return true;
+    }
+    entry.exception = exception;
+    entry.raw = raw;
+
+    // :style(...) pseudo-operator (style filter written as a cosmetic filter).
+    std::size_t stylePos = raw.rfind(":style(");
+    if (!exception && stylePos != std::string::npos && raw.back() == ')') {
+        std::string base = util::trim(raw.substr(0, stylePos));
+        std::string css = util::trim(raw.substr(stylePos + 7, raw.size() - stylePos - 8));
+        if (base.empty() || base == "#" || css.empty() || selectorHasBraces(base) || css.find('{') != std::string::npos
+            || css.find('}') != std::string::npos) {
+            unsupported = true;
+            return true;
+        }
+        if (hasProceduralToken(base)) {
+            entry.kind = CosmeticKind::Procedural;
+            entry.selector = raw;
+        } else {
+            entry.kind = CosmeticKind::Style;
+            entry.selector = base;
+            entry.css = css;
+        }
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+
+    if (selectorHasBraces(raw) || raw[0] == '+' || raw[0] == '^') {
+        unsupported = true;
+        return true;
+    }
+    if (exception) {
+        // Cosmetic exception (#@#selector): disables matching cosmetic rules on its domains.
+        entry.kind = CosmeticKind::Css;
+        entry.selector = raw;
+        if (!parseDomains()) {
+            unsupported = true;
+            return true;
+        }
+        return true;
+    }
+    if (hasProceduralToken(raw)) {
+        entry.kind = CosmeticKind::Procedural;
+        entry.selector = raw;
+    } else {
+        entry.kind = CosmeticKind::Css;
+        entry.selector = raw;
+    }
+    if (!parseDomains()) {
+        unsupported = true;
+        return true;
     }
     return true;
 }
+
+// ---- native content-blocker accumulation -----------------------------------------------------
 
 struct CompiledRule {
     std::string action; // block | ignore-previous-rules | css-display-none
     std::string selector;
     std::string urlFilter;
+    bool urlFilterCaseSensitive = false;
     std::vector<std::string> ifDomains;
     std::vector<std::string> unlessDomains;
     std::vector<std::string> resourceTypes;
@@ -247,7 +893,7 @@ struct CompiledRule {
         out += selector;
         out += '\x1f';
         out += urlFilter;
-        out += '\x1f';
+        out += urlFilterCaseSensitive ? "\x1f" "C" : "\x1f" "I";
         for (const auto& d : ifDomains) {
             out += d;
             out += ',';
@@ -271,54 +917,25 @@ struct CompiledRule {
     }
 };
 
-bool isCosmeticLine(const std::string& line, std::size_t& markerPos, std::string& kind)
-{
-    static const char* markers[] = { "#@#", "#?#", "#@?#", "#$#", "#@$#", "#%#", "#@%#", "##" };
-    for (const char* marker : markers) {
-        std::size_t pos = line.find(marker);
-        if (pos != std::string::npos) {
-            markerPos = pos;
-            kind = marker;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool selectorIsUnsupported(const std::string& selector)
-{
-    if (selector.empty() || selector.size() > kMaxSelectorLength || selector == "#")
-        return true;
-    if (selector[0] == '^' || selector[0] == '+')
-        return true; // uBO HTML filters and scriptlet syntax
-    if (selector.find('{') != std::string::npos || selector.find('}') != std::string::npos)
-        return true;
-    static const char* unsupported[] = {
-        "+js(", ":has-text(", ":xpath(", ":upward(", ":remove(", ":style(", ":matches-", ":nth-ancestor(",
-        ":min-text-length(", ":watch-attr(", ":others(", ":if(", ":if-not(", ":spath(", ":shadow(",
-        ":contains(", ":properties(", ":append(", ":prepend(", ":matches-attr(", ":matches-path(",
-        ":matches-prop(", ":matches-media(", ":matches-css(", ":matches-css-before(", ":matches-css-after("
-    };
-    for (const char* token : unsupported) {
-        if (selector.find(token) != std::string::npos)
-            return true;
-    }
-    return false;
-}
-
 struct Accumulator {
     std::vector<CompiledRule> blocks;      // host-anchored (||host...) rules, kept first
     std::vector<CompiledRule> blocksOther; // path / keyword rules, fill the remaining cap
     std::vector<CompiledRule> cosmetics;
     std::vector<CompiledRule> genericCosmetics;
     std::vector<CompiledRule> exceptions;
+    // $important block rules must come after ignore-previous-rules exceptions to win in WebKit.
+    std::vector<CompiledRule> importantBlocks;
+    std::vector<CompiledRule> importantExceptions;
     std::unordered_set<std::string> seen;
     AdblockStats stats;
+    bool lastAddTruncated = false;
 
     bool addUnique(CompiledRule rule, std::vector<CompiledRule>& target, std::size_t cap)
     {
+        lastAddTruncated = false;
         if (target.size() >= cap) {
             ++stats.truncated;
+            lastAddTruncated = true;
             return false;
         }
         if (!seen.insert(rule.key()).second) {
@@ -328,166 +945,28 @@ struct Accumulator {
         target.push_back(std::move(rule));
         return true;
     }
-
-    std::size_t networkCount() const { return blocks.size() + blocksOther.size(); }
 };
 
-void addNetworkRule(Accumulator& acc, bool exception, const std::string& pattern, const std::string& optionsText)
+const char* kAllNativeTypes[] = { "top-document", "child-document", "image", "style-sheet", "script", "font", "media",
+    "svg-document", "raw", "popup" };
+
+std::vector<std::string> finalResourceTypes(const NetworkOptions& options)
 {
-    std::string urlFilter = convertNetworkPattern(pattern);
-    if (urlFilter.empty()) {
-        ++acc.stats.skipped;
-        return;
-    }
-    NetworkOptions options;
-    if (!optionsText.empty() && !parseNetworkOptions(optionsText, options)) {
-        ++acc.stats.skipped;
-        return;
-    }
-
-    CompiledRule base;
-    base.urlFilter = urlFilter;
-    base.resourceTypes = options.resourceTypes;
-    base.loadTypes = options.loadTypes;
-
-    if (exception) {
-        if (!options.includeDomains.empty() && !options.excludeDomains.empty()) {
-            ++acc.stats.skipped; // WebKit allows one domain condition per rule
-            return;
+    std::vector<std::string> result;
+    if (!options.positiveTypes.empty()) {
+        for (const auto& t : options.positiveTypes) {
+            if (std::find(options.negativeTypes.begin(), options.negativeTypes.end(), t) == options.negativeTypes.end())
+                addUniqueString(result, t);
         }
-        CompiledRule rule = base;
-        rule.action = "ignore-previous-rules";
-        rule.ifDomains = options.includeDomains;
-        rule.unlessDomains = options.excludeDomains;
-        if (acc.addUnique(std::move(rule), acc.exceptions, AdblockCompiler::kMaxExceptionRules))
-            ++acc.stats.exceptionRules;
-        return;
+        return result;
     }
-
-    // Host-anchored rules are the core of EasyList/EasyPrivacy and are kept before broad path
-    // filters. When both allowed and excluded domains are present, block when the allowed domain
-    // matches and emit a matching ignore-previous-rules rule for the excluded domains (appended
-    // after all blocking and cosmetic rules, so the exclusion wins for load this URL).
-    bool hostAnchored = pattern.rfind("||", 0) == 0;
-    std::vector<CompiledRule>& target = hostAnchored ? acc.blocks : acc.blocksOther;
-    // Host-anchored rules use most of the network budget; path filters get the rest.
-    const std::size_t cap = hostAnchored ? AdblockCompiler::kMaxHostAnchoredRules
-                                         : (AdblockCompiler::kMaxNetworkRules - AdblockCompiler::kMaxHostAnchoredRules);
-    if (target.size() >= cap) {
-        ++acc.stats.truncated;
-        return;
+    if (options.negativeTypes.empty())
+        return result; // no restriction
+    for (const char* t : kAllNativeTypes) {
+        if (std::find(options.negativeTypes.begin(), options.negativeTypes.end(), std::string(t)) == options.negativeTypes.end())
+            addUniqueString(result, t);
     }
-    if (!options.includeDomains.empty() && !options.excludeDomains.empty()) {
-        CompiledRule block = base;
-        block.action = "block";
-        block.ifDomains = options.includeDomains;
-        if (acc.addUnique(block, target, cap)) {
-            ++acc.stats.networkRules;
-            CompiledRule cancel = base;
-            cancel.action = "ignore-previous-rules";
-            cancel.ifDomains = options.excludeDomains;
-            if (acc.addUnique(std::move(cancel), acc.exceptions, AdblockCompiler::kMaxExceptionRules))
-                ++acc.stats.exceptionRules;
-        }
-        return;
-    }
-
-    CompiledRule rule = base;
-    rule.action = "block";
-    rule.ifDomains = options.includeDomains;
-    rule.unlessDomains = options.excludeDomains;
-    if (acc.addUnique(std::move(rule), target, cap))
-        ++acc.stats.networkRules;
-}
-
-void addCosmeticRule(Accumulator& acc, const std::string& domainPart, const std::string& selectorRaw)
-{
-    std::string selector = util::trim(selectorRaw);
-    if (selectorIsUnsupported(selector)) {
-        ++acc.stats.skipped;
-        return;
-    }
-    std::vector<std::string> include;
-    std::vector<std::string> exclude;
-    if (!domainPart.empty() && !parseDomainList(domainPart, ',', include, exclude)) {
-        ++acc.stats.skipped;
-        return;
-    }
-    if (!include.empty() && !exclude.empty()) {
-        ++acc.stats.skipped; // WebKit allows only one condition per rule
-        return;
-    }
-    CompiledRule rule;
-    rule.action = "css-display-none";
-    rule.selector = selector;
-    rule.urlFilter = ".*";
-    rule.ifDomains = include;
-    rule.unlessDomains = exclude;
-    if (include.empty() && exclude.empty()) {
-        if (acc.addUnique(std::move(rule), acc.genericCosmetics, AdblockCompiler::kMaxGenericCosmeticRules))
-            ++acc.stats.cosmeticRules;
-    } else {
-        if (acc.addUnique(std::move(rule), acc.cosmetics, AdblockCompiler::kMaxCosmeticRules))
-            ++acc.stats.cosmeticRules;
-    }
-}
-
-void processLine(Accumulator& acc, const std::string& rawLine)
-{
-    std::string line = rawLine;
-    if (!line.empty() && line.back() == '\r')
-        line.pop_back();
-    line = util::trim(line);
-    if (line.empty())
-        return;
-    ++acc.stats.lines;
-    if (line[0] == '!' || line[0] == '[')
-        return;
-
-    std::size_t markerPos = 0;
-    std::string marker;
-    if (isCosmeticLine(line, markerPos, marker)) {
-        if (marker != "##") {
-            ++acc.stats.skipped; // cosmetic exceptions, procedural/scriptlet/HTML/style filters
-            return;
-        }
-        std::string domainPart = line.substr(0, markerPos);
-        std::string selector = line.substr(markerPos + 2);
-        addCosmeticRule(acc, util::toLower(domainPart), selector);
-        return;
-    }
-    if (line[0] == '#')
-        return; // hosts-file style comment line
-
-    bool exception = false;
-    std::string rest = line;
-    if (rest.rfind("@@", 0) == 0) {
-        exception = true;
-        rest.erase(0, 2);
-    }
-    if (rest.empty() || rest[0] == '$') {
-        ++acc.stats.skipped; // options without a pattern
-        return;
-    }
-    std::string pattern = rest;
-    std::string optionsText;
-    std::size_t dollar = rest.rfind('$');
-    if (dollar != std::string::npos && dollar > 0) {
-        std::string candidate = rest.substr(dollar + 1);
-        // ABP/uBO option names start with a letter (script, xhr, domain, ...), optionally
-        // negated with '~'. Option values may contain ':', '/', escaped characters and so on.
-        char first = candidate.empty() ? '\0' : candidate[0];
-        bool looksLikeOptions = isAsciiAlphaNum(first) || first == '~';
-        if (looksLikeOptions) {
-            pattern = rest.substr(0, dollar);
-            optionsText = candidate;
-        }
-    }
-    if (pattern.empty()) {
-        ++acc.stats.skipped;
-        return;
-    }
-    addNetworkRule(acc, exception, pattern, optionsText);
+    return result;
 }
 
 Json ruleToJson(const CompiledRule& rule)
@@ -495,6 +974,8 @@ Json ruleToJson(const CompiledRule& rule)
     Json node = Json::object();
     Json trigger = Json::object();
     trigger["url-filter"] = rule.urlFilter;
+    if (rule.urlFilterCaseSensitive)
+        trigger["url-filter-is-case-sensitive"] = true;
     if (!rule.ifDomains.empty()) {
         Json domains = Json::array();
         for (const auto& d : rule.ifDomains)
@@ -536,7 +1017,84 @@ bool stripArray(const std::string& text, std::string& out)
     return true;
 }
 
+// ---- parsed network entry --------------------------------------------------------------------
+
+struct ParsedNetwork {
+    bool exception = false;
+    std::string pattern;
+    NetworkOptions options;
+    std::string canonical;
+    bool fromHosts = false;
+};
+
+struct HideControls {
+    bool disableAllCosmetic = false;
+    bool disableGenericCosmetic = false;
+    bool disableSpecificCosmetic = false;
+    std::vector<std::string> allDomains;
+    std::vector<std::string> genericDomains;
+    std::vector<std::string> specificDomains;
+};
+
+struct ExtWriter {
+    Json rules = Json::array();
+    AdblockStats* stats = nullptr;
+    std::size_t total = 0;
+    std::size_t cssCount = 0;
+    std::size_t proceduralCount = 0;
+    std::size_t styleCount = 0;
+    std::size_t htmlCount = 0;
+    std::size_t scriptletCount = 0;
+    std::size_t exceptionCount = 0;
+    std::size_t scriptletExceptionCount = 0;
+
+    Json base(const char* type, const std::vector<std::string>& include, const std::vector<std::string>& exclude) const
+    {
+        Json node = Json::object();
+        node["type"] = type;
+        if (!include.empty()) {
+            Json d = Json::array();
+            for (const auto& domain : include)
+                d.push(domain);
+            node["d"] = std::move(d);
+        }
+        if (!exclude.empty()) {
+            Json x = Json::array();
+            for (const auto& domain : exclude)
+                x.push(domain);
+            node["x"] = std::move(x);
+        }
+        return node;
+    }
+
+    bool canAdd(std::size_t& counter, std::size_t cap)
+    {
+        if (total >= AdblockCompiler::kMaxExtendedTotalRules || counter >= cap) {
+            if (stats)
+                ++stats->truncated;
+            return false;
+        }
+        return true;
+    }
+
+    template <typename Fill>
+    bool add(const char* type, std::size_t& counter, std::size_t cap, const std::vector<std::string>& include,
+        const std::vector<std::string>& exclude, Fill&& fill)
+    {
+        if (!canAdd(counter, cap))
+            return false;
+        Json node = base(type, include, exclude);
+        fill(node);
+        rules.push(std::move(node));
+        ++counter;
+        ++total;
+        return true;
+    }
+};
+
 } // namespace
+
+// ---- AdblockCompiler -------------------------------------------------------------------------
 
 void AdblockCompiler::addFilterList(const std::string& text)
 {
@@ -545,23 +1103,497 @@ void AdblockCompiler::addFilterList(const std::string& text)
     lists_.push_back(text);
 }
 
-std::string AdblockCompiler::compileToJson(AdblockStats* stats) const
+void AdblockCompiler::compile(AdblockCompileResult& result) const
 {
+    result = AdblockCompileResult();
     Accumulator acc;
+    std::vector<CosmeticEntry> cosmetics;
+    std::vector<ParsedNetwork> networks;
+    std::unordered_set<std::string> badfilterKeys;
+
+    // Pass 1: split all lists into lines, expand hosts-file lines and collect filters.
     for (const auto& list : lists_) {
         std::size_t pos = 0;
         while (pos <= list.size()) {
             std::size_t end = list.find('\n', pos);
             if (end == std::string::npos)
                 end = list.size();
-            processLine(acc, list.substr(pos, end - pos));
+            std::string line = list.substr(pos, end - pos);
             if (end == list.size())
-                break;
-            pos = end + 1;
+                pos = list.size() + 1;
+            else
+                pos = end + 1;
+
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            line = util::trim(line);
+            if (line.empty())
+                continue;
+            ++acc.stats.lines;
+            if (line[0] == '!' || line[0] == '[')
+                continue;
+
+            std::size_t markerPos = 0;
+            std::string marker;
+            if (findCosmeticMarker(line, markerPos, marker)) {
+                CosmeticEntry entry;
+                bool unsupported = false;
+                parseCosmeticLine(line, markerPos, marker, entry, unsupported);
+                if (unsupported)
+                    ++acc.stats.skipped;
+                else
+                    cosmetics.push_back(std::move(entry));
+                continue;
+            }
+            if (line[0] == '#')
+                continue; // hosts-file comment
+
+            // Hosts-file line: "0.0.0.0 domain", "127.0.0.1 domain", ":: domain", "::1 domain".
+            {
+                std::string hostsLine = line;
+                std::size_t hash = hostsLine.find('#');
+                if (hash != std::string::npos)
+                    hostsLine = util::trim(hostsLine.substr(0, hash));
+                for (char& hc : hostsLine) {
+                    if (hc == '\t')
+                        hc = ' ';
+                }
+                std::vector<std::string> tokens = util::split(hostsLine, ' ');
+                std::vector<std::string> clean;
+                for (const auto& t : tokens) {
+                    if (!util::trim(t).empty())
+                        clean.push_back(util::trim(t));
+                }
+                if (clean.size() >= 2) {
+                    std::string first = clean[0];
+                    bool ipLike = first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1"
+                        || first == "0:0:0:0:0:0:0:0";
+                    if (ipLike) {
+                        for (std::size_t i = 1; i < clean.size(); ++i) {
+                            std::string host = util::toLower(clean[i]);
+                            if (host == "localhost" || host == "localhost.localdomain" || host == "broadcasthost"
+                                || host == "local" || host == "ip6-localhost" || host == "ip6-loopback")
+                                continue;
+                            if (!isValidDomain(host))
+                                continue;
+                            ParsedNetwork parsed;
+                            parsed.pattern = "||" + host + "^";
+                            parsed.fromHosts = true;
+                            parsed.canonical = canonicalNetworkKey(false, parsed.pattern, std::string());
+                            networks.push_back(std::move(parsed));
+                            ++acc.stats.hostsRules;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            bool exception = false;
+            std::string rest = line;
+            if (rest.rfind("@@", 0) == 0) {
+                exception = true;
+                rest.erase(0, 2);
+            }
+            if (rest.empty() || rest[0] == '$') {
+                ++acc.stats.skipped;
+                continue;
+            }
+            std::string pattern = rest;
+            std::string optionsText;
+            // Option separator: the last '$' outside a /regex/ literal.
+            std::size_t dollar = std::string::npos;
+            if (!rest.empty() && rest[0] == '/') {
+                std::size_t close = rest.rfind('/');
+                if (close != std::string::npos && close > 0 && close + 1 < rest.size() && rest[close + 1] == '$')
+                    dollar = close + 1;
+            } else {
+                dollar = rest.rfind('$');
+            }
+            if (dollar != std::string::npos && dollar > 0) {
+                std::string candidate = rest.substr(dollar + 1);
+                char first = candidate.empty() ? '\0' : candidate[0];
+                bool looksLikeOptions = isAsciiAlphaNum(first) || first == '~' || first == '!';
+                if (looksLikeOptions) {
+                    pattern = rest.substr(0, dollar);
+                    optionsText = candidate;
+                }
+            }
+            if (pattern.empty()) {
+                ++acc.stats.skipped;
+                continue;
+            }
+            ParsedNetwork parsed;
+            parsed.exception = exception;
+            parsed.pattern = pattern;
+            if (!parseNetworkOptions(optionsText, parsed.options)) {
+                ++acc.stats.skipped;
+                continue;
+            }
+            parsed.canonical = canonicalNetworkKey(exception, pattern, optionsText);
+            if (parsed.options.badfilter) {
+                badfilterKeys.insert(parsed.canonical);
+                continue; // counted when the matching rule is removed
+            }
+            networks.push_back(std::move(parsed));
         }
     }
     acc.stats.lists = lists_.size();
 
+    // Pass 2: emit network rules (native content blocker + extended cosmetic controls).
+    ExtWriter ext;
+    ext.stats = &acc.stats;
+    HideControls hide;
+
+    auto pushNativeException = [&acc](CompiledRule rule, bool important = false) {
+        std::vector<CompiledRule>& target = important ? acc.importantExceptions : acc.exceptions;
+        const std::size_t cap = important ? std::size_t(100) : AdblockCompiler::kMaxExceptionRules;
+        if (acc.addUnique(std::move(rule), target, cap))
+            ++acc.stats.exceptionRules;
+    };
+
+    for (ParsedNetwork& parsed : networks) {
+        if (!parsed.canonical.empty() && badfilterKeys.count(parsed.canonical)) {
+            ++acc.stats.badfilterRules;
+            continue;
+        }
+        NetworkOptions& options = parsed.options;
+
+        // Cosmetic-control exceptions: @@||example.com^$elemhide / $generichide / $specifichide.
+        if (parsed.exception && (options.elemHide || options.genericHide || options.specificHide)) {
+            std::vector<std::string> include = options.includeDomains;
+            std::vector<std::string> exclude = options.excludeDomains;
+            if (include.empty() && exclude.empty()) {
+                std::string host = pureHostFromPattern(parsed.pattern);
+                if (!host.empty())
+                    include.push_back(host);
+            }
+            if (include.empty() && exclude.empty()) {
+                ++acc.stats.skipped;
+                continue;
+            }
+            bool plain = domainsArePlain(include) && domainsArePlain(exclude);
+            auto recordControl = [&](const char* type, bool& disableFlag, std::vector<std::string>& domains) {
+                if (!plain || include.empty() || !exclude.empty())
+                    disableFlag = true;
+                for (const auto& d : include)
+                    addUniqueString(domains, d);
+                if (ext.add(type, ext.exceptionCount, AdblockCompiler::kMaxCosmeticExceptionRules, include, exclude, [](Json&) {}))
+                    ++acc.stats.cosmeticExceptionRules;
+            };
+            if (options.elemHide)
+                recordControl("elemhide", hide.disableAllCosmetic, hide.allDomains);
+            if (options.genericHide)
+                recordControl("generichide", hide.disableGenericCosmetic, hide.genericDomains);
+            if (options.specificHide)
+                recordControl("specifichide", hide.disableSpecificCosmetic, hide.specificDomains);
+            continue;
+        }
+        if (parsed.exception && options.genericBlock) {
+            ++acc.stats.extendedNetworkRules;
+            continue;
+        }
+
+        // $document exceptions on a host anchor become site-wide allowlist rules (uBO behavior).
+        if (parsed.exception && options.hasDocumentType && options.positiveTypes.size() == 1 && options.negativeTypes.empty()
+            && !options.elemHide && !options.genericHide && !options.specificHide) {
+            std::string host = pureHostFromPattern(parsed.pattern);
+            if (!host.empty()) {
+                std::vector<std::string> include = options.includeDomains;
+                std::vector<std::string> exclude = options.excludeDomains;
+                if (include.empty())
+                    include.push_back(host);
+                bool plain = domainsArePlain(include) && domainsArePlain(exclude);
+                if (plain && exclude.empty()) {
+                    CompiledRule rule;
+                    rule.action = "ignore-previous-rules";
+                    rule.urlFilter = ".*";
+                    for (const auto& d : include)
+                        rule.ifDomains.push_back(webkitDomain(d));
+                    pushNativeException(std::move(rule));
+                } else if (!plain) {
+                    ++acc.stats.extendedNetworkRules;
+                }
+                // The extended engine disables itself for these sites too.
+                if (ext.add("document", ext.exceptionCount, AdblockCompiler::kMaxCosmeticExceptionRules, include, exclude,
+                        [](Json&) {}))
+                    ++acc.stats.cosmeticExceptionRules;
+                continue;
+            }
+        }
+
+        std::string urlFilter = convertNetworkPattern(parsed.pattern);
+        bool isRegex = parsed.pattern.size() >= 2 && parsed.pattern.front() == '/' && parsed.pattern.back() == '/';
+        if (urlFilter.empty()) {
+            if (isRegex)
+                ++acc.stats.extendedNetworkRules;
+            else
+                ++acc.stats.skipped;
+            continue;
+        }
+        if (options.nativeUnsupported) {
+            ++acc.stats.extendedNetworkRules;
+            continue;
+        }
+
+        CompiledRule base;
+        base.urlFilter = urlFilter;
+        base.urlFilterCaseSensitive = options.matchCase;
+        base.resourceTypes = finalResourceTypes(options);
+        if (!options.positiveTypes.empty() && base.resourceTypes.empty()) {
+            ++acc.stats.skipped; // positive types all negated
+            continue;
+        }
+        base.loadTypes = options.loadTypes;
+
+        if (!options.includeDomains.empty() && !options.excludeDomains.empty()) {
+            if (!domainsArePlain(options.includeDomains) || !domainsArePlain(options.excludeDomains)) {
+                ++acc.stats.extendedNetworkRules;
+                continue;
+            }
+        } else if (!domainsArePlain(options.includeDomains) || !domainsArePlain(options.excludeDomains)) {
+            ++acc.stats.extendedNetworkRules;
+            continue;
+        }
+
+        if (parsed.exception) {
+            if (!options.includeDomains.empty() && !options.excludeDomains.empty()) {
+                ++acc.stats.skipped; // WebKit allows one domain condition per rule
+                continue;
+            }
+            CompiledRule rule = base;
+            rule.action = "ignore-previous-rules";
+            for (const auto& d : options.includeDomains)
+                rule.ifDomains.push_back(webkitDomain(d));
+            for (const auto& d : options.excludeDomains)
+                rule.unlessDomains.push_back(webkitDomain(d));
+            pushNativeException(std::move(rule));
+            continue;
+        }
+
+        bool hostAnchored = parsed.pattern.rfind("||", 0) == 0;
+        const bool important = options.important;
+        std::vector<CompiledRule>& target = important ? acc.importantBlocks : (hostAnchored ? acc.blocks : acc.blocksOther);
+        const std::size_t cap = important ? std::size_t(300)
+            : (hostAnchored ? AdblockCompiler::kMaxHostAnchoredRules
+                            : (AdblockCompiler::kMaxNetworkRules - AdblockCompiler::kMaxHostAnchoredRules));
+        if (target.size() >= cap) {
+            ++acc.stats.truncated;
+            continue;
+        }
+        if (!options.includeDomains.empty() && !options.excludeDomains.empty()) {
+            CompiledRule block = base;
+            block.action = "block";
+            for (const auto& d : options.includeDomains)
+                block.ifDomains.push_back(webkitDomain(d));
+            if (acc.addUnique(block, target, cap)) {
+                ++acc.stats.networkRules;
+                CompiledRule cancel = base;
+                cancel.action = "ignore-previous-rules";
+                for (const auto& d : options.excludeDomains)
+                    cancel.ifDomains.push_back(webkitDomain(d));
+                pushNativeException(std::move(cancel), important);
+            }
+            continue;
+        }
+        CompiledRule rule = base;
+        rule.action = "block";
+        for (const auto& d : options.includeDomains)
+            rule.ifDomains.push_back(webkitDomain(d));
+        for (const auto& d : options.excludeDomains)
+            rule.unlessDomains.push_back(webkitDomain(d));
+        if (acc.addUnique(std::move(rule), target, cap))
+            ++acc.stats.networkRules;
+    }
+
+    // Pass 3: collect cosmetic exceptions and hide controls.
+    std::unordered_set<std::string> exceptedSelectors;
+    std::unordered_set<std::string> scriptletExceptions;
+    for (const CosmeticEntry& entry : cosmetics) {
+        if (!entry.exception)
+            continue;
+        if (entry.kind == CosmeticKind::Scriptlet) {
+            scriptletExceptions.insert(scriptletKey(entry.scriptlet, entry.args));
+        } else {
+            exceptedSelectors.insert(entry.raw);
+        }
+    }
+
+    // Pass 4: emit extended rules for exceptions, scriptlets, procedural/style/HTML filters and
+    // CSS rules that the native content blocker cannot express (or that overflow its caps).
+    for (const CosmeticEntry& entry : cosmetics) {
+        if (entry.exception) {
+            if (entry.kind == CosmeticKind::Scriptlet) {
+                bool added = ext.add("scriptletException", ext.scriptletExceptionCount,
+                    AdblockCompiler::kMaxScriptletRules, entry.include, entry.exclude, [&entry](Json& node) {
+                        node["n"] = entry.scriptlet;
+                        if (!entry.args.empty()) {
+                            Json args = Json::array();
+                            for (const auto& arg : entry.args)
+                                args.push(arg);
+                            node["a"] = std::move(args);
+                        }
+                    });
+                if (added)
+                    ++acc.stats.scriptletExceptionRules;
+                continue;
+            }
+            bool added = ext.add("cosmeticException", ext.exceptionCount, AdblockCompiler::kMaxCosmeticExceptionRules,
+                entry.include, entry.exclude, [&entry](Json& node) { node["s"] = entry.raw; });
+            if (added)
+                ++acc.stats.cosmeticExceptionRules;
+            continue;
+        }
+
+        switch (entry.kind) {
+        case CosmeticKind::Scriptlet: {
+            bool added = ext.add("scriptlet", ext.scriptletCount, AdblockCompiler::kMaxScriptletRules, entry.include,
+                entry.exclude, [&entry](Json& node) {
+                    node["n"] = entry.scriptlet;
+                    if (!entry.args.empty()) {
+                        Json args = Json::array();
+                        for (const auto& arg : entry.args)
+                            args.push(arg);
+                        node["a"] = std::move(args);
+                    }
+                });
+            if (added)
+                ++acc.stats.scriptletRules;
+            break;
+        }
+        case CosmeticKind::Html: {
+            bool added = ext.add("html", ext.htmlCount, AdblockCompiler::kMaxHtmlRules, entry.include, entry.exclude,
+                [&entry](Json& node) {
+                    node["s"] = entry.selector;
+                    node["r"] = entry.raw;
+                });
+            if (added)
+                ++acc.stats.htmlRules;
+            break;
+        }
+        case CosmeticKind::Procedural: {
+            if (entry.generic()) {
+                ++acc.stats.skipped; // uBO discards generic procedural filters
+                break;
+            }
+            bool added = ext.add("procedural", ext.proceduralCount, AdblockCompiler::kMaxProceduralRules, entry.include,
+                entry.exclude, [&entry](Json& node) {
+                    node["s"] = entry.selector;
+                    if (entry.raw != entry.selector)
+                        node["r"] = entry.raw;
+                });
+            if (added)
+                ++acc.stats.proceduralRules;
+            break;
+        }
+        case CosmeticKind::Style: {
+            bool added = ext.add("style", ext.styleCount, AdblockCompiler::kMaxStyleRules, entry.include, entry.exclude,
+                [&entry](Json& node) {
+                    node["s"] = entry.selector;
+                    node["c"] = entry.css;
+                    node["r"] = entry.raw;
+                });
+            if (added)
+                ++acc.stats.styleRules;
+            break;
+        }
+        case CosmeticKind::Css:
+            break;
+        }
+    }
+
+    // CSS rules: native content blocker first, extended CSS for the rest.
+    for (const CosmeticEntry& entry : cosmetics) {
+        if (entry.exception || entry.kind != CosmeticKind::Css)
+            continue;
+        bool generic = entry.generic();
+        bool excepted = exceptedSelectors.count(entry.raw) > 0;
+        bool wildcard = !domainsArePlain(entry.include) || !domainsArePlain(entry.exclude);
+        bool both = !entry.include.empty() && !entry.exclude.empty();
+        std::vector<std::string> include = entry.include;
+        std::vector<std::string> exclude = entry.exclude;
+        bool nativeOk = !excepted && !wildcard && !both;
+        if (nativeOk && generic) {
+            if (hide.disableAllCosmetic || hide.disableGenericCosmetic) {
+                nativeOk = false;
+            } else {
+                for (const auto& d : hide.allDomains)
+                    addUniqueString(exclude, d);
+                for (const auto& d : hide.genericDomains)
+                    addUniqueString(exclude, d);
+            }
+        } else if (nativeOk) {
+            if (hide.disableAllCosmetic || hide.disableSpecificCosmetic) {
+                nativeOk = false;
+            } else {
+                std::vector<std::string> hideDoms = hide.allDomains;
+                for (const auto& d : hide.specificDomains)
+                    addUniqueString(hideDoms, d);
+                std::vector<std::string> kept;
+                for (const auto& inc : include) {
+                    bool covered = false;
+                    for (const auto& h : hideDoms) {
+                        if (domainCovers(h, inc)) {
+                            covered = true;
+                            break;
+                        }
+                        if (domainCovers(inc, h)) {
+                            nativeOk = false; // exception on a subdomain: let the page engine decide
+                            break;
+                        }
+                    }
+                    if (!nativeOk)
+                        break;
+                    if (!covered)
+                        kept.push_back(inc);
+                }
+                if (nativeOk) {
+                    if (kept.empty())
+                        nativeOk = false; // all domains hidden natively: extended engine handles it
+                    include = kept;
+                }
+            }
+        }
+        bool emittedNative = false;
+        if (nativeOk && include.empty() && !generic) {
+            // Can happen only if every include domain was removed above; keep it in the extended engine.
+            nativeOk = false;
+        }
+        if (nativeOk) {
+            CompiledRule rule;
+            rule.action = "css-display-none";
+            rule.selector = entry.selector;
+            rule.urlFilter = ".*";
+            for (const auto& d : include)
+                rule.ifDomains.push_back(webkitDomain(d));
+            for (const auto& d : exclude)
+                rule.unlessDomains.push_back(webkitDomain(d));
+            bool added = false;
+            if (generic) {
+                added = acc.addUnique(std::move(rule), acc.genericCosmetics, AdblockCompiler::kMaxGenericCosmeticRules);
+            } else {
+                added = acc.addUnique(std::move(rule), acc.cosmetics, AdblockCompiler::kMaxCosmeticRules);
+            }
+            if (added) {
+                ++acc.stats.cosmeticRules;
+                emittedNative = true;
+            } else if (!acc.lastAddTruncated) {
+                emittedNative = true; // duplicate: already present
+            }
+        }
+        if (emittedNative)
+            continue;
+        // Extended CSS rule (cap overflow, exceptions, mixed domains, wildcard domains, hide controls).
+        bool added = ext.add("css", ext.cssCount, AdblockCompiler::kMaxExtendedCssRules, entry.include, entry.exclude,
+            [&entry](Json& node) {
+                node["s"] = entry.selector;
+                if (entry.raw != entry.selector)
+                    node["r"] = entry.raw;
+            });
+        if (added)
+            ++acc.stats.extendedCssRules;
+    }
+
+    // Build native rules JSON.
     Json array = Json::array();
     for (const auto& rule : acc.blocks)
         array.push(ruleToJson(rule));
@@ -573,11 +1605,31 @@ std::string AdblockCompiler::compileToJson(AdblockStats* stats) const
         array.push(ruleToJson(rule));
     for (const auto& rule : acc.exceptions)
         array.push(ruleToJson(rule));
+    for (const auto& rule : acc.importantBlocks)
+        array.push(ruleToJson(rule));
+    for (const auto& rule : acc.importantExceptions)
+        array.push(ruleToJson(rule));
 
-    if (stats)
-        *stats = acc.stats;
-    return array.dump(-1);
+    result.rulesJson = array.dump(-1);
+    Json extended = Json::object();
+    extended["version"] = 1;
+    extended["compiler"] = kAdblockCompilerVersion;
+    extended["rules"] = std::move(ext.rules);
+    result.extendedJson = extended.dump(-1);
+    result.stats = acc.stats;
+    result.ok = true;
 }
+
+std::string AdblockCompiler::compileToJson(AdblockStats* stats) const
+{
+    AdblockCompileResult result;
+    compile(result);
+    if (stats)
+        *stats = result.stats;
+    return result.rulesJson;
+}
+
+// ---- filter list discovery and compilation ---------------------------------------------------
 
 std::vector<std::string> discoverFilterLists(const std::string& dataDir, const std::vector<std::string>& extensionDirs,
     const std::string& bundledDir)
@@ -651,7 +1703,8 @@ std::vector<std::string> discoverFilterLists(const std::string& dataDir, const s
 
 std::string filterListsSignature(const std::vector<std::string>& files)
 {
-    std::string digest;
+    std::string digest = kAdblockCompilerVersion;
+    digest += '|';
     for (const auto& path : files) {
         std::string content;
         if (!util::readFile(path, content))
@@ -672,9 +1725,8 @@ AdblockCompileResult compileAdblockFilterFiles(const std::vector<std::string>& f
             continue;
         compiler.addFilterList(text);
     }
-    result.rulesJson = compiler.compileToJson(&result.stats);
+    compiler.compile(result);
     result.stats.lists = compiler.listCount();
-    result.ok = true;
     return result;
 }
 
@@ -735,6 +1787,259 @@ std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains
             break;
     }
     return array.dump(-1);
+}
+
+// ---- ExtendedBlocker -------------------------------------------------------------------------
+
+std::string ExtendedBlocker::canonicalScriptlet(const std::string& rawName)
+{
+    return canonicalScriptletName(rawName);
+}
+
+bool ExtendedBlocker::domainMatches(const std::string& rawHost, const std::string& rawPattern)
+{
+    std::string host = util::toLower(util::trim(rawHost));
+    std::string pattern = util::toLower(util::trim(rawPattern));
+    while (!host.empty() && host.back() == '.')
+        host.pop_back();
+    if (host.empty() || pattern.empty())
+        return false;
+    if (pattern == "*")
+        return true;
+    if (pattern.rfind("*.", 0) == 0)
+        pattern.erase(0, 2);
+    if (pattern.find('*') == std::string::npos)
+        return domainCovers(pattern, host);
+
+    // Label-wise wildcard match; "*" matches one or more labels (uBO entity syntax "example.*").
+    std::vector<std::string> hostLabels;
+    for (const auto& part : util::split(host, '.')) {
+        if (!part.empty())
+            hostLabels.push_back(part);
+    }
+            // Wildcard domain patterns apply to the domain and its subdomains, so the match may
+        // start at any label of the host (for example "a.b.example.com" matches "example.*").
+        std::vector<std::string> patternLabels;
+        for (const auto& part : util::split(pattern, '.')) {
+            if (!part.empty())
+                patternLabels.push_back(part);
+        }
+        if (patternLabels.empty() || hostLabels.size() < patternLabels.size())
+            return false;
+    // Recursive match: returns whether patternLabels[pi..] matches hostLabels[hi..] to the end.
+    std::function<bool(std::size_t, std::size_t)> match = [&](std::size_t pi, std::size_t hi) -> bool {
+        while (pi < patternLabels.size()) {
+            if (patternLabels[pi] == "*") {
+                if (pi + 1 == patternLabels.size())
+                    return hi < hostLabels.size(); // trailing "*" eats the remaining labels
+                for (std::size_t take = 1; hi + take <= hostLabels.size(); ++take) {
+                    if (match(pi + 1, hi + take))
+                        return true;
+                }
+                return false;
+            }
+            if (hi >= hostLabels.size() || patternLabels[pi] != hostLabels[hi])
+                return false;
+            ++pi;
+            ++hi;
+        }
+        return hi == hostLabels.size();
+    };
+    for (std::size_t start = 0; start < hostLabels.size(); ++start) {
+        if (match(0, start))
+            return true;
+    }
+    return false;
+}
+
+void ExtendedBlocker::clear()
+{
+    rules_.clear();
+}
+
+bool ExtendedBlocker::loadJson(const std::string& json)
+{
+    clear();
+    std::string trimmed = util::trim(json);
+    if (trimmed.empty() || trimmed == "{}" || trimmed == "[]")
+        return true;
+    std::string error;
+    Json root = Json::parse(trimmed, &error);
+    if (!error.empty() || !root.isObject())
+        return false;
+    const Json& list = root.at("rules");
+    if (!list.isArray())
+        return true;
+    auto readStrings = [](const Json& value) {
+        std::vector<std::string> out;
+        if (value.isArray()) {
+            for (const auto& item : value.items()) {
+                if (item.isString())
+                    out.push_back(item.asString());
+            }
+        }
+        return out;
+    };
+    rules_.reserve(list.size());
+    for (const auto& item : list.items()) {
+        if (!item.isObject())
+            continue;
+        Rule rule;
+        rule.type = item.getString("type");
+        if (rule.type.empty())
+            continue;
+        rule.include = readStrings(item.at("d"));
+        rule.exclude = readStrings(item.at("x"));
+        rule.selector = item.getString("s");
+        rule.raw = item.getString("r");
+        rule.css = item.getString("c");
+        rule.scriptlet = item.getString("n");
+        rule.args = readStrings(item.at("a"));
+        if (rule.raw.empty())
+            rule.raw = rule.selector;
+        rules_.push_back(std::move(rule));
+    }
+    return true;
+}
+
+std::string ExtendedBlocker::rulesJsonForHost(const std::string& host) const
+{
+    std::string normalizedHost = util::toLower(util::trim(host));
+    // Strip a :port suffix if present.
+    if (!normalizedHost.empty() && normalizedHost.front() != '[') {
+        std::size_t colon = normalizedHost.find(':');
+        if (colon != std::string::npos)
+            normalizedHost.resize(colon);
+    }
+    while (!normalizedHost.empty() && normalizedHost.back() == '.')
+        normalizedHost.pop_back();
+
+    auto applies = [&normalizedHost](const Rule& rule, bool& generic) -> bool {
+        generic = rule.include.empty();
+        if (!generic) {
+            bool matched = false;
+            for (const auto& d : rule.include) {
+                if (domainMatches(normalizedHost, d)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched)
+                return false;
+        }
+        for (const auto& d : rule.exclude) {
+            if (domainMatches(normalizedHost, d))
+                return false;
+        }
+        return true;
+    };
+
+    bool disabled = false;
+    for (const Rule& rule : rules_) {
+        if (rule.type != "document")
+            continue;
+        bool generic = false;
+        if (applies(rule, generic)) {
+            disabled = true;
+            break;
+        }
+    }
+    if (disabled) {
+        Json out = Json::object();
+        out["disabled"] = true;
+        return out.dump(-1);
+    }
+
+    Json css = Json::array();
+    Json procedural = Json::array();
+    Json style = Json::array();
+    Json html = Json::array();
+    Json scriptlets = Json::array();
+    Json cosmeticExceptions = Json::array();
+    Json scriptletExceptions = Json::array();
+    bool elemhide = false;
+    bool generichide = false;
+    bool specifichide = false;
+
+    auto addSelector = [](Json& array, const Rule& rule, bool generic, bool withRaw) {
+        Json node = Json::object();
+        node["s"] = rule.selector;
+        if (withRaw && rule.raw != rule.selector)
+            node["r"] = rule.raw;
+        if (generic)
+            node["g"] = 1;
+        array.push(std::move(node));
+    };
+    auto addScriptlet = [](Json& array, const Rule& rule) {
+        Json node = Json::object();
+        node["n"] = rule.scriptlet;
+        if (!rule.args.empty()) {
+            Json args = Json::array();
+            for (const auto& arg : rule.args)
+                args.push(arg);
+            node["a"] = std::move(args);
+        }
+        array.push(std::move(node));
+    };
+
+    for (const Rule& rule : rules_) {
+        bool generic = false;
+        if (!applies(rule, generic))
+            continue;
+        if (rule.type == "css") {
+            addSelector(css, rule, generic, true);
+        } else if (rule.type == "procedural") {
+            addSelector(procedural, rule, generic, true);
+        } else if (rule.type == "style") {
+            Json node = Json::object();
+            node["s"] = rule.selector;
+            node["c"] = rule.css;
+            if (!rule.raw.empty() && rule.raw != rule.selector)
+                node["r"] = rule.raw;
+            if (generic)
+                node["g"] = 1;
+            style.push(std::move(node));
+        } else if (rule.type == "html") {
+            addSelector(html, rule, generic, true);
+        } else if (rule.type == "scriptlet") {
+            addScriptlet(scriptlets, rule);
+        } else if (rule.type == "cosmeticException") {
+            Json node = Json::object();
+            node["s"] = rule.selector;
+            cosmeticExceptions.push(std::move(node));
+        } else if (rule.type == "scriptletException") {
+            addScriptlet(scriptletExceptions, rule);
+        } else if (rule.type == "elemhide") {
+            elemhide = true;
+        } else if (rule.type == "generichide") {
+            generichide = true;
+        } else if (rule.type == "specifichide") {
+            specifichide = true;
+        }
+    }
+
+    Json out = Json::object();
+    if (css.size() > 0)
+        out["css"] = std::move(css);
+    if (procedural.size() > 0)
+        out["procedural"] = std::move(procedural);
+    if (style.size() > 0)
+        out["style"] = std::move(style);
+    if (html.size() > 0)
+        out["html"] = std::move(html);
+    if (scriptlets.size() > 0)
+        out["scriptlets"] = std::move(scriptlets);
+    if (cosmeticExceptions.size() > 0)
+        out["cosmeticExceptions"] = std::move(cosmeticExceptions);
+    if (scriptletExceptions.size() > 0)
+        out["scriptletExceptions"] = std::move(scriptletExceptions);
+    if (elemhide)
+        out["elemhide"] = true;
+    if (generichide)
+        out["generichide"] = true;
+    if (specifichide)
+        out["specifichide"] = true;
+    return out.dump(-1);
 }
 
 } // namespace browser

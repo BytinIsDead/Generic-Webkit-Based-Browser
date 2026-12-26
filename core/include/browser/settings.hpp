@@ -39,6 +39,8 @@ struct Settings {
     bool sidebarVisible = false;
     bool showFullUrl = false;
     bool enableContentBlocker = true;
+    bool enableCosmeticFiltering = true; // extended in-page engine (procedural filters, scriptlets)
+    bool httpsOnly = false;              // upgrade http:// navigations to https://
     std::vector<std::string> blockerAllowlist; // sites where the shield is turned off
     std::string readerTheme = "light"; // light | sepia | dark
     int readerFontSize = 100;          // percent

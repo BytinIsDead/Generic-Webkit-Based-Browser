@@ -119,6 +119,14 @@ std::string removeCssJs(const std::string& css, const std::string& attribute)
     return "(function(){var a=" + jsString(attribute) + ";var c=" + jsString(css) + ";document.querySelectorAll('style[data-safari-style]').forEach(function(s){if(s.getAttribute('data-safari-style')!==a)return;if(!c||s.textContent===c)s.remove();});return 'ok';})()";
 }
 
+std::string blockerStartJs(const std::string& rulesJson)
+{
+    std::string trimmed = util::trim(rulesJson);
+    if (trimmed.empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null")
+        return std::string();
+    return "var __gwbRules=" + trimmed + ";\n" + scripts::blockerJs();
+}
+
 std::string startPageHtml(const StartPageData& data)
 {
     auto shortcut = [&](const std::string& action) -> std::string {

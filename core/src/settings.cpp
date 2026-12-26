@@ -202,6 +202,8 @@ Json Settings::toJson() const
     json["sidebarVisible"] = sidebarVisible;
     json["showFullUrl"] = showFullUrl;
     json["enableContentBlocker"] = enableContentBlocker;
+    json["enableCosmeticFiltering"] = enableCosmeticFiltering;
+    json["httpsOnly"] = httpsOnly;
     Json allowlist = Json::array();
     for (const auto& domain : blockerAllowlist)
         allowlist.push(domain);
@@ -240,6 +242,8 @@ void Settings::fromJson(const Json& json)
     sidebarVisible = json.getBool("sidebarVisible", sidebarVisible);
     showFullUrl = json.getBool("showFullUrl", showFullUrl);
     enableContentBlocker = json.getBool("enableContentBlocker", enableContentBlocker);
+    enableCosmeticFiltering = json.getBool("enableCosmeticFiltering", enableCosmeticFiltering);
+    httpsOnly = json.getBool("httpsOnly", httpsOnly);
     blockerAllowlist.clear();
     const Json& allowlist = json.at("blockerAllowlist");
     if (allowlist.isArray()) {
