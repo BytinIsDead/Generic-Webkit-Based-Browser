@@ -186,12 +186,15 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
           echo "Upstream WebKit ${WEBKIT_REF} is ${sha}"
 
-      # Rolling incremental cache. Completed builds use "...-<sha>-done" and failed builds
-      # save their partial tree as "...-<sha>-wip-<run_id>" (one save per run). An exact
-      # hit means this WebKit commit already has a completed build; otherwise restore-keys
-      # restore the newest cached checkout/build tree (completed or partial, any commit)
-      # and ci/platforms/windows.sh pulls the new revision into it with git. The legacy
-      # "wincairo-v3-<os>-<sha>" keys still match the prefix.
+      # Rolling incremental cache. The key includes a hash of ci/platforms/windows.sh, so a
+      # flag change misses the exact key and saves its rebuilt tree instead of reusing an old
+      # tree forever. Completed builds use "...-<script hash>-<sha>-done" and failed builds
+      # save their partial tree as "...-<script hash>-<sha>-wip-<run_id>" (one save per run).
+      # An exact hit means this WebKit commit was already built with the same windows.sh
+      # flags; otherwise restore-keys restore the newest cached checkout/build tree
+      # (completed or partial, any commit/flags) and ci/platforms/windows.sh pulls the new
+      # revision into it with git. The legacy "wincairo-v3-<os>-<sha>" keys still match the
+      # prefix.
       - name: Restore WebKit WinCairo cache
         id: webkit-cache
         uses: actions/cache/restore@v4
@@ -200,7 +203,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-done
           restore-keys: |
             wincairo-v3-${{ runner.os }}-
 
@@ -235,6 +238,9 @@ jobs:
           WEBKIT_REPO_URL: https://github.com/WebKit/WebKit.git
           WEBKIT_REF: ${{ github.event.inputs.webkit_ref || 'main' }}
           WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
+          # Upstream WebKit's Ninja link pool; one link at a time keeps the ThinLTO links
+          # inside the 16 GB GitHub-hosted runner.
+          WEBKIT_NINJA_LINK_MAX: '1'
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-build.log
@@ -275,7 +281,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-done
 
       # Also save a failed run's tree under a per-run "-wip" key: a failed WebKit compile
       # still leaves a nearly complete build tree, and the next run restores the newest
@@ -290,7 +296,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
 
   android:
     name: Android build (WPEView)

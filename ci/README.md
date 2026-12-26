@@ -57,7 +57,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + X11/cairo/EGL dev packages, build Unix port, run core tests |
 | `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + X11/cairo) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
-| `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions + JIT tiers on) + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
+| `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions, Skia, JIT tiers and production ThinLTO on) + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` (Release by default) + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
@@ -99,14 +99,20 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   `build-webkit` only when the checkout, flags or patch state changed since the last
   successful build. The marker is `WebKitBuild/Release/.gwb-webkit-build-id`.
   `windows.ps1` defaults to the same build arguments as CI (`--release` with the API/layout
-  test tools off, `ENABLE_CONTENT_EXTENSIONS=ON` and all JavaScriptCore JIT tiers forced on);
-  set `WEBKIT_ARGS` to override them.
+  test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`, all JavaScriptCore JIT tiers forced on,
+  `USE_SKIA=ON`, `DEVELOPER_MODE=OFF`, `LTO_MODE=thin` and `/opt:lldltojobs=2` in the three
+  `CMAKE_*_LINKER_FLAGS`); set `WEBKIT_ARGS` to override them. Changing the flags changes the
+  build marker, so `build-webkit` reconfigures and rebuilds the WebKit tree (the switch to
+  production ThinLTO triggers a full WebKit rebuild). The CI build steps set
+  `WEBKIT_NINJA_LINK_MAX=1` so only one target links at a time on the 16 GB runner.
 * The Build workflow caches the checkout and Release tree with
-  `restore-keys: wincairo-v3-<os>-`. A successful job saves `wincairo-v3-<os>-<commit>-done`;
-  a failed job saves its partial tree as `wincairo-v3-<os>-<commit>-wip-<run_id>`, so the
-  next run restores the newest cache by prefix, updates it with git and rebuilds
-  incrementally from the files already compiled. A retry that completes a partially cached
-  commit saves the finished tree as `-done`, so its progress is persisted.
+  `restore-keys: wincairo-v3-<os>-`. Cache keys include a hash of `ci/platforms/windows.sh`
+  (`wincairo-v3-<os>-<script hash>-<commit>-done`), so a flag change misses the exact key and
+  saves its rebuilt tree; restore-keys still restore the newest cache by prefix (any
+  commit/flags), update it with git and rebuild incrementally from the files already compiled.
+  A failed job saves its partial tree as `...-<script hash>-<commit>-wip-<run_id>`. A retry that
+  completes a partially cached commit saves the finished tree as `-done`, so its progress is
+  persisted.
 * The daily `update-webkit-runtime.yml` workflow shares the same `wincairo-v3-<os>-` cache
   prefix and the same `ci/platforms/windows.sh` build path. It skips the build when release
   `gwb-runtime-<sha12>` for the current upstream commit already exists; when upstream moved it

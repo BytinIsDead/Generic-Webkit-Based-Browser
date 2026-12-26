@@ -13,9 +13,12 @@
         # vcpkg, Python + pywin32). In an "x64 Native Tools Command Prompt for VS 2022":
         perl Tools\Scripts\build-webkit --release  (long build; see ci/platforms/windows.sh)
 
-    Use --release only (never Debug). CI also passes -DENABLE_JIT=ON, -DENABLE_DFG_JIT=ON,
-    -DENABLE_FTL_JIT=ON and the WebAssembly BBQ/OMG JIT flags through --cmakeargs; current
-    upstream defaults for x86_64 Windows already enable them.
+    Use --release only (never Debug). CI also passes -DUSE_SKIA=ON, the JavaScriptCore JIT
+    flags (-DENABLE_JIT=ON, -DENABLE_DFG_JIT=ON, -DENABLE_FTL_JIT=ON and the WebAssembly
+    BBQ/OMG JIT flags) and the production ThinLTO flags (-DDEVELOPER_MODE=OFF
+    -DLTO_MODE=thin, /opt:lldltojobs=2) through --cmakeargs. Current upstream defaults for x86_64 Windows already
+    enable Skia and the JIT tiers; build-webkit forces DEVELOPER_MODE=ON, so
+    DEVELOPER_MODE=OFF is needed to enable WebKit's clang-cl LTO branch.
 
     The build output lives under C:\WebKit\WebKitBuild\Release (set WEBKIT_WINCAIRO_ROOT to that
     folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h,

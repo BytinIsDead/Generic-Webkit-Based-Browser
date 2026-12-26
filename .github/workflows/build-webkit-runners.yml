@@ -1,7 +1,7 @@
 name: Build WebKit from source (GitHub-hosted runners)
 
 # Dedicated workflow for WebKit-from-source builds, all on GitHub-hosted runners.
-#   windows-wincairo: upstream WebKit Windows port (WinCairo), Tools/Scripts/build-webkit --release with JIT tiers forced on
+#   windows-wincairo: upstream WebKit Windows port (WinCairo), Tools/Scripts/build-webkit --release with JIT tiers, Skia and production ThinLTO forced on
 #   android-wpe:      WPE WebKit Android sources packaged for later use
 # Both jobs use upstream https://github.com/WebKit/WebKit.git (main by default).
 # The Windows build is long; GitHub cancels a job after 6 hours, so the timeout is 350 minutes.
@@ -36,6 +36,8 @@ jobs:
     env:
       WEBKIT_REF: ${{ github.event.inputs.ref }}
       WEBKIT_SRC: C:/webkit-src
+      # One link at a time keeps the ThinLTO links inside the 16 GB runner.
+      WEBKIT_NINJA_LINK_MAX: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,8 +58,10 @@ jobs:
       # Separate "plain" cache prefix: this workflow builds WinCairo without
       # ENABLE_CONTENT_EXTENSIONS, so it must not share cache entries with the Build
       # workflow's content-extension-enabled WebKit tree (wincairo-v3-...). The cache is
-      # keyed on the resolved upstream commit with a restore-key fallback to the previous
-      # build, so the next run fetches the update with git and rebuilds incrementally.
+      # keyed on a hash of this workflow (the build arguments) and the resolved upstream
+      # commit with a restore-key fallback to the newest previous build, so a flag change
+      # still saves its tree, while the next run fetches the update with git and rebuilds
+      # incrementally.
       - name: Cache WebKit WinCairo source and build
         uses: actions/cache@v4
         with:
@@ -65,7 +69,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-plain-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-plain-v3-${{ runner.os }}-${{ hashFiles('.github/workflows/build-webkit-runners.yml') }}-${{ steps.webkit.outputs.sha }}
           restore-keys: |
             wincairo-plain-v3-${{ runner.os }}-
 
@@ -176,12 +180,17 @@ jobs:
             # Skip WebKit's own test tools (TestWebKitAPI, WebKitTestRunner); they are not needed
             # and TestWebKitAPI BitVector.cpp fails with the current Windows SDK (small macro).
             JIT_ARGS="--cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON"
+            # Skia rendering, production mode (overrides build-webkit's -DDEVELOPER_MODE=ON) and
+            # clang-cl ThinLTO (only enabled by WebKitCompilerFlags.cmake when DEVELOPER_MODE=OFF),
+            # with ThinLTO codegen capped at 2 threads per link for the 16 GB runner.
+            LTO_LIMIT_ARGS="--cmakeargs=-DCMAKE_EXE_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_SHARED_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_MODULE_LINKER_FLAGS=/opt:lldltojobs=2"
+            PERF_ARGS="--cmakeargs=-DUSE_SKIA=ON --cmakeargs=-DDEVELOPER_MODE=OFF --cmakeargs=-DLTO_MODE=thin ${LTO_LIMIT_ARGS}"
             if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
               CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS}
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS} ${PERF_ARGS}
             else
               CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS}
+                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS} ${PERF_ARGS}
             fi
           ) 2>&1 | tee webkit-build.log
           code=${PIPESTATUS[0]}

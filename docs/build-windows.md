@@ -4,8 +4,9 @@ On Windows the browser uses the **WebKit Windows port (WinCairo)** — the same 
 the other platforms, built from source from the official WebKit repository. There is **no
 Chromium/Blink fallback** and **no Qt**: the native Win32 + GDI+ frontend
 (`windows/src/main.cpp`) embeds a WinCairo `WKView` into its own `HWND` through
-`engine/windows/engine_wincairo.cpp` (WebKit C API). Pages are rendered with GPU acceleration
-by WinCairo's GPU process (ANGLE on Direct3D 11).
+`engine/windows/engine_wincairo.cpp` (WebKit C API). Pages are painted with Skia (the port's
+default renderer) and composited with GPU acceleration by WinCairo's GPU process (ANGLE on
+Direct3D 11).
 
 The work happens in two stages:
 
@@ -37,7 +38,7 @@ Prerequisites (Windows 10/11 x64), matching the upstream Windows port documentat
   $env:VCPKG_ROOT = 'C:\vcpkg'
   ```
 
-  WebKit downloads and builds its C++ dependencies (ICU, Cairo/Skia, curl, OpenSSL, ...) through
+  WebKit downloads and builds its C++ dependencies (ICU, Skia, HarfBuzz, curl, OpenSSL, ...) through
   vcpkg using its manifest; the first configure takes a long time.
 * Several GB of free disk space and a stable network connection.
 
@@ -62,10 +63,16 @@ perl Tools\Scripts\build-webkit --release ^
   --cmakeargs=-DENABLE_FTL_JIT=ON ^
   --cmakeargs=-DENABLE_WEBASSEMBLY=ON ^
   --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON ^
-  --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON
+  --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON ^
+  --cmakeargs=-DUSE_SKIA=ON ^
+  --cmakeargs=-DDEVELOPER_MODE=OFF ^
+  --cmakeargs=-DLTO_MODE=thin ^
+  --cmakeargs=-DCMAKE_EXE_LINKER_FLAGS=/opt:lldltojobs=2 ^
+  --cmakeargs=-DCMAKE_SHARED_LINKER_FLAGS=/opt:lldltojobs=2 ^
+  --cmakeargs=-DCMAKE_MODULE_LINKER_FLAGS=/opt:lldltojobs=2
 ```
 
-CI passes the same three CMake arguments:
+CI passes the same CMake arguments:
 
 * `--cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF` skip WebKit's own
 test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them, and
@@ -81,6 +88,22 @@ test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them
   Release build: Baseline, DFG and FTL for JavaScript and BBQ and OMG for WebAssembly. Current
   upstream defaults for x86_64 Windows already enable them, but CI and `ci/platforms/windows.ps1`
   pass them explicitly so the rolling cached build tree always stays on JIT.
+* `--cmakeargs=-DUSE_SKIA=ON` selects Skia as the renderer. Upstream `OptionsWin.cmake` already
+  sets `USE_SKIA` ON and the vcpkg manifest already includes the `skia` feature, so this pins
+  the choice; the Windows package ships no Cairo DLLs.
+* `--cmakeargs=-DDEVELOPER_MODE=OFF --cmakeargs=-DLTO_MODE=thin` builds WebKit in production
+  mode with clang-cl ThinLTO. `build-webkit` always passes `-DDEVELOPER_MODE=ON`, and
+  `Source/cmake/WebKitCompilerFlags.cmake` enables its clang-cl LTO branch (`-flto=thin` for C/C++
+  compilation, `/opt:lldlto=2` for the lld-link linker the Windows build already uses) only when
+  `LTO_MODE` is set and `DEVELOPER_MODE` is OFF. `--cmakeargs` are appended after
+  build-webkit's own flags, so the later `-DDEVELOPER_MODE=OFF` wins. ThinLTO optimizes
+  JavaScriptCore, WebCore and WebKit2 across translation units, which is expected to speed up
+  JavaScript and WebAssembly execution and page rendering (not measured yet). The three
+  `-DCMAKE_*_LINKER_FLAGS=/opt:lldltojobs=2` arguments cap ThinLTO codegen at two threads per
+  link so the links fit in a 16 GB machine; the CI build steps also set
+  `WEBKIT_NINJA_LINK_MAX=1` so only one target links at a time. Upstream `main` already enables
+  WebAssembly fast memory on Windows and the improved Windows run loop by default; they need
+  no extra flag.
 
 **Upstream fixes (automatic in CI):** current upstream `main` (December 2026) does not build
 `Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp` with `ENABLE_CONTENT_EXTENSIONS=ON` on
@@ -132,13 +155,19 @@ Notes:
   `WEBKIT_SHA`/`WEBKIT_REF`, records the built revision, flags and patches in
   `WebKitBuild\Release\.gwb-webkit-build-id`, and skips `build-webkit` when nothing changed.
   `ci/platforms/windows.ps1` defaults to the same build arguments as CI (`--release`, API and
-  layout test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`, all JIT tiers forced on); set
-  `WEBKIT_ARGS` to override them.
+  layout test tools off, `ENABLE_CONTENT_EXTENSIONS=ON`, all JIT tiers forced on, `USE_SKIA=ON`,
+  `DEVELOPER_MODE=OFF`, `LTO_MODE=thin` and `/opt:lldltojobs=2`); set `WEBKIT_ARGS` to override
+  them. Changing the
+  flags changes `.gwb-webkit-build-id`, so the next build reconfigures and rebuilds the WebKit
+  tree (switching to LTO triggers a full WebKit rebuild).
   The GitHub Actions Build workflow keeps this checkout and build tree in a rolling cache
-  (`wincairo-v3-…`): a successful build saves `…-<upstream commit>-done`, a failed build
-  saves `…-<upstream commit>-wip-<run id>`, and restore picks the newest entry by prefix.
-  When upstream moved, the cached checkout is updated with git and `build-webkit` rebuilds
-  incrementally; a retry that completes a partial cache saves the finished `-done` entry.
+  (`wincairo-v3-…`). Cache keys include a hash of `ci/platforms/windows.sh`, so a flag change
+  misses the exact key and saves its rebuilt tree instead of being treated as an exact hit: a
+  successful build saves `…-<windows.sh hash>-<upstream commit>-done`, a failed build saves
+  `…-<windows.sh hash>-<upstream commit>-wip-<run id>`, and restore picks the newest entry by
+  prefix (any commit/flags). When upstream moved, the cached checkout is updated with git and
+  `build-webkit` rebuilds incrementally; a retry that completes a partial cache saves the
+  finished `-done` entry.
 * Long builds must not run in a session that can drop. On a build host, start it inside a detached
   `screen` session and poll for a completion marker:
 
@@ -156,7 +185,7 @@ The WinCairo output directory (`C:\WebKit\WebKitBuild\Release`) contains:
 * `include\WebKit\*.h` (or `WebKit\*.h` directly in the output folder) — the C API headers
   (`WKView.h`, `WKPage.h`, `WKPageNavigationClient.h`, ...);
 * `lib\WebKit2.lib` (older trees: `lib64\WebKit2.lib`) — the import library of the WinCairo DLL;
-* `bin\*.dll` (older trees: `bin64\*.dll`) — WebKit, WebCore, JavaScriptCore, ICU, Cairo, ... runtime DLLs and helper processes.
+* `bin\*.dll` (older trees: `bin64\*.dll`) — WebKit2, JavaScriptCore, ICU, OpenSSL, HarfBuzz, ANGLE, ... runtime DLLs and helper processes (no Cairo DLLs).
 
 Current upstream WebKit (`main`) copies the public C API headers to
 `WebKit\Headers\WebKit\*.h` (the folder to pass as `WEBKIT_WINCAIRO_INCLUDE_DIR` is then
@@ -291,7 +320,7 @@ dispatch). It resolves the current upstream `WebKit/WebKit.git` `main` commit, c
 release tagged `gwb-runtime-<sha12>` already exists, and stops when the runtime is current.
 Otherwise it restores the same rolling WinCairo cache as the Build workflow, rebuilds WinCairo
 incrementally with `ci/platforms/windows.sh`, repackages the native Windows browser with the
-updated runtime, saves the cache as `wincairo-v3-<os>-<sha>-done` and publishes release
+updated runtime, saves the cache as `wincairo-v3-<os>-<script hash>-<sha>-done` and publishes release
 `gwb-runtime-<sha12>` (not marked latest) with the runtime zip. Only the Windows runtime is
 updated; other platforms and normal browser releases are not changed.
 
@@ -333,9 +362,22 @@ The shared C++ core, the Unix frontend and the CMake project are built and teste
 The native Windows frontend (`windows/src/main.cpp`, `windows/src/shield.cpp`) and the shared
 core sources were also compile- and link-checked locally with MinGW-w64 against stubbed engine
 symbols. The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from
-source with `ENABLE_CONTENT_EXTENSIONS=ON` and the JIT CMake flags, compiles and links the native Win32/GDI+ frontend
-and `engine/windows/engine_wincairo.cpp` against the WinCairo C API with MSVC, strips debug
-symbols/import libraries/test tools from the package and uploads
-`webkit-browser-windows-<run-id>.zip`. The GUI has not been run on Windows in this sandbox:
+source with `ENABLE_CONTENT_EXTENSIONS=ON` and the JIT CMake flags, compiles and links the
+native Win32/GDI+ frontend and `engine/windows/engine_wincairo.cpp` against the WinCairo C API
+with MSVC, strips debug symbols/import libraries/test tools from the package and uploads
+`webkit-browser-windows-<run-id>.zip`. The build scripts now also pass Skia, production ThinLTO
+(`DEVELOPER_MODE=OFF`, `LTO_MODE=thin`) and `/opt:lldltojobs=2`; this configuration has not
+run in CI yet.
+
+The release 42 Windows package (run 51849343524, built before the ThinLTO flags were added) was
+inspected here: `WebKit2.dll` contains Skia symbols and no `cairo_` symbols, there are no Cairo
+DLLs, and `JavaScriptCore.dll` contains FTL, DFG, B3 and OMG/BBQ/IPInt JIT code. The Skia
+pinning and ThinLTO flags were checked with CMake 4.5.1 on a minimal project (the later
+`-DDEVELOPER_MODE=OFF` wins over `-DDEVELOPER_MODE=ON`; `LTO_MODE=thin`), and the changed
+scripts and workflows pass their syntax checks here. The full WebKit ThinLTO compile/link and
+the resulting JavaScript/WebAssembly speed were not run in this sandbox (no Windows toolchain);
+the next CI `Build` run must confirm them.
+
+The GUI has not been run on Windows in this sandbox:
 verify the window, GPU rendering, dialogs, Shield and downloads locally on a Windows 10/11
 machine and report any issues.

@@ -65,9 +65,11 @@ jobs:
         if: steps.existing.outputs.found == 'true'
         run: echo "WebKit runtime ${{ steps.webkit.outputs.short }} is already published."
 
-      # Same rolling cache as build.yml: an exact hit means this WebKit commit was already
-      # built; otherwise restore-keys restore the newest cached tree (any commit) and
-      # ci/platforms/windows.sh updates the checkout with git for an incremental rebuild.
+      # Same rolling cache as build.yml: the key includes a hash of ci/platforms/windows.sh,
+      # so a flag change misses the exact key and saves its rebuilt tree, while restore-keys
+      # still restore the newest cached tree (any commit/flags) and ci/platforms/windows.sh
+      # updates the checkout with git for an incremental rebuild. An exact hit means this
+      # WebKit commit was already built with the same windows.sh flags.
       - name: Restore WebKit WinCairo cache
         if: steps.existing.outputs.found != 'true'
         id: webkit-cache
@@ -77,7 +79,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-done
           restore-keys: |
             wincairo-v3-${{ runner.os }}-
 
@@ -115,6 +117,8 @@ jobs:
           WEBKIT_REPO_URL: https://github.com/WebKit/WebKit.git
           WEBKIT_REF: main
           WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
+          # One link at a time keeps the ThinLTO links inside the 16 GB runner.
+          WEBKIT_NINJA_LINK_MAX: '1'
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-runtime-build.log
@@ -151,7 +155,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-wip-${{ github.run_id }}
 
       - name: Save WinCairo cache (completed)
         if: success() && steps.existing.outputs.found != 'true' && steps.webkit-cache.outputs.cache-hit != 'true'
@@ -162,7 +166,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-v3-${{ runner.os }}-${{ steps.webkit.outputs.sha }}-done
+          key: wincairo-v3-${{ runner.os }}-${{ hashFiles('ci/platforms/windows.sh') }}-${{ steps.webkit.outputs.sha }}-done
 
       - name: Publish WebKit runtime release
         if: success() && steps.existing.outputs.found != 'true'

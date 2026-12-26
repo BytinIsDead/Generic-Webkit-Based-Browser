@@ -17,7 +17,7 @@
 #   WEBKIT_REF        upstream WebKit ref to build (default: main)
 #   WEBKIT_SHA        exact upstream commit to check out (optional; overrides WEBKIT_REF)
 #   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build without updating WebKit
-#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions and JIT)
+#   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions, Skia, JIT and production ThinLTO)
 
 set -euo pipefail
 
@@ -176,10 +176,24 @@ else
         # already ON; passing them explicitly keeps the rolling cached build tree on JIT even if
         # an upstream default changes.
         JIT_ARGS="--cmakeargs=-DENABLE_JIT=ON --cmakeargs=-DENABLE_DFG_JIT=ON --cmakeargs=-DENABLE_FTL_JIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY=ON --cmakeargs=-DENABLE_WEBASSEMBLY_BBQJIT=ON --cmakeargs=-DENABLE_WEBASSEMBLY_OMGJIT=ON"
+        # Render with Skia (the Windows port's default) and build the engine in production mode
+        # with clang-cl ThinLTO. build-webkit always passes -DDEVELOPER_MODE=ON, which adds
+        # developer-only flags and skips WebKit's clang-cl LTO branch (WebKitCompilerFlags.cmake
+        # only adds -flto=${LTO_MODE} and /opt:lldlto=2 when DEVELOPER_MODE is OFF). The
+        # --cmakeargs come after build-webkit's own flags, so this -DDEVELOPER_MODE=OFF wins
+        # (CMake keeps the last -D value). ThinLTO optimizes across translation units in
+        # JavaScriptCore, WebCore and WebKit2 with lld-link, which is expected to speed up
+        # JavaScript and WebAssembly execution and page rendering. /opt:lldltojobs=2 caps the
+        # parallel ThinLTO codegen threads per link so the links fit in a 16 GB CI runner; the
+        # CI build steps also set WEBKIT_NINJA_LINK_MAX=1 to link one target at a time.
+        # Changing these flags changes BUILD_ID, so the cached build tree is reconfigured and
+        # rebuilt (a full WebKit rebuild).
+        LTO_LIMIT_ARGS="--cmakeargs=-DCMAKE_EXE_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_SHARED_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_MODULE_LINKER_FLAGS=/opt:lldltojobs=2"
+        PERF_ARGS="--cmakeargs=-DUSE_SKIA=ON --cmakeargs=-DDEVELOPER_MODE=OFF --cmakeargs=-DLTO_MODE=thin ${LTO_LIMIT_ARGS}"
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
-            BUILD_ARGS="--wincairo --release ${TEST_ARGS} ${JIT_ARGS}"
+            BUILD_ARGS="--wincairo --release ${TEST_ARGS} ${JIT_ARGS} ${PERF_ARGS}"
         else
-            BUILD_ARGS="--release ${TEST_ARGS} ${JIT_ARGS}"
+            BUILD_ARGS="--release ${TEST_ARGS} ${JIT_ARGS} ${PERF_ARGS}"
         fi
     fi
 
