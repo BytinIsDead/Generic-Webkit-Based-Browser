@@ -120,6 +120,34 @@ if ($SkipWebKitBuild) {
     if ((Find-WinCairoDll) -and (Test-Path $marker) -and $markerValue -eq $buildId) {
         Write-Host "[windows] WinCairo build is up to date ($headSha); skipping build-webkit"
     } else {
+        # Upstream WebKit (Source/cmake/WebKitCommon.cmake) writes the build identity variables
+        # (CMAKE_BUILD_TYPE, PORT, DEVELOPER_MODE, ...) to .webkit-config-stamp and refuses to
+        # reconfigure an existing build tree when one changed. build-webkit always passes
+        # -DDEVELOPER_MODE=ON, so switching to production ThinLTO with a later
+        # -DDEVELOPER_MODE=OFF on a cached tree needs a clean build directory. Delete its
+        # contents (cache, CMakeFiles, ninja files, generated files, old outputs, stamp and
+        # marker) except vcpkg_installed; the checkout and vcpkg packages stay.
+        $wantDevMode = if ($WebKitArgs -match '-DDEVELOPER_MODE=OFF') { 'OFF' } else { 'ON' }
+        $hadDevMode = $null
+        $identityStamp = Join-Path $WebKitBuildDir '.webkit-config-stamp'
+        $cmakeCache = Join-Path $WebKitBuildDir 'CMakeCache.txt'
+        foreach ($identityFile in @($identityStamp, $cmakeCache)) {
+            if (-not (Test-Path $identityFile)) { continue }
+            # -D values not declared as a cache option are stored as :UNINITIALIZED, so match any type.
+            $identityPattern = if ($identityFile -eq $identityStamp) { '^DEVELOPER_MODE=' } else { '^DEVELOPER_MODE:' }
+            $identityMatch = Select-String -Path $identityFile -Pattern $identityPattern | Select-Object -First 1
+            if ($identityMatch) {
+                $hadDevMode = $identityMatch.Line.Substring($identityMatch.Line.IndexOf('=') + 1).Trim()
+                if ($hadDevMode) { break }
+            }
+        }
+        if ($hadDevMode -and $hadDevMode -ne $wantDevMode) {
+            Write-Host "[windows] build tree was configured with DEVELOPER_MODE=$hadDevMode; deleting its contents except vcpkg_installed to switch to DEVELOPER_MODE=$wantDevMode (full WebKit rebuild)"
+            Get-ChildItem -LiteralPath $WebKitBuildDir -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'vcpkg_installed' } |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
         # Upstream WebKit requires vcpkg on Windows.
         $vcpkg = $null
         foreach ($candidate in @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT, 'C:\vcpkg')) {

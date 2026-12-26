@@ -58,10 +58,10 @@ jobs:
       # Separate "plain" cache prefix: this workflow builds WinCairo without
       # ENABLE_CONTENT_EXTENSIONS, so it must not share cache entries with the Build
       # workflow's content-extension-enabled WebKit tree (wincairo-v3-...). The cache is
-      # keyed on a hash of this workflow (the build arguments) and the resolved upstream
-      # commit with a restore-key fallback to the newest previous build, so a flag change
-      # still saves its tree, while the next run fetches the update with git and rebuilds
-      # incrementally.
+      # keyed on a hash of this workflow (the build arguments) plus ci/reset-webkit-build-cache.sh
+      # and the resolved upstream commit with a restore-key fallback to the newest previous
+      # build, so a flag change still saves its tree, while the next run fetches the update
+      # with git and rebuilds incrementally.
       - name: Cache WebKit WinCairo source and build
         uses: actions/cache@v4
         with:
@@ -69,7 +69,7 @@ jobs:
             C:\webkit-src
             !C:\webkit-src\WebKitBuild
             C:\webkit-src\WebKitBuild\Release
-          key: wincairo-plain-v3-${{ runner.os }}-${{ hashFiles('.github/workflows/build-webkit-runners.yml') }}-${{ steps.webkit.outputs.sha }}
+          key: wincairo-plain-v3-${{ runner.os }}-${{ hashFiles('.github/workflows/build-webkit-runners.yml', 'ci/reset-webkit-build-cache.sh') }}-${{ steps.webkit.outputs.sha }}
           restore-keys: |
             wincairo-plain-v3-${{ runner.os }}-
 
@@ -120,6 +120,7 @@ jobs:
           set +e
           (
             set -uo pipefail
+            source ci/reset-webkit-build-cache.sh
             export WEBKIT_LIBRARIES="${WEBKIT_SRC}/WebKitLibraries/win"
             VCPKG_DIR=""
             for d in "${VCPKG_ROOT:-}" "${VCPKG_INSTALLATION_ROOT:-}" "/c/vcpkg" "C:/vcpkg"; do
@@ -185,13 +186,17 @@ jobs:
             # with ThinLTO codegen capped at 2 threads per link for the 16 GB runner.
             LTO_LIMIT_ARGS="--cmakeargs=-DCMAKE_EXE_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_SHARED_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_MODULE_LINKER_FLAGS=/opt:lldltojobs=2"
             PERF_ARGS="--cmakeargs=-DUSE_SKIA=ON --cmakeargs=-DDEVELOPER_MODE=OFF --cmakeargs=-DLTO_MODE=thin ${LTO_LIMIT_ARGS}"
+            BUILD_ARGS="--release --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS} ${PERF_ARGS}"
             if grep -q -- "--wincairo" Tools/Scripts/build-webkit; then
-              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --wincairo --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS} ${PERF_ARGS}
-            else
-              CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit --release \
-                --cmakeargs=-DENABLE_API_TESTS=OFF --cmakeargs=-DENABLE_LAYOUT_TESTS=OFF ${JIT_ARGS} ${PERF_ARGS}
+              BUILD_ARGS="--wincairo ${BUILD_ARGS}"
             fi
+            # A cached tree may have been configured with build-webkit's -DDEVELOPER_MODE=ON;
+            # ci/reset-webkit-build-cache.sh deletes its contents except vcpkg_installed
+            # (checkout and vcpkg packages stay) so ThinLTO with -DDEVELOPER_MODE=OFF can
+            # reconfigure and rebuild it from scratch.
+            WK_BUILD="${WEBKIT_SRC}/WebKitBuild/Release"
+            reset_webkit_build_identity "${WK_BUILD}" "${BUILD_ARGS}"
+            CC=clang-cl CXX=clang-cl perl Tools/Scripts/build-webkit ${BUILD_ARGS}
           ) 2>&1 | tee webkit-build.log
           code=${PIPESTATUS[0]}
           if [ "${code}" -ne 0 ]; then

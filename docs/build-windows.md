@@ -96,7 +96,21 @@ test tools (TestWebKitAPI and WebKitTestRunner). This browser does not need them
   `Source/cmake/WebKitCompilerFlags.cmake` enables its clang-cl LTO branch (`-flto=thin` for C/C++
   compilation, `/opt:lldlto=2` for the lld-link linker the Windows build already uses) only when
   `LTO_MODE` is set and `DEVELOPER_MODE` is OFF. `--cmakeargs` are appended after
-  build-webkit's own flags, so the later `-DDEVELOPER_MODE=OFF` wins. ThinLTO optimizes
+  build-webkit's own flags, so the later `-DDEVELOPER_MODE=OFF` wins. The Windows WebKit port
+  already compiles with LLVM `clang-cl` (Clang 20.1.8 on CI) and links with `lld-link`;
+  ThinLTO uses those LLVM tools. Upstream WebKit's `Source/cmake/WebKitCommon.cmake` records the
+  build identity variables (including `DEVELOPER_MODE`) in
+  `WebKitBuild/Release/.webkit-config-stamp` and refuses to reconfigure an existing build
+  directory when one changes (`DEVELOPER_MODE changed from 'ON' to 'OFF'. ... Delete the
+  build directory and reconfigure.`). `ci/platforms/windows.sh` and the standalone WebKit
+  workflow use the shared `ci/reset-webkit-build-cache.sh` helper for this; `ci/platforms/windows.ps1`
+  has the same logic inline. They delete the contents of the build directory except
+  `vcpkg_installed` (`CMakeCache.txt`, `CMakeFiles`, ninja files, `.webkit-config-stamp`, the
+  build marker, generated files and old outputs) before `build-webkit` runs on a cached tree
+  whose `DEVELOPER_MODE` differs from the requested one. The checkout and vcpkg packages stay;
+  CMake reconfigures and ninja builds everything with the new flags. For the manual command
+  above on an existing `WebKitBuild\Release` tree, delete everything in that folder except
+  `vcpkg_installed` first if WebKit stops with `DEVELOPER_MODE changed from 'ON' to 'OFF'`. ThinLTO optimizes
   JavaScriptCore, WebCore and WebKit2 across translation units, which is expected to speed up
   JavaScript and WebAssembly execution and page rendering (not measured yet). The three
   `-DCMAKE_*_LINKER_FLAGS=/opt:lldltojobs=2` arguments cap ThinLTO codegen at two threads per
@@ -159,12 +173,15 @@ Notes:
   `DEVELOPER_MODE=OFF`, `LTO_MODE=thin` and `/opt:lldltojobs=2`); set `WEBKIT_ARGS` to override
   them. Changing the
   flags changes `.gwb-webkit-build-id`, so the next build reconfigures and rebuilds the WebKit
-  tree (switching to LTO triggers a full WebKit rebuild).
+  tree; when `DEVELOPER_MODE` changed, the script first deletes the contents of the old build
+  directory except `vcpkg_installed` because upstream WebKit refuses to change identity
+  variables in an existing build directory (switching to LTO triggers a full WebKit rebuild).
   The GitHub Actions Build workflow keeps this checkout and build tree in a rolling cache
-  (`wincairo-v3-…`). Cache keys include a hash of `ci/platforms/windows.sh`, so a flag change
+  (`wincairo-v3-…`). Cache keys include a hash of `ci/platforms/windows.sh` and
+  `ci/reset-webkit-build-cache.sh`, so a flag change
   misses the exact key and saves its rebuilt tree instead of being treated as an exact hit: a
-  successful build saves `…-<windows.sh hash>-<upstream commit>-done`, a failed build saves
-  `…-<windows.sh hash>-<upstream commit>-wip-<run id>`, and restore picks the newest entry by
+  successful build saves `…-<script hash>-<upstream commit>-done`, a failed build saves
+  `…-<script hash>-<upstream commit>-wip-<run id>`, and restore picks the newest entry by
   prefix (any commit/flags). When upstream moved, the cached checkout is updated with git and
   `build-webkit` rebuilds incrementally; a retry that completes a partial cache saves the
   finished `-done` entry.
@@ -366,15 +383,26 @@ source with `ENABLE_CONTENT_EXTENSIONS=ON` and the JIT CMake flags, compiles and
 native Win32/GDI+ frontend and `engine/windows/engine_wincairo.cpp` against the WinCairo C API
 with MSVC, strips debug symbols/import libraries/test tools from the package and uploads
 `webkit-browser-windows-<run-id>.zip`. The build scripts now also pass Skia, production ThinLTO
-(`DEVELOPER_MODE=OFF`, `LTO_MODE=thin`) and `/opt:lldltojobs=2`; this configuration has not
-run in CI yet.
+(`DEVELOPER_MODE=OFF`, `LTO_MODE=thin`) and `/opt:lldltojobs=2`. The first CI run with these
+flags (run 51941823168) failed during CMake configure, before any compilation, because the
+restored cache tree was configured with `DEVELOPER_MODE=ON` and upstream WebKit's identity
+guard rejects changing it to OFF. The build scripts now delete the contents of the old build
+directory except `vcpkg_installed` in that case; the next CI run must confirm the full ThinLTO
+rebuild and links.
 
 The release 42 Windows package (run 51849343524, built before the ThinLTO flags were added) was
 inspected here: `WebKit2.dll` contains Skia symbols and no `cairo_` symbols, there are no Cairo
-DLLs, and `JavaScriptCore.dll` contains FTL, DFG, B3 and OMG/BBQ/IPInt JIT code. The Skia
+DLLs, and `JavaScriptCore.dll` contains FTL, DFG, B3 and OMG/BBQ/IPInt JIT code. The Windows
+WebKit port already builds with LLVM `clang-cl` 20.1.8 (shown by the failed run's configure
+log) and links with `lld-link` (CMake's clang-cl linker selection; earlier inspection of the
+release 42 DLLs showed lld-linked binaries). The Skia
 pinning and ThinLTO flags were checked with CMake 4.5.1 on a minimal project (the later
-`-DDEVELOPER_MODE=OFF` wins over `-DDEVELOPER_MODE=ON`; `LTO_MODE=thin`), and the changed
-scripts and workflows pass their syntax checks here. The full WebKit ThinLTO compile/link and
+`-DDEVELOPER_MODE=OFF` wins over `-DDEVELOPER_MODE=ON`; `LTO_MODE=thin`), the cache-reset
+logic of `ci/reset-webkit-build-cache.sh` was tested on fake build trees (ON to OFF, OFF to
+OFF, CRLF stamps, cache-only fallback using the real `DEVELOPER_MODE:UNINITIALIZED=...` cache
+format, missing files, `vcpkg_installed` kept and old outputs removed), a CMake 4.5.1 mock
+reproduced upstream's identity-guard error and the clean reconfigure after the reset, and the
+changed scripts and workflows pass their syntax checks here. The full WebKit ThinLTO compile/link and
 the resulting JavaScript/WebAssembly speed were not run in this sandbox (no Windows toolchain);
 the next CI `Build` run must confirm them.
 

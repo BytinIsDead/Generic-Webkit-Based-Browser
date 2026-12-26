@@ -22,6 +22,10 @@
 set -euo pipefail
 
 SRC="${SRC:?SRC is required}"
+# Shared with the standalone WebKit workflow: reset a cached build tree whose DEVELOPER_MODE
+# differs from the requested one (upstream WebKitCommon.cmake refuses to change identity
+# variables in an existing build directory).
+source "${SRC}/ci/reset-webkit-build-cache.sh"
 WORKDIR="${WORKDIR:-$(cd "${SRC}/.." && pwd)}"
 ARTIFACTS="${ARTIFACTS:-${WORKDIR}/artifacts/windows}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
@@ -187,7 +191,10 @@ else
         # parallel ThinLTO codegen threads per link so the links fit in a 16 GB CI runner; the
         # CI build steps also set WEBKIT_NINJA_LINK_MAX=1 to link one target at a time.
         # Changing these flags changes BUILD_ID, so the cached build tree is reconfigured and
-        # rebuilt (a full WebKit rebuild).
+        # rebuilt (a full WebKit rebuild). reset_webkit_build_identity (ci/reset-webkit-build-cache.sh,
+        # called below) deletes the contents of a reused tree that was configured with a
+        # different DEVELOPER_MODE (keeping vcpkg_installed), because upstream
+        # WebKitCommon.cmake refuses to change identity variables in place.
         LTO_LIMIT_ARGS="--cmakeargs=-DCMAKE_EXE_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_SHARED_LINKER_FLAGS=/opt:lldltojobs=2 --cmakeargs=-DCMAKE_MODULE_LINKER_FLAGS=/opt:lldltojobs=2"
         PERF_ARGS="--cmakeargs=-DUSE_SKIA=ON --cmakeargs=-DDEVELOPER_MODE=OFF --cmakeargs=-DLTO_MODE=thin ${LTO_LIMIT_ARGS}"
         if grep -q -- "--wincairo" "${WEBKIT_SRC}/Tools/Scripts/build-webkit" 2>/dev/null; then
@@ -284,6 +291,7 @@ else
         esac
 
         echo "[windows] building upstream WebKit Windows port (perl Tools/Scripts/build-webkit ${BUILD_ARGS}) -- incremental when a previous build tree exists, a cold build can take hours"
+        reset_webkit_build_identity "${WEBKIT_BUILD_DIR}" "${BUILD_ARGS}"
         (cd "${WEBKIT_SRC}" && WEBKIT_LIBRARIES="${WEBKIT_LIBRARIES}" perl Tools/Scripts/build-webkit ${BUILD_ARGS})
         # The browser is built with CMake; let CMake pick the default MSVC compiler.
         unset CC CXX

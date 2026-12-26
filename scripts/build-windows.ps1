@@ -18,7 +18,9 @@
     BBQ/OMG JIT flags) and the production ThinLTO flags (-DDEVELOPER_MODE=OFF
     -DLTO_MODE=thin, /opt:lldltojobs=2) through --cmakeargs. Current upstream defaults for x86_64 Windows already
     enable Skia and the JIT tiers; build-webkit forces DEVELOPER_MODE=ON, so
-    DEVELOPER_MODE=OFF is needed to enable WebKit's clang-cl LTO branch.
+    DEVELOPER_MODE=OFF is needed to enable WebKit's clang-cl LTO branch. Upstream WebKit
+    refuses to change DEVELOPER_MODE in an existing build tree; delete everything in
+    C:\WebKit\WebKitBuild\Release except vcpkg_installed before reconfiguring with it.
 
     The build output lives under C:\WebKit\WebKitBuild\Release (set WEBKIT_WINCAIRO_ROOT to that
     folder). Current upstream WebKit copies the public C API headers to WebKit\Headers\WebKit\*.h,

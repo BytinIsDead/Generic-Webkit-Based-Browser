@@ -59,6 +59,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
 | `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions, Skia, JIT tiers and production ThinLTO on) + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
+| `ci/reset-webkit-build-cache.sh` | shared helper: clears a cached WinCairo build tree whose `DEVELOPER_MODE` differs from the requested one (keeps `vcpkg_installed`) |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` (Release by default) + APK copy |
 | `ci/platforms/ios.sh` | `xcodebuild archive`/export IPA, or simulator build without signing |
 | `.github/workflows/build.yml` | hosted builds for unix (Debian sid container), windows, android (macOS and iOS jobs temporarily disabled; local platform scripts remain) |
@@ -103,13 +104,21 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   `USE_SKIA=ON`, `DEVELOPER_MODE=OFF`, `LTO_MODE=thin` and `/opt:lldltojobs=2` in the three
   `CMAKE_*_LINKER_FLAGS`); set `WEBKIT_ARGS` to override them. Changing the flags changes the
   build marker, so `build-webkit` reconfigures and rebuilds the WebKit tree (the switch to
-  production ThinLTO triggers a full WebKit rebuild). The CI build steps set
+  production ThinLTO triggers a full WebKit rebuild). Upstream `WebKitCommon.cmake` refuses to
+  change identity variables (such as `DEVELOPER_MODE`) in an existing build directory, so the
+  scripts check `.webkit-config-stamp` (and `CMakeCache.txt`) and delete the contents of the
+  build directory except `vcpkg_installed` before reconfiguring a cached tree with a different
+  `DEVELOPER_MODE`; the checkout and vcpkg packages stay. `ci/platforms/windows.sh` and the
+  standalone WebKit workflow use the shared `ci/reset-webkit-build-cache.sh` helper for this;
+  `ci/platforms/windows.ps1` has the same logic inline. The CI
+  build steps set
   `WEBKIT_NINJA_LINK_MAX=1` so only one target links at a time on the 16 GB runner.
 * The Build workflow caches the checkout and Release tree with
-  `restore-keys: wincairo-v3-<os>-`. Cache keys include a hash of `ci/platforms/windows.sh`
-  (`wincairo-v3-<os>-<script hash>-<commit>-done`), so a flag change misses the exact key and
-  saves its rebuilt tree; restore-keys still restore the newest cache by prefix (any
-  commit/flags), update it with git and rebuild incrementally from the files already compiled.
+  `restore-keys: wincairo-v3-<os>-`. Cache keys include a hash of `ci/platforms/windows.sh` and
+  `ci/reset-webkit-build-cache.sh` (`wincairo-v3-<os>-<script hash>-<commit>-done`), so a flag
+  change misses the exact key and saves its rebuilt tree; restore-keys still restore the newest
+  cache by prefix (any commit/flags), update it with git and rebuild incrementally from the
+  files already compiled.
   A failed job saves its partial tree as `...-<script hash>-<commit>-wip-<run_id>`. A retry that
   completes a partially cached commit saves the finished tree as `-done`, so its progress is
   persisted.
@@ -121,7 +130,9 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   updated by that workflow; the `Release` workflow still publishes normal browser builds.
 * The standalone `build-webkit-runners.yml` workflow uses its own cache prefix
   (`wincairo-plain-v3-...`) because it builds WinCairo without content extensions; it
-  must not replace the content-extension-enabled cache used by the browser build.
+  must not replace the content-extension-enabled cache used by the browser build. Its build
+  step applies the same CMake cache reset when the cached tree has a different
+  `DEVELOPER_MODE`.
 | `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
 | `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |
 
