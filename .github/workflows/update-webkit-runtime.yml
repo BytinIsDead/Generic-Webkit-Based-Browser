@@ -101,7 +101,24 @@ jobs:
           if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
             choco install -y --no-progress llvm || true
           fi
+          if ! command -v ninja >/dev/null 2>&1; then
+            choco install -y --no-progress ninja || true
+          fi
+          if ! command -v ninja >/dev/null 2>&1; then
+            vs_ninja="$(find "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" \
+              -path '*/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe' -type f 2>/dev/null | head -n1 || true)"
+            if [ -n "${vs_ninja}" ]; then
+              cygpath -w "$(dirname "${vs_ninja}")" >> "${GITHUB_PATH}"
+            fi
+          fi
           git config --global core.autocrlf input
+
+      # Compile cache for the browser's own C++ sources, shared with build.yml (same repo,
+      # same MSVC toolchain). Ninja is requested only for the browser build so CMake can use
+      # CMAKE_CXX_COMPILER_LAUNCHER=sccache; the WebKit tree stays cached as before.
+      - name: Set up sccache
+        if: steps.existing.outputs.found != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Build WinCairo runtime and Windows package
         id: runtime_build
@@ -120,6 +137,8 @@ jobs:
           WEBKIT_SHA: ${{ steps.webkit.outputs.sha }}
           # One link at a time keeps the ThinLTO links inside the 16 GB runner.
           WEBKIT_NINJA_LINK_MAX: '1'
+          CMAKE_GENERATOR: Ninja
+          SCCACHE_GHA_ENABLED: 'true'
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-runtime-build.log

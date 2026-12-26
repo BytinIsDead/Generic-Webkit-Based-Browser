@@ -25,15 +25,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Reuse the ccache directory between runs (the Debian container itself is ephemeral).
+      - name: Restore Unix ccache
+        id: unix-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-done
+          restore-keys: |
+            gwb-unix-ccache-v1-${{ runner.os }}-
+
       - name: Build and test in Debian sid (WPE WebKit 2.54 + X11 + cairo)
+        id: unix_build
         shell: bash
         run: |
           set +e
+          mkdir -p "${RUNNER_TEMP}/gwb-unix-ccache"
           BUILD_DIR=/tmp/build-unix BUILD_TYPE=Release docker run --rm \
             --volume "${GITHUB_WORKSPACE}:/src" --workdir /src \
+            --volume "${RUNNER_TEMP}/gwb-unix-ccache:/ccache" \
             --env BUILD_DIR=/tmp/build-unix --env BUILD_TYPE=Release \
+            --env CCACHE_DIR=/ccache --env CCACHE_COMPRESS=true --env CCACHE_MAXSIZE=300M \
             debian:sid bash -lc 'bash ci/unix-container.sh' 2>&1 | tee unix-build.log
           code=${PIPESTATUS[0]}
+          # The container runs as root; give the ccache files back to the runner user so cache
+          # saving and workspace cleanup keep working.
+          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/gwb-unix-ccache" || true
           if [ "${code}" -ne 0 ]; then
             bash ci/annotate-log.sh unix-build.log 40
             exit "${code}"
@@ -47,3 +64,19 @@ jobs:
           path: unix-build.log
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Save Unix ccache (completed)
+        if: success() && steps.unix-ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-done
+
+      - name: Save Unix ccache (partial)
+        if: failure() && steps.unix_build.outcome == 'failure' && steps.unix-ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-wip-${{ github.run_id }}

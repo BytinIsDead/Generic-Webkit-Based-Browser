@@ -18,6 +18,8 @@
 #   WEBKIT_SHA        exact upstream commit to check out (optional; overrides WEBKIT_REF)
 #   SKIP_WEBKIT_BUILD 1 to reuse an existing WinCairo build without updating WebKit
 #   WEBKIT_ARGS       extra arguments for build-webkit (default: --release with content extensions, Skia, JIT and production ThinLTO)
+#   CMAKE_GENERATOR   CMake generator for the browser build (CI sets Ninja so CMake uses sccache;
+#                     the default lets CMake pick Visual Studio)
 
 set -euo pipefail
 
@@ -48,6 +50,49 @@ if [[ -n "${BUILD_CMD:-}" ]]; then
     bash -c "${BUILD_CMD}"
     exit 0
 fi
+
+# Load the MSVC environment (cl.exe, Windows SDK headers/libraries) from vcvars64.bat. Needed
+# for clang-cl/WebKit and for CMake's Ninja generator with MSVC; the Visual Studio generator
+# locates the toolchain itself. Safe to call more than once.
+load_msvc_env() {
+    [[ -n "${MSVC_ENV_LOADED:-}" ]] && return 0
+    local VSW="" cand
+    for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+        [[ -f "$cand" ]] && VSW="$cand" && break
+    done
+    [[ -n "${VSW}" ]] || return 0
+    local VSPATH VSPATH_POSIX VCVARS VCVARS_W _win_path entry posix_entry
+    local -a _entries
+    VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+    [[ -n "${VSPATH}" ]] || return 0
+    VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
+    VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
+    VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
+    if [[ -f "${VCVARS}" ]]; then
+        echo "[windows] loading MSVC environment from ${VCVARS_W}"
+        while IFS='=' read -r key val; do
+            # cmd set includes names bash cannot export, e.g. ProgramFiles(x86).
+            [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+            export "${key}=${val}"
+        done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
+        # vcvars sets PATH as a Windows semicolon list, exported as "Path".
+        # Convert it back to a POSIX PATH so bash can find commands; MSYS
+        # converts it for native tools again.
+        _win_path="${Path:-${PATH:-}}"
+        PATH=""
+        IFS=';' read -r -a _entries <<< "${_win_path}"
+        for entry in "${_entries[@]}"; do
+            [[ -n "${entry}" ]] || continue
+            posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
+            PATH="${PATH:+${PATH}:}${posix_entry}"
+        done
+        unset Path 2>/dev/null || true
+        export PATH
+        MSVC_ENV_LOADED=1
+    else
+        echo "[windows] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
+    fi
+}
 
 winCairoDll() {
     for sub in bin bin64 bin32; do
@@ -238,41 +283,7 @@ else
                 echo "[windows] VCPKG_ROOT=${VCPKG_ROOT}"
 
                 # Load the MSVC environment (Windows SDK + MSVC headers/libs) for clang-cl.
-                VSW=""
-                for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
-                    [[ -f "$cand" ]] && VSW="$cand" && break
-                done
-                if [[ -n "${VSW}" ]]; then
-                    VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
-                    if [[ -n "${VSPATH}" ]]; then
-                        VSPATH_POSIX="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
-                        VCVARS="${VSPATH_POSIX}/VC/Auxiliary/Build/vcvars64.bat"
-                        VCVARS_W="$(cygpath -w "${VCVARS}" 2>/dev/null || echo "${VCVARS}")"
-                        if [[ -f "${VCVARS}" ]]; then
-                            echo "[windows] loading MSVC environment from ${VCVARS_W}"
-                            while IFS='=' read -r key val; do
-                                # cmd set includes names bash cannot export, e.g. ProgramFiles(x86).
-                                [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-                                export "${key}=${val}"
-                            done < <(cmd //c "call \"${VCVARS_W}\" >nul && set" 2>/dev/null | tr -d '\r')
-                            # vcvars sets PATH as a Windows semicolon list, exported as "Path".
-                            # Convert it back to a POSIX PATH so bash can find commands; MSYS
-                            # converts it for native tools again.
-                            _win_path="${Path:-${PATH:-}}"
-                            PATH=""
-                            IFS=';' read -r -a _entries <<< "${_win_path}"
-                            for entry in "${_entries[@]}"; do
-                                [[ -n "${entry}" ]] || continue
-                                posix_entry="$(cygpath -u "${entry}" 2>/dev/null || echo "${entry}")"
-                                PATH="${PATH:+${PATH}:}${posix_entry}"
-                            done
-                            unset Path 2>/dev/null || true
-                            export PATH
-                        else
-                            echo "[windows] warning: vcvars64.bat not found at ${VCVARS_W}" >&2
-                        fi
-                    fi
-                fi
+                load_msvc_env
 
                 # Upstream Windows docs put XAMPP's Perl and Apache first and LLVM (clang-cl) on PATH.
                 for d in "/c/xampp/perl/bin" "/c/xampp/apache/bin" "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
@@ -312,6 +323,21 @@ WEBKIT_INCLUDE_DIR="$(winCairoIncludeDir || true)"
 # Step 2: build the browser against the WinCairo tree.
 # ---------------------------------------------------------------------------
 export WEBKIT_WINCAIRO_ROOT="${WEBKIT_BUILD_DIR}"
+
+# Ninja is needed for the Ninja generator (used with sccache). If it is missing, fall back to
+# the default generator so the browser build still works without a compiler cache.
+if [[ "${CMAKE_GENERATOR:-}" == "Ninja" ]] && ! command -v ninja >/dev/null 2>&1; then
+    echo "[windows] warning: ninja not found; using the default CMake generator without sccache" >&2
+    unset CMAKE_GENERATOR
+fi
+
+# CMake's Ninja generator with MSVC needs cl.exe and the SDK variables in the environment.
+# When the WebKit step was skipped (up-to-date cache) vcvars has not been loaded yet.
+if [[ "${CMAKE_GENERATOR:-}" == "Ninja" ]] && ! command -v cl.exe >/dev/null 2>&1; then
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW*|MSYS*|CYGWIN*) load_msvc_env ;;
+    esac
+fi
 
 echo "[windows] browser build via scripts/build-windows.ps1 or CMake"
 BROWSER_BUILT=0

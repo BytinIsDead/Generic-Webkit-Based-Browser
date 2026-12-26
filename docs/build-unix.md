@@ -237,6 +237,11 @@ the shared-memory fallback.
 ```
 
 `scripts/build-unix.sh` checks the pkg-config modules first and prints what is missing.
+`build-unix` is reused between runs, so only changed files are compiled and linked again.
+When `ccache` or `sccache` is in `PATH`, CMake uses it as the compiler launcher for the
+browser's own sources (Makefile/Ninja generators only); set `WB_COMPILER_CACHE=OFF` to
+disable this. The CI container installs `ccache` and keeps its cache directory
+(`CCACHE_DIR`) between GitHub Actions runs.
 Environment variables:
 
 | Variable | Default | Purpose |
@@ -245,6 +250,7 @@ Environment variables:
 | `BUILD_TYPE` | `Release` | CMake build type |
 | `JOBS` | CPU count | Parallel build jobs |
 | `WB_UNIX_LTO` | `ON` | Link-time optimization (`-flto`) |
+| `WB_COMPILER_CACHE` | `ON` | Use `ccache`/`sccache` as compiler launcher when available |
 | `BUILD_ARGS` | (unset) | Extra CMake arguments |
 | `PKG_CONFIG_PATH` | (system) | Where pkg-config finds WPE WebKit and other libraries |
 | `WEBKIT_BROWSER_DATA_DIR` | `$XDG_DATA_HOME/gwb` or `~/.local/share/gwb` | Profile, settings, history, filter lists and cache |

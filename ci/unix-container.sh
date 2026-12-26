@@ -9,13 +9,14 @@ export DEBIAN_FRONTEND=noninteractive
 echo "::group::Install Debian sid build dependencies"
 apt-get update
 apt-get install -y --no-install-recommends \
-    build-essential cmake ninja-build pkg-config python3 ca-certificates \
+    build-essential cmake ninja-build ccache pkg-config python3 ca-certificates \
     libwpewebkit-2.0-dev libx11-dev libcairo2-dev libegl-dev libgles-dev libgl-dev libsoup-3.0-dev
 echo "::endgroup::"
 
 echo "Toolchain and library versions:"
 c++ --version | head -n 1
 cmake --version | head -n 1
+ccache --version | head -n 1
 pkg-config --modversion wpe-webkit-2.0 wpe-platform-2.0 x11 cairo-xlib egl glesv2 libsoup-3.0
 
 BUILD_DIR="${BUILD_DIR:-/tmp/build-unix}" BUILD_TYPE="${BUILD_TYPE:-Release}" bash scripts/build-unix.sh

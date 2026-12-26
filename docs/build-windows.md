@@ -185,6 +185,16 @@ Notes:
   prefix (any commit/flags). When upstream moved, the cached checkout is updated with git and
   `build-webkit` rebuilds incrementally; a retry that completes a partial cache saves the
   finished `-done` entry.
+* The browser's own compiled objects are cached too (the WebKit tree cache above is separate):
+  the Windows CI jobs (`build.yml`, `update-webkit-runtime.yml`) install `sccache` with
+  `mozilla-actions/sccache-action` (GitHub Actions cache storage, `SCCACHE_GHA_ENABLED=true`)
+  and set `CMAKE_GENERATOR=Ninja` for the browser build, so CMake passes
+  `CMAKE_CXX_COMPILER_LAUNCHER=sccache` and MSVC compilations with `/GL` hit the cache; the
+  final `/LTCG` link still runs. `ci/platforms/windows.sh` loads the MSVC environment before
+  the browser build when the WebKit step was skipped because the restored cache was already
+  up to date. The Unix CI jobs use a mounted `ccache` directory saved with `actions/cache`,
+  and the Android job enables the Gradle build cache (`org.gradle.caching=true`) reusing the
+  Gradle user home cached by `setup-gradle`.
 * Long builds must not run in a session that can drop. On a build host, start it inside a detached
   `screen` session and poll for a completion marker:
 
@@ -242,6 +252,16 @@ WinCairo `bin` files must be next to the exe or on `PATH`. The CI package
 (`ci/platforms/windows.sh`) does all of this automatically and additionally strips debug symbols,
 import libraries and WebKit's own test/developer tools.
 
+`build-cmake` is reused between runs, so the Visual Studio generator rebuilds only changed
+files. To cache compiled objects across clean build directories, install `sccache` and use the
+Ninja generator from an x64 Native Tools Command Prompt (`set CMAKE_GENERATOR=Ninja`); CMake
+sets `CMAKE_CXX_COMPILER_LAUNCHER=sccache` automatically (`WB_COMPILER_CACHE=ON` by default,
+`-DWB_COMPILER_CACHE=OFF` disables it). Only Ninja/Makefile generators support the compiler
+launcher; the Visual Studio generator ignores it. With MSVC only sccache is used (ccache is
+used for GCC/Clang; the option skips ccache with MSVC). MSVC Release `/GL` and `/LTCG` stay
+enabled, so sccache caches the per-file objects while the linker still runs the whole-program
+code generation.
+
 Release builds are speed-optimized: `browser_core`, `browser_engine` and `webkit-browser` all
 compile with MSVC `/O2 /Gy /Gw /GL` and the executable links with `/LTCG /OPT:REF /OPT:ICF`.
 CMake defaults to `Release`, and CI builds only `Release` (never Debug).
@@ -263,6 +283,7 @@ CMake variables:
 | `WEBKIT_WINCAIRO_INCLUDE_DIR` | Directory that contains the `WebKit` header folder (overrides detection). |
 | `WEBKIT_WINCAIRO_LIBRARY_DIR` | Directory that contains `WebKit2.lib` (overrides detection). |
 | `WB_ENABLE_ASAN` | Builds with AddressSanitizer (MSVC: not supported by this flag; use GCC/Clang on other platforms). |
+| `WB_COMPILER_CACHE` | `ON` by default: use `sccache` (or `ccache` for GCC/Clang) as `CMAKE_CXX_COMPILER_LAUNCHER` when found, for Makefile/Ninja generators only; `OFF` disables it. |
 
 If CMake reports `WebKit WinCairo was not found`, the paths above are wrong: point
 `-DWEBKIT_WINCAIRO_INCLUDE_DIR` at the folder that directly contains the `WebKit` header folder
@@ -490,6 +511,28 @@ and unknown hardware; with `GWB_LOW_END=1` or `0` two hardware-consistency check
 warnings. `windows/src/main.cpp` and `windows/src/shield.cpp` were syntax-checked with
 llvm-mingw Clang against the Windows headers (`-Wall -Wextra`) with no errors (only ignored
 `#pragma comment` pragma warnings); the frontend was not linked or run.
+
+For the caching pass, the WinCairo checkout/build-tree cache already present in `build.yml`,
+`update-webkit-runtime.yml` and `build-webkit-runners.yml` was kept, and compiled-browser
+caches were added: `sccache` (GitHub Actions cache storage) with Ninja for the Windows browser
+build in `build.yml` and `update-webkit-runtime.yml`, a mounted `ccache` directory saved with
+`actions/cache` for the Debian sid Unix container in `build.yml` and `unix.yml`, the Gradle
+build cache (`org.gradle.caching=true`) for Android, and automatic `ccache`/`sccache` launcher
+detection in CMake for Makefile/Ninja builds (`WB_COMPILER_CACHE`, default `ON`).
+`ci/platforms/windows.sh` now loads the MSVC environment from `vcvars64.bat` through a shared
+`load_msvc_env` helper before the browser build when the restored WebKit cache skipped the
+WebKit step, and unsets `CMAKE_GENERATOR` when Ninja is missing. **Checks run here:** the three
+changed workflow YAML files parse with PyYAML; `bash -n` passes for `ci/platforms/windows.sh`,
+`ci/unix-container.sh` and `scripts/build-unix.sh`; CMake 4.5 configure of the real
+`CMakeLists.txt` with fake `sccache`/`ccache` executables in `PATH` printed
+`Compiler cache: .../sccache`, set `CMAKE_CXX_COMPILER_LAUNCHER` to sccache with both present
+and to ccache with only ccache present, and left it unset with `-DWB_COMPILER_CACHE=OFF`
+(including clearing a launcher the option set earlier in the same build directory; a user-set
+`CMAKE_CXX_COMPILER_LAUNCHER` stays; configure then stopped at the missing WPE pkg-config
+modules, expected here). The Unix workflows chown the root-written ccache directory back to
+the runner user after `docker run`. The GitHub
+Actions cache hits, the Windows Ninja/MSVC/sccache build, the Debian container ccache mount and
+the Gradle build cache were not executed here.
 
 The GUI has not been run on Windows in this sandbox: verify the window, hover highlights,
 favicons, tab-strip scrolling and middle-click close, status bar link/zoom text, Find on Page,

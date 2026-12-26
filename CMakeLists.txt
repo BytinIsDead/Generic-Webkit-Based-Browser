@@ -39,6 +39,57 @@ endif()
 option(WB_ENABLE_ASAN "Build with AddressSanitizer (GCC/Clang)" OFF)
 option(WB_BUILD_TESTS "Build the shared-core test program when core/tests/core_tests.cpp exists" ON)
 option(WB_UNIX_LTO "Link-time optimization for the Unix-like (WPE + X11 + cairo) port" ON)
+option(WB_COMPILER_CACHE "Use sccache/ccache as compiler launcher when available" ON)
+
+# Compiler cache for the browser's own C++ sources (core, engine, frontends). This applies only
+# to this project's targets, not to the WebKit engine. Makefile and Ninja generators support
+# CMAKE_<LANG>_COMPILER_LAUNCHER; the Visual Studio and Xcode generators ignore it. With MSVC
+# only sccache is used (it handles MSVC /GL and /LTCG builds); GCC/Clang use sccache or ccache.
+if(NOT DEFINED WB_COMPILER_CACHE_LAUNCHER)
+    set(WB_COMPILER_CACHE_LAUNCHER "" CACHE INTERNAL "Compiler launcher set by WB_COMPILER_CACHE")
+endif()
+set(WB_COMPILER_CACHE_PROGRAM "")
+if(WB_COMPILER_CACHE AND CMAKE_GENERATOR MATCHES "Makefiles|Ninja")
+    # Drop cached find_program results whose executable disappeared (for example a removed ccache).
+    if(WB_SCCACHE_PROGRAM AND NOT EXISTS "${WB_SCCACHE_PROGRAM}")
+        unset(WB_SCCACHE_PROGRAM CACHE)
+    endif()
+    if(WB_CCACHE_PROGRAM AND NOT EXISTS "${WB_CCACHE_PROGRAM}")
+        unset(WB_CCACHE_PROGRAM CACHE)
+    endif()
+    find_program(WB_SCCACHE_PROGRAM sccache)
+    find_program(WB_CCACHE_PROGRAM ccache)
+    if(WB_SCCACHE_PROGRAM)
+        set(WB_COMPILER_CACHE_PROGRAM "${WB_SCCACHE_PROGRAM}")
+    elseif(NOT MSVC AND WB_CCACHE_PROGRAM)
+        set(WB_COMPILER_CACHE_PROGRAM "${WB_CCACHE_PROGRAM}")
+    endif()
+endif()
+if(WB_COMPILER_CACHE_PROGRAM)
+    foreach(wb_lang CXX OBJCXX)
+        if(NOT DEFINED CMAKE_${wb_lang}_COMPILER_LAUNCHER
+            OR CMAKE_${wb_lang}_COMPILER_LAUNCHER STREQUAL ""
+            OR CMAKE_${wb_lang}_COMPILER_LAUNCHER STREQUAL "${WB_COMPILER_CACHE_LAUNCHER}")
+            set(CMAKE_${wb_lang}_COMPILER_LAUNCHER "${WB_COMPILER_CACHE_PROGRAM}"
+                CACHE STRING "Compiler launcher for ${wb_lang}" FORCE)
+        endif()
+    endforeach()
+    set(WB_COMPILER_CACHE_LAUNCHER "${WB_COMPILER_CACHE_PROGRAM}" CACHE INTERNAL
+        "Compiler launcher set by WB_COMPILER_CACHE" FORCE)
+    message(STATUS "Compiler cache: ${WB_COMPILER_CACHE_PROGRAM}")
+else()
+    # Option disabled, no cache program found, or an unsupported generator: drop only the
+    # launcher this option set earlier and keep a launcher the user set explicitly.
+    foreach(wb_lang CXX OBJCXX)
+        if(WB_COMPILER_CACHE_LAUNCHER
+            AND DEFINED CMAKE_${wb_lang}_COMPILER_LAUNCHER
+            AND CMAKE_${wb_lang}_COMPILER_LAUNCHER STREQUAL "${WB_COMPILER_CACHE_LAUNCHER}")
+            unset(CMAKE_${wb_lang}_COMPILER_LAUNCHER CACHE)
+            unset(CMAKE_${wb_lang}_COMPILER_LAUNCHER)
+        endif()
+    endforeach()
+    set(WB_COMPILER_CACHE_LAUNCHER "" CACHE INTERNAL "Compiler launcher set by WB_COMPILER_CACHE" FORCE)
+endif()
 
 if(WB_ENABLE_ASAN AND NOT MSVC)
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer)

@@ -87,6 +87,8 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `SKIP_WEBKIT_BUILD` | `0` | `windows.sh`/`windows.ps1`: reuse existing WinCairo build without updating WebKit |
 | `WEBKIT_SRC`, `WEBKIT_BUILD_DIR`, `WEBKIT_LIBRARIES` | under `<workdir>` | Windows WinCairo build |
 | `WEBKIT_REF`, `WEBKIT_SHA` | `main`, (unset) | `windows.sh`/`windows.ps1`: upstream WebKit revision fetched into the checkout with git |
+| `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
+| `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |
 
 ## Incremental Windows builds and caching
 
@@ -133,8 +135,39 @@ The Windows build reuses its WebKit checkout and `WebKitBuild/Release` between r
   must not replace the content-extension-enabled cache used by the browser build. Its build
   step applies the same CMake cache reset when the cached tree has a different
   `DEVELOPER_MODE`.
-| `IOS_TEAM_ID`, `IOS_PROVISIONING_PROFILE`, `IOS_EXPORT_METHOD` | (unset → simulator build) | `ios.sh` |
-| `ANDROID_HOME` | `~/Android/Sdk` | `android.sh` |
+
+## Compiled-browser build caching
+
+The browser's own C++ and Kotlin sources are cached separately from the WebKit tree, so a
+clean checkout does not compile and package unchanged code again:
+
+* **Windows (`build.yml`, `update-webkit-runtime.yml`):** `mozilla-actions/sccache-action`
+  installs `sccache` and stores compiled objects in the GitHub Actions cache backend
+  (`SCCACHE_GHA_ENABLED=true`, shared by both workflows). The build step sets
+  `CMAKE_GENERATOR=Ninja`; `ci/platforms/windows.sh` loads the MSVC environment before the
+  browser build when the WebKit step was skipped (restored up-to-date cache). CMake's
+  `WB_COMPILER_CACHE` option (`ON` by default) then sets
+  `CMAKE_CXX_COMPILER_LAUNCHER=sccache` for `browser_core`, `browser_engine`,
+  `webkit-browser` and `core_tests` only. The Visual Studio generator ignores
+  `CMAKE_CXX_COMPILER_LAUNCHER`, so CI requests Ninja; MSVC `/GL` and `/LTCG` stay enabled,
+  and sccache caches the per-file objects while the linker does the whole-program code
+  generation. The WebKit WinCairo tree is not recompiled and its cache is unchanged.
+* **Unix (`build.yml`, `unix.yml`):** the Debian sid container installs `ccache`; the workflow
+  mounts `${RUNNER_TEMP}/gwb-unix-ccache` at `/ccache` (`CCACHE_DIR=/ccache`,
+  `CCACHE_COMPRESS=true`, `CCACHE_MAXSIZE=300M`) and saves it with `actions/cache` under
+  `gwb-unix-ccache-v1-<os>-<build script hash>-<commit>-done` (failed runs save
+  `-wip-<run_id>`) with `restore-keys: gwb-unix-ccache-v1-<os>-`, so the newest cache from any
+  commit is reused. CMake detects `ccache` and uses it as the compiler launcher.
+* **Android (`build.yml`):** `gradle/actions/setup-gradle@v4` already caches the Gradle user
+  home (dependencies, wrapper and `caches/build-cache-1`); `android/gradle.properties`
+  enables `org.gradle.caching=true`, so task outputs of a clean checkout come from the local
+  Gradle build cache.
+* **Local builds:** `scripts/build-unix.sh` (`build-unix`) and `scripts/build-windows.ps1`
+  (`build-cmake`) keep their build directory between runs. CMake uses `ccache`/`sccache` from
+  `PATH` automatically for Makefile/Ninja builds (`-DWB_COMPILER_CACHE=OFF` disables it). On
+  Windows the Visual Studio generator is incremental in `build-cmake`; to use sccache locally,
+  run from an x64 Native Tools Command Prompt with `sccache` in `PATH` and set
+  `CMAKE_GENERATOR=Ninja`.
 
 GitHub repository secrets: `SSH_PRIVATE_KEY`, `SSH_KNOWN_HOSTS`.
 GitHub repository variables: `RUNNER_HOST_LINUX`, `RUNNER_HOST_MACOS`,

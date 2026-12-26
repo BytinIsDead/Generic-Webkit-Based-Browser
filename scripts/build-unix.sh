@@ -9,6 +9,7 @@ BUILD_DIR="${BUILD_DIR:-${ROOT}/build-unix}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 WB_UNIX_LTO="${WB_UNIX_LTO:-ON}"
+WB_COMPILER_CACHE="${WB_COMPILER_CACHE:-ON}"
 
 if ! command -v pkg-config >/dev/null 2>&1; then
     echo "error: pkg-config is required (install pkgconf or pkg-config)" >&2
@@ -53,6 +54,7 @@ fi
 cmake -S "${ROOT}" -B "${BUILD_DIR}" "${generator[@]}" \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
     -DWB_UNIX_LTO="${WB_UNIX_LTO}" \
+    -DWB_COMPILER_CACHE="${WB_COMPILER_CACHE}" \
     ${BUILD_ARGS:-}
 cmake --build "${BUILD_DIR}" --parallel "${JOBS}" --target webkit-browser core_tests
 

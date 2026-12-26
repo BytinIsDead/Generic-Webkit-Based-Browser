@@ -22,6 +22,10 @@ name: Build
 # resolved upstream WebKit commit, restore-keys fall back to the previous commit), pulls the
 # new upstream revision into that checkout with git and lets build-webkit rebuild incrementally.
 # The cache is also saved when the build fails, so a failed WebKit build resumes where it stopped.
+# The browser's own compiled objects are cached separately: ccache for the Debian sid Unix
+# container (mounted from the runner and saved with actions/cache), sccache (GitHub Actions
+# cache backend) for the Windows browser build with Ninja + MSVC, and the Gradle build cache
+# (org.gradle.caching) for Android.
 
 on:
   push:
@@ -115,15 +119,34 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.ref }}
 
+      # The container filesystem is discarded after docker run --rm. Keep ccache on the runner
+      # in a mounted directory and save it between runs; restore-keys reuse the newest cache
+      # (any commit/flags) because ccache matches compilations by content, not by path.
+      - name: Restore Unix ccache
+        id: unix-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-done
+          restore-keys: |
+            gwb-unix-ccache-v1-${{ runner.os }}-
+
       - name: Build and test in Debian sid (WPE WebKit 2.54 + X11 + cairo)
+        id: unix_build
         shell: bash
         run: |
           set +e
+          mkdir -p "${RUNNER_TEMP}/gwb-unix-ccache"
           BUILD_DIR=/tmp/build-unix BUILD_TYPE=Release docker run --rm \
             --volume "${GITHUB_WORKSPACE}:/src" --workdir /src \
+            --volume "${RUNNER_TEMP}/gwb-unix-ccache:/ccache" \
             --env BUILD_DIR=/tmp/build-unix --env BUILD_TYPE=Release \
+            --env CCACHE_DIR=/ccache --env CCACHE_COMPRESS=true --env CCACHE_MAXSIZE=300M \
             debian:sid bash -lc 'bash ci/unix-container.sh' 2>&1 | tee unix-build.log
           code=${PIPESTATUS[0]}
+          # The container runs as root; give the ccache files back to the runner user so cache
+          # saving and workspace cleanup keep working.
+          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/gwb-unix-ccache" || true
           if [ "${code}" -ne 0 ]; then
             bash ci/annotate-log.sh unix-build.log 40
             exit "${code}"
@@ -153,6 +176,22 @@ jobs:
             dist/webkit-browser-unix-*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Save Unix ccache (completed)
+        if: success() && steps.unix-ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-done
+
+      - name: Save Unix ccache (partial)
+        if: failure() && steps.unix_build.outcome == 'failure' && steps.unix-ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/gwb-unix-ccache
+          key: gwb-unix-ccache-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build-unix.sh', 'ci/unix-container.sh') }}-${{ github.sha }}-wip-${{ github.run_id }}
 
   windows:
     name: Windows build (WinCairo + native Win32 UI)
@@ -223,7 +262,25 @@ jobs:
           if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
             choco install -y --no-progress llvm || true
           fi
+          if ! command -v ninja >/dev/null 2>&1; then
+            choco install -y --no-progress ninja || true
+          fi
+          if ! command -v ninja >/dev/null 2>&1; then
+            vs_ninja="$(find "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" \
+              -path '*/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe' -type f 2>/dev/null | head -n1 || true)"
+            if [ -n "${vs_ninja}" ]; then
+              cygpath -w "$(dirname "${vs_ninja}")" >> "${GITHUB_PATH}"
+            fi
+          fi
           git config --global core.autocrlf input
+
+      # Compile cache for the browser's own C++ sources (core, WinCairo engine and native
+      # frontend); the WebKit WinCairo tree has its own rolling cache above. sccache uses
+      # GitHub Actions cache storage. The browser CMake configure asks for Ninja below
+      # (CMAKE_GENERATOR=Ninja), because the Visual Studio generator does not support
+      # CMAKE_CXX_COMPILER_LAUNCHER. The WebKit build itself stays on its cached tree.
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Build WinCairo and WebKit Browser
         id: wincairo_build
@@ -242,6 +299,10 @@ jobs:
           # Upstream WebKit's Ninja link pool; one link at a time keeps the ThinLTO links
           # inside the 16 GB GitHub-hosted runner.
           WEBKIT_NINJA_LINK_MAX: '1'
+          # Ninja lets CMake use the sccache compiler launcher for the browser build while
+          # MSVC + /GL + /LTCG stay enabled; sccache stores compiled objects in GHA cache.
+          CMAKE_GENERATOR: Ninja
+          SCCACHE_GHA_ENABLED: 'true'
         run: |
           set +e
           bash ci/platforms/windows.sh 2>&1 | tee windows-build.log
@@ -338,6 +399,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      # setup-gradle@v4 caches the Gradle user home (~/.gradle: dependencies, wrapper and the
+      # local build cache in caches/build-cache-1) between runs. android/gradle.properties
+      # enables org.gradle.caching=true, so task outputs of a clean checkout are restored from
+      # that build cache instead of being compiled and packaged again.
       - name: Build release APK
         shell: bash
         run: |
