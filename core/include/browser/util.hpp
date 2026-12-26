@@ -35,6 +35,16 @@ std::string dirName(const std::string& path);
 std::string baseName(const std::string& path);
 std::string extensionOf(const std::string& path);
 std::string getEnv(const std::string& name);
+struct HardwareInfo {
+    unsigned int cpuCount = 0;          // logical processors; 0 when unknown
+    unsigned long long memoryBytes = 0; // total physical RAM; 0 when unknown
+};
+// Logical processor count and total physical RAM, detected once per process.
+HardwareInfo hardwareInfo();
+// Tab unloading threshold: true when the machine has fewer than 2 CPU cores or 4 GB of RAM
+// or less. GWB_LOW_END=1 forces true and GWB_LOW_END=0 forces false.
+bool tabUnloadLowHardware(unsigned int cpuCount, unsigned long long memoryBytes);
+bool tabUnloadLowHardware();
 // True on low-end machines: 4 GB of RAM or less, or two CPU cores or fewer. The GWB_LOW_END
 // environment variable (1/0) overrides the detection.
 bool lowEndDevice();

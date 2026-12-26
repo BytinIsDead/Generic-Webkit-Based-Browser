@@ -73,8 +73,9 @@ Included:
   idle tabs, clear history), JavaScript dialogs, popup blocker, process-crash auto-reload guard,
   error banner.
 - Automatic tab unloading: idle background tabs free their WPE engine and reload when selected.
-  The idle limit is 2 minutes on a low-end machine and 15 minutes otherwise, or about 10 seconds
-  when Linux `/proc/meminfo` reports less than 256 MB of `MemAvailable`. The active tab, loading
+  The idle limit is 2 minutes on a machine with fewer than 2 CPU cores or 4 GB RAM or less
+  (`browser::util::tabUnloadLowHardware()`), and 15 minutes otherwise, or about 10 seconds when
+  Linux `/proc/meminfo` reports less than 256 MB of `MemAvailable`. The active tab, loading
   tabs, tabs with a crash-reload timer and dialogs are never unloaded. The Settings toggle
   **Unload idle tabs** (stored as `sleepBackgroundTabs` in `settings.json`) turns it off.
 
@@ -87,7 +88,9 @@ XKB/headless defaults), and HiDPI scale factors (24/32-bit X visual expected).
 ### Low-end machine profile
 
 `browser::util::lowEndDevice()` detects machines with 4 GB RAM or less, or two CPU cores or
-fewer; `GWB_LOW_END=1` / `GWB_LOW_END=0` overrides the detection. On such machines the Unix
+fewer; `browser::util::tabUnloadLowHardware()` is the tab-unloading rule (true with fewer than
+2 CPU cores, for example 1 core, or 4 GB RAM or less); `GWB_LOW_END=1` / `GWB_LOW_END=0`
+overrides both detections. On such machines the Unix
 port:
 
 - shares one `WebKitWebContext` per profile in addition to the shared WPE display and network
@@ -100,8 +103,9 @@ port:
 - reuses one GPU readback buffer and one GL texture instead of allocating them per frame;
 - blits only the page area for WebKit frames (the cairo-drawn chrome is not repainted per
   frame) and pauses tab rendering while the window is minimized or fully obscured;
-- unloads idle background tabs (2 minutes on low-end machines, 15 minutes otherwise, about
-  10 seconds under low memory) and reloads them when selected.
+- unloads idle background tabs (2 minutes on machines with fewer than 2 CPU cores or 4 GB
+  RAM or less, 15 minutes otherwise, about 10 seconds under low memory) and reloads them when
+  selected.
 
 ### Speed and size optimizations
 

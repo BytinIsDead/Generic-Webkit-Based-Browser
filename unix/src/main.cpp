@@ -1187,7 +1187,7 @@ private:
             return;
         gint64 now = nowMs();
         bool pressure = memoryPressure();
-        gint64 idleLimit = pressure ? kSleepPressureIdleMs : (lowEnd_ ? kSleepIdleLowEndMs : kSleepIdleNormalMs);
+        gint64 idleLimit = pressure ? kSleepPressureIdleMs : (unloadLowHardware_ ? kSleepIdleLowEndMs : kSleepIdleNormalMs);
         bool changed = false;
         for (auto& tab : tabs_) {
             if (!tab->engine || isActive(tab.get()))
@@ -3163,6 +3163,7 @@ private:
     bool mapped_ = false;
     bool obscured_ = false;
     bool lowEnd_ = util::lowEndDevice();
+    bool unloadLowHardware_ = util::tabUnloadLowHardware();
     bool closing_ = false;
     bool pendingShutdown_ = false;
     bool maximized_ = false;

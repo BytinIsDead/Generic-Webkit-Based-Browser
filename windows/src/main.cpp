@@ -10,6 +10,8 @@
 //
 // Project headers first: windows.h defines macros (such as small and min/max) that clash with the
 // shared core headers.
+#include "browser/bookmarks.hpp"
+#include "browser/downloads.hpp"
 #include "browser/engine.hpp"
 #include "browser/history.hpp"
 #include "browser/json.hpp"
@@ -40,6 +42,7 @@
 #include <cstring>
 #include <cwchar>
 #include <exception>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -88,6 +91,14 @@ struct TabRect {
     Rect rect;
     Rect close;
     int id = 0;
+    int index = 0;
+};
+
+struct MenuDef {
+    int action = 0;
+    const char* label = "";
+    const char* shortcut = "";
+    bool separatorBefore = false;
 };
 
 Gdiplus::Color colorOf(unsigned int rgb, float alpha = 1.0f)
@@ -395,6 +406,25 @@ void drawTextLeft(Gdiplus::Graphics& g, const Rect& area, const std::string& tex
     drawTextEllipsized(g, area, text, size, bold, false, rgb, paddingLogical, alpha);
 }
 
+void drawTextRight(Gdiplus::Graphics& g, const Rect& area, const std::string& text, double size, bool bold, unsigned int rgb,
+    int paddingLogical = 8, float alpha = 1.0f)
+{
+    if (!area.valid() || text.empty())
+        return;
+    int pad = S(paddingLogical);
+    Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(area.x + pad), static_cast<Gdiplus::REAL>(area.y),
+        static_cast<Gdiplus::REAL>(std::max(1, area.w - 2 * pad)), static_cast<Gdiplus::REAL>(area.h));
+    Gdiplus::Font* font = uiFont(size, bold, false);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentFar);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    Gdiplus::SolidBrush brush(colorOf(rgb, alpha));
+    std::wstring wide = widen(text);
+    g.DrawString(wide.c_str(), -1, font, layout, &format, &brush);
+}
+
 void drawWrappedText(Gdiplus::Graphics& g, const Rect& area, const std::string& text, double size, unsigned int rgb, float alpha = 1.0f)
 {
     if (!area.valid() || text.empty())
@@ -417,12 +447,14 @@ void drawPanel(Gdiplus::Graphics& g, const Rect& r)
     strokeRoundedRect(g, r, 10, 1, 0xb0b1b3);
 }
 
-void drawAquaButton(Gdiplus::Graphics& g, const Rect& r, const std::string& label, bool primary, bool enabled = true)
+void drawAquaButton(Gdiplus::Graphics& g, const Rect& r, const std::string& label, bool primary, bool enabled = true, bool hovered = false)
 {
     if (primary)
-        fillGlossRect(g, r, 6, enabled ? kAccentTop : 0xb9c7dd, enabled ? kAccentBottom : 0xa6b4c8, 0x123f88);
+        fillGlossRect(g, r, 6, enabled ? (hovered ? 0x8cc2ff : kAccentTop) : 0xb9c7dd,
+            enabled ? (hovered ? 0x2f6fd8 : kAccentBottom) : 0xa6b4c8, hovered ? kFocusRing : 0x123f88);
     else
-        fillGlossRect(g, r, 6, enabled ? 0xffffff : 0xf2f2f2, enabled ? 0xd0d2d2 : 0xe4e4e4, 0x8a8b8c);
+        fillGlossRect(g, r, 6, enabled ? 0xffffff : 0xf2f2f2, enabled ? (hovered ? 0xbfe0ff : 0xd0d2d2) : 0xe4e4e4,
+            hovered ? kFocusRing : 0x8a8b8c);
     drawTextCentered(g, r, label, 12.5, primary, primary ? 0xffffff : (enabled ? kInk : 0x9a9a9e));
 }
 
@@ -452,6 +484,14 @@ void drawChromeButton(Gdiplus::Graphics& g, const Rect& r, int kind, unsigned in
             { cx + 2.0f * u, cy - 1.0f * u },
         };
         g.DrawLines(&pen, pts, 3);
+    } else if (kind == 4 || kind == 5) {
+        float dir = kind == 4 ? -1.0f : 1.0f;
+        Gdiplus::PointF pts[3] = {
+            { cx - 6.0f * u, cy - dir * 3.0f * u },
+            { cx, cy + dir * 3.5f * u },
+            { cx + 6.0f * u, cy - dir * 3.0f * u },
+        };
+        g.DrawLines(&pen, pts, 3);
     } else {
         Gdiplus::PointF pts[3] = {
             { cx - 7.0f * u, cy },
@@ -461,6 +501,61 @@ void drawChromeButton(Gdiplus::Graphics& g, const Rect& r, int kind, unsigned in
         g.DrawLines(&pen, pts, 3);
         g.DrawRectangle(&pen, cx - 4.5f * u, cy, 9.0f * u, 6.0f * u);
     }
+}
+
+void drawHoverRing(Gdiplus::Graphics& g, const Rect& r, int radius)
+{
+    if (!r.valid())
+        return;
+    fillRoundedRect(g, r, radius, 0xffffff, 0.32f);
+    strokeRoundedRect(g, r, radius, 1, kFocusRing, 0.95f);
+}
+
+void drawStarIcon(Gdiplus::Graphics& g, const Rect& area, bool filled, bool hovered)
+{
+    if (!area.valid())
+        return;
+    float u = static_cast<float>(S(1));
+    float cx = static_cast<float>(area.x) + static_cast<float>(area.w) / 2.0f;
+    float cy = static_cast<float>(area.y) + static_cast<float>(area.h) / 2.0f;
+    if (hovered) {
+        float rad = 8.5f * u;
+        Gdiplus::SolidBrush hover(colorOf(kFocusRing, 0.30f));
+        g.FillEllipse(&hover, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f);
+    }
+    Gdiplus::PointF pts[10];
+    for (int i = 0; i < 10; ++i) {
+        double angle = -1.57079632679 + static_cast<double>(i) * 0.62831853071;
+        float radius = (i % 2 == 0) ? 6.4f * u : 2.8f * u;
+        pts[i] = Gdiplus::PointF(cx + static_cast<float>(std::cos(angle)) * radius, cy + static_cast<float>(std::sin(angle)) * radius);
+    }
+    if (filled) {
+        Gdiplus::SolidBrush fill(colorOf(0xf2a51f));
+        g.FillPolygon(&fill, pts, 10);
+        Gdiplus::Pen edge(colorOf(0xb37712), std::max(1.0f, 1.0f * u));
+        edge.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPolygon(&edge, pts, 10);
+    } else {
+        Gdiplus::Pen edge(colorOf(hovered ? 0x2f7be8 : 0x6f7073), std::max(1.0f, 1.3f * u));
+        edge.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPolygon(&edge, pts, 10);
+    }
+}
+
+void drawReaderIcon(Gdiplus::Graphics& g, const Rect& area, bool active, bool hovered)
+{
+    if (!area.valid())
+        return;
+    int w = S(18);
+    int h = S(16);
+    Rect badge { area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h };
+    if (active)
+        fillGlossRect(g, badge, 4, 0x6fb0ff, kAccentBottom, 0x123f88);
+    else
+        fillGlossRect(g, badge, 4, 0xffffff, 0xe9e9e9, hovered ? kFocusRing : 0x8a8b8c);
+    if (hovered)
+        strokeRoundedRect(g, badge, 4, 1, kFocusRing, 0.9f);
+    drawTextCentered(g, badge, "R", 11.5, true, active ? 0xffffff : kInk);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,6 +656,8 @@ struct Tab {
     std::string url;
     std::string pendingUrl;
     std::string title;
+    std::string faviconPath;     // cached icon file reported by the engine (may be empty)
+    std::string hoverLink;       // link under the pointer, shown in the status bar
     bool loading = false;
     bool canBack = false;
     bool canForward = false;
@@ -569,6 +666,8 @@ struct Tab {
     int crashCount = 0;
     bool suspended = false;      // engine freed to save RAM; reloads when selected
     bool downloading = false;    // never suspend a tab with an active download
+    bool readerAvailable = false;
+    bool readerOpen = false;
     ULONGLONG lastActiveMs = 0;  // GetTickCount64() when the tab stopped being active
 };
 
@@ -576,6 +675,11 @@ struct PendingOpen {
     std::string url;
     bool privateMode = false;
     bool focusAddress = false;
+};
+
+struct ClosedTab {
+    std::string url;
+    std::string title;
 };
 
 struct DialogState {
@@ -599,28 +703,73 @@ constexpr UINT_PTR kTimerBanner = 1;
 constexpr UINT_PTR kTimerCrash = 2;
 constexpr UINT_PTR kTimerSleep = 3;
 constexpr UINT kSleepSweepMs = 15000;
+// Idle limits: 2 minutes when hardware is low (fewer than 2 CPU cores or 4 GB RAM or less),
+// 15 minutes otherwise, and about 10 seconds when memory is nearly full.
 constexpr ULONGLONG kSleepIdleLowEndMs = 2ULL * 60ULL * 1000ULL;
 constexpr ULONGLONG kSleepIdleNormalMs = 15ULL * 60ULL * 1000ULL;
 constexpr ULONGLONG kSleepPressureIdleMs = 10ULL * 1000ULL;
 
+enum HoverId : int {
+    HoverNone = 0,
+    HoverBack = 1,
+    HoverForward,
+    HoverReload,
+    HoverNewTab,
+    HoverShield,
+    HoverMenu,
+    HoverAddressReader,
+    HoverAddressStar,
+    HoverTabScrollLeft,
+    HoverTabScrollRight,
+    HoverStatusZoom,
+    HoverTabBase = 1000,       // + tab index * 2 (tab), + 1 (close box)
+    HoverMenuItemBase = 3000,  // + menu action
+    HoverSettingsRowBase = 3200,
+    HoverSettingsClear = 3300,
+    HoverSettingsDone = 3301,
+    HoverHistoryRowBase = 3400,
+    HoverHistoryClear = 3500,
+    HoverHistoryClose = 3501,
+    HoverBookmarksRowBase = 3600, // + row * 2 (row), + 1 (remove button)
+    HoverBookmarksAdd = 3700,
+    HoverBookmarksDone = 3701,
+    HoverDownloadsRowBase = 3800,
+    HoverDownloadsFolder = 3900,
+    HoverDownloadsClear = 3901,
+    HoverDownloadsDone = 3902,
+    HoverShieldSite = 4000,
+    HoverShieldGlobal = 4001,
+    HoverShieldUpdate = 4002,
+    HoverShieldSettings = 4003,
+    HoverFindPrev = 4100,
+    HoverFindNext = 4101,
+    HoverFindCase = 4102,
+    HoverFindDone = 4103,
+    HoverDialogOk = 4200,
+    HoverDialogCancel = 4201
+};
+
 class BrowserWindow {
 public:
-    enum class Overlay { NoOverlay, Menu, Shield, Settings, History, Dialog };
-    enum class Focus { Web, Address, Search, SettingsField, DialogField };
+    enum class Overlay { NoOverlay, Menu, Shield, Settings, History, Bookmarks, Downloads, Dialog };
+    enum class Focus { Web, Address, Search, Find, SettingsField, DialogField };
     enum class SettingField { NoField, Homepage, UserAgent };
-    enum class EditMode { None, Address, Search, SettingsHomepage, SettingsUserAgent, DialogPrompt };
-    enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit, UnloadTabs };
+    enum class EditMode { None, Address, Search, Find, SettingsHomepage, SettingsUserAgent, DialogPrompt };
+    enum class ToggleSetting { JavaScript, Popups, Tracking, Shield, RestoreSession, ClearOnExit, UnloadTabs, BookmarksBar };
 
-    static constexpr int kSettingRows = 10;
-    enum MenuAction { MenuNewTab = 0, MenuNewPrivateTab, MenuHistory, MenuSettings, MenuQuit, MenuActionCount };
+    static constexpr int kSettingRows = 12;
+    enum MenuAction { MenuNewTab = 0, MenuNewPrivateTab, MenuReopenTab, MenuBookmarks, MenuDownloads, MenuHistory, MenuFind, MenuReader, MenuSettings, MenuQuit, MenuActionCount };
 
     BrowserWindow()
         : paths_(gwb::resolveWindowsPaths())
         , shield_(paths_)
         , history_(util::pathJoin(paths_.dataDir, "history.json"), false)
+        , bookmarks_(util::pathJoin(paths_.dataDir, "bookmarks.json"), false)
+        , downloads_(util::pathJoin(paths_.dataDir, "downloads.json"), false)
         , alive_(std::make_shared<bool>(true))
     {
         lowEnd_ = util::lowEndDevice();
+        unloadLowHardware_ = util::tabUnloadLowHardware();
     }
 
     ~BrowserWindow()
@@ -628,6 +777,9 @@ public:
         if (alive_)
             *alive_ = false;
         tabs_.clear();
+        for (auto& entry : faviconCache_)
+            delete entry.second;
+        faviconCache_.clear();
         if (lowMemory_) {
             CloseHandle(lowMemory_);
             lowMemory_ = nullptr;
@@ -638,6 +790,8 @@ public:
     {
         shield_.loadRules();
         history_.load();
+        bookmarks_.load();
+        downloads_.load();
         editFont_ = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         if (!createWindow())
@@ -754,6 +908,10 @@ private:
                     width_ = newWidth;
                     height_ = newHeight;
                     layout();
+                    int previousOffset = tabOffset_;
+                    ensureActiveTabVisible();
+                    if (tabOffset_ != previousOffset)
+                        layout();
                     invalidate();
                 }
             }
@@ -781,24 +939,67 @@ private:
                 suspendIdleTabs();
             }
             return 0;
-        case WM_MOUSEWHEEL:
+        case WM_MOUSEWHEEL: {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd_, &pt);
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            int steps = delta / WHEEL_DELTA;
+            if (steps == 0)
+                steps = delta > 0 ? 1 : -1;
             if (overlay_ == Overlay::History) {
-                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                ScreenToClient(hwnd_, &pt);
                 computeHistoryLayout();
                 if (historyPanelR_.contains(pt.x, pt.y)) {
-                    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    int steps = delta / WHEEL_DELTA;
-                    if (steps == 0)
-                        steps = delta > 0 ? 1 : -1;
                     handleHistoryScroll(-steps * 3);
                     return 0;
                 }
+            } else if (overlay_ == Overlay::Bookmarks) {
+                computeBookmarksLayout();
+                if (bookmarksPanelR_.contains(pt.x, pt.y)) {
+                    handleBookmarkScroll(-steps * 3);
+                    return 0;
+                }
+            } else if (overlay_ == Overlay::Downloads) {
+                computeDownloadsLayout();
+                if (downloadsPanelR_.contains(pt.x, pt.y)) {
+                    handleDownloadScroll(-steps * 3);
+                    return 0;
+                }
+            } else if (overlay_ == Overlay::NoOverlay && tabBarR_.valid() && tabBarR_.contains(pt.x, pt.y)) {
+                scrollTabs(steps > 0 ? -1 : 1);
+                return 0;
             }
             break;
+        }
+        case WM_MOUSEMOVE: {
+            if (!mouseTracking_) {
+                TRACKMOUSEEVENT track = {};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = hwnd_;
+                TrackMouseEvent(&track);
+                mouseTracking_ = true;
+            }
+            int key = hoverKeyAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (key != hoverKey_) {
+                hoverKey_ = key;
+                invalidate();
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            mouseTracking_ = false;
+            if (hoverKey_ != HoverNone) {
+                hoverKey_ = HoverNone;
+                invalidate();
+            }
+            return 0;
         case WM_LBUTTONDOWN:
             if (!closing_)
                 handleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_MBUTTONDOWN:
+            if (!closing_)
+                handleMiddleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
         case WM_KEYDOWN:
             if (handleParentKey(wParam))
@@ -885,8 +1086,11 @@ private:
         int chromeBottom = toolbarHeight + tabBarR_.h;
         int bannerHeight = banner_.empty() ? 0 : S(26);
         bannerR_ = { 0, chromeBottom, width_, bannerHeight };
-        int contentY = chromeBottom + bannerHeight;
-        contentR_ = { 0, contentY, width_, std::max(0, height_ - contentY) };
+        findBarR_ = { 0, chromeBottom + bannerHeight, width_, findVisible_ ? S(30) : 0 };
+        int contentY = chromeBottom + bannerHeight + findBarR_.h;
+        int statusHeight = S(22);
+        statusBarR_ = { 0, std::max(0, height_ - statusHeight), width_, statusHeight };
+        contentR_ = { 0, contentY, width_, std::max(0, statusBarR_.y - contentY) };
 
         // Safari 2 toolbar: conjoined back/forward capsule, Stop/Reload and "+" glossy squares,
         // a rectangular address field with a blue load fill, a separate pill-shaped search field,
@@ -908,30 +1112,89 @@ private:
         // Safari 2 fills the address field with blue while a page loads, so progress repaints only
         // the address field.
         progressR_ = addressR_;
+        computeFindLayout();
 
         // Old-Safari tab strip: below the toolbar, shown when two or more tabs are open. Classic
-        // Mac Safari 2 tabs have the close box on the left.
+        // Mac Safari 2 tabs have the close box on the left. When the tabs do not fit they keep a
+        // readable width and scroll with the two arrow buttons at the right end.
         tabRects_.clear();
-        if (showTabs) {
-            int count = static_cast<int>(tabs_.size());
+        tabLeftR_ = Rect();
+        tabRightR_ = Rect();
+        int count = static_cast<int>(tabs_.size());
+        if (showTabs && count > 0) {
             int tabsX = S(8);
-            int available = std::max(S(40), width_ - S(16));
-            int tabWidth = std::min(S(200), std::max(S(48), available / count));
-            if (tabWidth * count > available)
-                tabWidth = std::max(1, available / count);
-            int x = tabsX;
-            for (const auto& tab : tabs_) {
-                Rect rect { x, tabBarR_.y, tabWidth, tabBarR_.h };
-                Rect close { x + S(4), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
-                tabRects_.push_back(TabRect { rect, close, tab->id });
-                x += tabWidth;
+            int fullAvailable = std::max(S(40), width_ - S(16));
+            bool overflow = count * S(96) > fullAvailable;
+            int arrowsWidth = overflow ? S(48) : 0;
+            int tabArea = std::max(S(40), fullAvailable - arrowsWidth);
+            int tabWidth = overflow ? S(132) : std::min(S(200), std::max(S(48), tabArea / count));
+            if (overflow) {
+                int visibleCount = std::max(1, tabArea / tabWidth);
+                tabOffset_ = std::max(0, std::min(std::max(0, count - visibleCount), tabOffset_));
+                int x = tabsX;
+                int last = std::min(count, tabOffset_ + visibleCount);
+                for (int index = tabOffset_; index < last; ++index) {
+                    const auto& tab = tabs_[static_cast<std::size_t>(index)];
+                    Rect rect { x, tabBarR_.y, tabWidth, tabBarR_.h };
+                    Rect close { x + S(4), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
+                    tabRects_.push_back(TabRect { rect, close, tab->id, index });
+                    x += tabWidth;
+                }
+                int arrowY = tabBarR_.y + (tabBarR_.h - S(20)) / 2;
+                tabLeftR_ = { tabsX + tabArea + S(2), arrowY, S(20), S(20) };
+                tabRightR_ = { tabLeftR_.x + S(22), arrowY, S(20), S(20) };
+            } else {
+                tabOffset_ = 0;
+                int x = tabsX;
+                for (int index = 0; index < count; ++index) {
+                    const auto& tab = tabs_[static_cast<std::size_t>(index)];
+                    Rect rect { x, tabBarR_.y, tabWidth, tabBarR_.h };
+                    Rect close { x + S(4), tabBarR_.y + (tabBarR_.h - S(18)) / 2, S(18), S(18) };
+                    tabRects_.push_back(TabRect { rect, close, tab->id, index });
+                    x += tabWidth;
+                }
             }
+        } else {
+            tabOffset_ = 0;
         }
 
         if (overlay_ != Overlay::NoOverlay)
             layoutOverlay();
         syncEditRect();
         syncActiveBounds();
+    }
+
+    void computeFindLayout()
+    {
+        if (!findVisible_) {
+            findEditR_ = Rect();
+            findCountR_ = Rect();
+            findCaseR_ = Rect();
+            findPrevR_ = Rect();
+            findNextR_ = Rect();
+            findDoneR_ = Rect();
+            return;
+        }
+        int y = findBarR_.y;
+        int h = findBarR_.h;
+        int labelW = S(40);
+        int editW = std::min(S(280), std::max(S(130), width_ / 3));
+        findEditR_ = { S(8) + labelW, y + S(3), editW, h - S(6) };
+        int right = findEditR_.x + findEditR_.w;
+        findCountR_ = { right + S(8), y, S(110), h };
+        right += S(8) + S(110) + S(4);
+        int by = y + (h - S(22)) / 2;
+        findCaseR_ = { right, by, S(28), S(22) };
+        findPrevR_ = { findCaseR_.x + S(32), by, S(26), S(22) };
+        findNextR_ = { findPrevR_.x + S(28), by, S(26), S(22) };
+        int doneW = S(50);
+        findDoneR_ = { std::max(findNextR_.x + findNextR_.w + S(8), width_ - S(10) - doneW), by, doneW, S(22) };
+    }
+
+    Rect findTextRect() const
+    {
+        return Rect { findEditR_.x + S(6), findEditR_.y + S(4), std::max(S(10), findEditR_.w - S(12)),
+            std::max(S(10), findEditR_.h - S(8)) };
     }
 
     // The content area rarely changes (only on resize or banner show/hide). Do not send a new
@@ -959,27 +1222,59 @@ private:
             computeSettingsLayout();
         else if (overlay_ == Overlay::History)
             computeHistoryLayout();
+        else if (overlay_ == Overlay::Bookmarks)
+            computeBookmarksLayout();
+        else if (overlay_ == Overlay::Downloads)
+            computeDownloadsLayout();
         else if (overlay_ == Overlay::Dialog)
             computeDialogLayout();
     }
 
+    static const std::vector<MenuDef>& menuDefs()
+    {
+        static const std::vector<MenuDef> defs = {
+            { MenuNewTab, "New Tab", "Ctrl+T", false },
+            { MenuNewPrivateTab, "New Private Tab", "Ctrl+Shift+P", false },
+            { MenuReopenTab, "Reopen Closed Tab", "Ctrl+Shift+T", true },
+            { MenuBookmarks, "Bookmarks", "Ctrl+Alt+B", true },
+            { MenuDownloads, "Downloads", "Ctrl+Shift+J", false },
+            { MenuHistory, "History", "Ctrl+H", false },
+            { MenuFind, "Find on Page", "Ctrl+F", true },
+            { MenuReader, "Reader", "Ctrl+Shift+R", false },
+            { MenuSettings, "Settings", "Ctrl+,", true },
+            { MenuQuit, "Quit", "", true },
+        };
+        return defs;
+    }
+
     void computeMenuLayout()
     {
-        int w = S(220);
-        int itemHeight = S(32);
+        int w = S(236);
+        int itemHeight = S(28);
         int separatorHeight = S(7);
-        int height = S(5 * 32 + 2 * 7 + 8);
+        int pad = S(4);
+        int height = pad * 2;
+        for (const MenuDef& def : menuDefs()) {
+            if (def.separatorBefore)
+                height += separatorHeight;
+            height += itemHeight;
+        }
         int x = std::max(S(4), std::min(width_ - w - S(4), menuR_.x + menuR_.w - w));
         int y = toolbarR_.y + toolbarR_.h + S(2);
+        if (y + height > height_ - S(4))
+            y = std::max(S(2), height_ - S(4) - height);
         menuPanelR_ = { x, y, w, height };
         for (Rect& action : menuActionRects_)
             action = Rect();
-        int cursorY = y + S(4);
-        for (int action = 0; action < MenuActionCount; ++action) {
-            menuActionRects_[action] = { x + S(4), cursorY, w - S(8), itemHeight - S(4) };
-            cursorY += itemHeight;
-            if (action == MenuNewPrivateTab || action == MenuSettings)
+        menuSeparators_.clear();
+        int cursorY = y + pad;
+        for (const MenuDef& def : menuDefs()) {
+            if (def.separatorBefore) {
+                menuSeparators_.push_back(Rect { x + S(10), cursorY + separatorHeight / 2, w - S(20), std::max(1, S(1)) });
                 cursorY += separatorHeight;
+            }
+            menuActionRects_[def.action] = { x + S(4), cursorY + S(1), w - S(8), itemHeight - S(2) };
+            cursorY += itemHeight;
         }
     }
 
@@ -999,19 +1294,48 @@ private:
     void computeSettingsLayout()
     {
         int w = std::min(S(600), std::max(S(300), width_ - S(24)));
-        int h = std::min(S(470), std::max(S(260), height_ - S(24)));
+        int h = std::min(S(560), std::max(S(280), height_ - S(24)));
         int x = (width_ - w) / 2;
         int y = std::max(S(8), (height_ - h) / 2);
         settingsPanelR_ = { x, y, w, h };
-        settingsRowHeight_ = std::max(S(24), std::min(S(34), (h - S(44) - S(52)) / kSettingRows));
+        int availableRows = std::max(S(180), h - S(44) - S(52));
+        settingsRowHeight_ = std::max(S(18), std::min(S(32), availableRows / kSettingRows));
         for (int i = 0; i < kSettingRows; ++i)
             settingsRowR_[i] = { x + S(12), y + S(44) + i * settingsRowHeight_, w - S(24), settingsRowHeight_ };
         int fieldX = x + std::max(S(170), w / 2 - S(10));
-        settingsFieldR_[0] = { fieldX, settingsRowR_[1].y + S(3), x + w - S(22) - fieldX, settingsRowHeight_ - S(6) };
-        settingsFieldR_[1] = { fieldX, settingsRowR_[2].y + S(3), x + w - S(22) - fieldX, settingsRowHeight_ - S(6) };
+        settingsFieldR_[0] = { fieldX, settingsRowR_[1].y + S(3), x + w - S(22) - fieldX, settingsRowR_[1].h - S(6) };
+        settingsFieldR_[1] = { fieldX, settingsRowR_[2].y + S(3), x + w - S(22) - fieldX, settingsRowR_[2].h - S(6) };
         int footerY = y + h - S(46);
         settingsClearR_ = { x + S(12), footerY + S(8), S(160), S(30) };
         settingsDoneR_ = { x + w - S(12) - S(90), footerY + S(8), S(90), S(30) };
+    }
+
+    void computeBookmarksLayout()
+    {
+        int w = std::min(S(660), std::max(S(320), width_ - S(24)));
+        int h = std::min(S(520), std::max(S(280), height_ - S(24)));
+        int x = (width_ - w) / 2;
+        int y = std::max(S(8), (height_ - h) / 2);
+        bookmarksPanelR_ = { x, y, w, h };
+        bookmarksListR_ = { x + S(10), y + S(44), w - S(20), h - S(44) - S(52) };
+        bookmarksAddR_ = { x + S(12), y + h - S(42), S(150), S(30) };
+        bookmarksDoneR_ = { x + w - S(12) - S(90), y + h - S(42), S(90), S(30) };
+        bookmarksRowHeight_ = S(44);
+    }
+
+    void computeDownloadsLayout()
+    {
+        int w = std::min(S(660), std::max(S(320), width_ - S(24)));
+        int h = std::min(S(520), std::max(S(280), height_ - S(24)));
+        int x = (width_ - w) / 2;
+        int y = std::max(S(8), (height_ - h) / 2);
+        downloadsPanelR_ = { x, y, w, h };
+        downloadsListR_ = { x + S(10), y + S(44), w - S(20), h - S(44) - S(52) };
+        int by = y + h - S(42);
+        downloadsFolderR_ = { x + S(12), by, S(110), S(30) };
+        downloadsClearR_ = { downloadsFolderR_.x + downloadsFolderR_.w + S(6), by, S(100), S(30) };
+        downloadsDoneR_ = { x + w - S(10) - S(70), by, S(70), S(30) };
+        downloadsRowHeight_ = S(50);
     }
 
     void computeHistoryLayout()
@@ -1041,10 +1365,30 @@ private:
         dialogCancelR_ = hasCancel ? Rect { dialogOkR_.x - S(8) - S(86), buttonY, S(86), S(30) } : Rect();
     }
 
+    bool addressBookmarkable() const
+    {
+        Tab* tab = activeTab();
+        return tab && (isHttpUrl(tab->url) || isHttpsUrl(tab->url));
+    }
+
+    bool addressReaderVisible() const
+    {
+        Tab* tab = activeTab();
+        return tab && (tab->readerAvailable || tab->readerOpen);
+    }
+
+    Rect addressSecurityRect() const { return Rect { addressR_.x + addressR_.w - S(22), addressR_.y, S(18), addressR_.h }; }
+    Rect addressStarRect() const { return Rect { addressR_.x + addressR_.w - S(42), addressR_.y, S(18), addressR_.h }; }
+    Rect addressReaderRect() const { return Rect { addressR_.x + addressR_.w - S(64), addressR_.y, S(20), addressR_.h }; }
+
     Rect addressEditRect() const
     {
         int left = addressR_.x + S(24);
         int right = addressR_.x + addressR_.w - S(24);
+        if (addressBookmarkable())
+            right -= S(20);
+        if (addressReaderVisible())
+            right -= S(22);
         return Rect { left, addressR_.y + S(5), std::max(S(10), right - left), std::max(S(10), addressR_.h - S(10)) };
     }
 
@@ -1075,6 +1419,7 @@ private:
         switch (editMode_) {
         case EditMode::Address: r = addressEditRect(); break;
         case EditMode::Search: r = searchEditRect(); break;
+        case EditMode::Find: r = findTextRect(); break;
         case EditMode::SettingsHomepage: r = settingsEditRect(0); break;
         case EditMode::SettingsUserAgent: r = settingsEditRect(1); break;
         case EditMode::DialogPrompt: r = dialogEditRect(); break;
@@ -1103,6 +1448,8 @@ private:
     {
         if (editMode_ == EditMode::None)
             return;
+        if (editMode_ == EditMode::Find && edit_)
+            findQuery_ = util::trim(readEditText());
         editMode_ = EditMode::None;
         if (!edit_)
             return;
@@ -1190,6 +1537,20 @@ private:
                 bool homepage = editMode_ == EditMode::SettingsHomepage;
                 commitSettingsField();
                 setSettingsField(homepage ? SettingField::UserAgent : SettingField::Homepage);
+                return 0;
+            }
+            if (tryEditBrowserShortcut(vk))
+                return 0;
+            return DefSubclassProc(hwnd, WM_KEYDOWN, vk, lParam);
+        }
+        if (editMode_ == EditMode::Find) {
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (vk == VK_RETURN || vk == VK_F3) {
+                findStep(shift ? false : true, false);
+                return 0;
+            }
+            if (vk == VK_ESCAPE) {
+                closeFindBar();
                 return 0;
             }
             if (tryEditBrowserShortcut(vk))
@@ -1284,9 +1645,18 @@ private:
                 return;
             tab->loading = true;
             tab->progress = 0.1;
+            tab->hoverLink.clear();
+            tab->readerAvailable = false;
+            tab->readerOpen = false;
             hideBanner();
-            if (isActive(tab))
+            if (isActive(tab)) {
+                if (findVisible_) {
+                    findCount_ = 0;
+                    findIndex_ = -1;
+                    findStatus_.clear();
+                }
                 updateChrome();
+            }
         };
         cb.onProgress = [this, tabId](double progress) {
             if (closing_)
@@ -1324,6 +1694,8 @@ private:
             tab->title = title;
             if (isActive(tab))
                 updateChrome();
+            else if (tabBarR_.valid())
+                invalidateRect(tabBarR_);
         };
         cb.onLoadingChanged = [this, tabId](bool loading) {
             if (closing_)
@@ -1366,8 +1738,36 @@ private:
                 if (!cancelled)
                     showBanner("Could not load page: " + error, true, 0);
             }
+            if (ok) {
+                checkReaderAvailability(tabId);
+                if (isActive(tab) && findVisible_ && !findQuery_.empty())
+                    runFind(findQuery_, true, findCase_);
+            }
             if (isActive(tab))
                 updateChrome();
+        };
+        cb.onHoverLink = [this, tabId](const std::string& link) {
+            if (closing_)
+                return;
+            Tab* tab = findTab(tabId);
+            if (!tab || tab->hoverLink == link)
+                return;
+            tab->hoverLink = link;
+            if (isActive(tab) && statusBarR_.valid())
+                invalidateRect(statusBarR_);
+        };
+        cb.onFaviconChanged = [this, tabId](const std::string& path) {
+            if (closing_ || path.empty())
+                return;
+            Tab* tab = findTab(tabId);
+            if (!tab)
+                return;
+            invalidateFavicon(path);
+            tab->faviconPath = path;
+            if (isActive(tab))
+                invalidate();
+            else if (tabBarR_.valid())
+                invalidateRect(tabBarR_);
         };
         cb.onNewTabRequested = [this](const std::string& url, bool, bool) {
             if (closing_ || url.empty() || url == "about:blank" || !hwnd_)
@@ -1388,7 +1788,7 @@ private:
             }
             return true;
         };
-        cb.onDownloadRequested = [this, tabId](const std::string&, const std::string& suggestedFilename, const std::string&) -> std::string {
+        cb.onDownloadRequested = [this, tabId](const std::string& url, const std::string& suggestedFilename, const std::string& mime) -> std::string {
             if (closing_)
                 return std::string();
             if (Tab* tab = findTab(tabId))
@@ -1397,12 +1797,30 @@ private:
             util::ensureDir(dir);
             std::string fileName = sanitizeFileName(suggestedFilename);
             std::string target = uniqueDownloadPath(dir, fileName);
+            downloads_.begin(url, fileName, target, -1, mime);
             showBanner("Downloading " + fileName + u8"\u2026", false, 0);
+            if (overlay_ == Overlay::Downloads)
+                invalidate();
             return target;
         };
-        cb.onDownloadProgress = [this, tabId](const std::string&, const std::string& path, long long, long long, bool finished, bool ok,
+        cb.onDownloadProgress = [this, tabId](const std::string& url, const std::string& path, long long received, long long total, bool finished, bool ok,
                                     const std::string& error) {
-            if (closing_ || !finished)
+            if (closing_)
+                return;
+            DownloadItem* item = downloads_.findByPath(path);
+            if (!item && !url.empty())
+                item = downloads_.findByUrl(url, false);
+            if (item) {
+                if (finished)
+                    downloads_.finish(item->id, ok, error);
+                else {
+                    downloads_.updateProgress(item->id, received, total);
+                    downloads_.save();
+                }
+            }
+            if (overlay_ == Overlay::Downloads)
+                invalidate();
+            if (!finished)
                 return;
             if (Tab* tab = findTab(tabId))
                 tab->downloading = false;
@@ -1462,6 +1880,9 @@ private:
         tab.progress = 0.0;
         tab.canBack = false;
         tab.canForward = false;
+        tab.hoverLink.clear();
+        tab.readerAvailable = false;
+        tab.readerOpen = false;
     }
 
     // Windows signals low physical memory through a memory resource notification; the commit
@@ -1489,7 +1910,7 @@ private:
             return;
         ULONGLONG now = GetTickCount64();
         bool pressure = memoryPressure();
-        ULONGLONG idleLimit = pressure ? kSleepPressureIdleMs : (lowEnd_ ? kSleepIdleLowEndMs : kSleepIdleNormalMs);
+        ULONGLONG idleLimit = pressure ? kSleepPressureIdleMs : (unloadLowHardware_ ? kSleepIdleLowEndMs : kSleepIdleNormalMs);
         bool changed = false;
         for (auto& tab : tabs_) {
             if (!tab->engine || isActive(tab.get()))
@@ -1567,6 +1988,8 @@ private:
         data.lean = true;
         if (!tab.privateMode)
             data.topSites = history_.topSites(lowEnd_ ? 6 : 12);
+        if (!tab.privateMode && shield_.settings.bookmarksBarVisible)
+            data.bookmarksBar = bookmarks_.bookmarksIn(BookmarkStore::kBookmarksBarId);
         data.shortcutDisplay["newTab"] = "Ctrl+T";
         data.shortcutDisplay["newPrivateTab"] = "Ctrl+Shift+P";
         data.shortcutDisplay["showHistory"] = "Ctrl+H";
@@ -1605,14 +2028,26 @@ private:
     {
         if (closing_ || index < 0 || index >= static_cast<int>(tabs_.size()))
             return;
+        int previousIndex = activeIndex_;
+        if (previousIndex != index && findVisible_) {
+            if (Tab* previous = activeTab()) {
+                if (previous->engine && !isStartPageUrl(previous->url))
+                    previous->engine->evaluateJavaScript(page_scripts::findClearJs(), nullptr);
+            }
+            if (editMode_ == EditMode::Find)
+                hideEdit();
+            resetFindState();
+        }
         hideEdit();
         ULONGLONG now = GetTickCount64();
-        int previousIndex = activeIndex_;
-        if (Tab* previous = activeTab())
+        if (Tab* previous = activeTab()) {
             previous->lastActiveMs = now;
+            previous->hoverLink.clear();
+        }
         activeIndex_ = index;
         Tab* tab = tabs_[static_cast<std::size_t>(index)].get();
         tab->lastActiveMs = now;
+        ensureActiveTabVisible();
         overlay_ = Overlay::NoOverlay;
         focus_ = Focus::Web;
         if (previousIndex >= 0 && previousIndex != index && previousIndex < static_cast<int>(tabs_.size())) {
@@ -1642,6 +2077,11 @@ private:
         hideEdit();
         bool wasActive = index == activeIndex_;
         std::unique_ptr<Tab> owned = std::move(tabs_[static_cast<std::size_t>(index)]);
+        pushClosedTab(*owned);
+        if (wasActive && findVisible_) {
+            resetFindState();
+            hideEdit();
+        }
         tabs_.erase(tabs_.begin() + index);
         owned->engine.reset();
         if (tabs_.empty()) {
@@ -1655,6 +2095,9 @@ private:
             selectTab(next);
         } else if (index < activeIndex_) {
             --activeIndex_;
+            layout();
+            invalidate();
+        } else {
             layout();
             invalidate();
         }
@@ -1700,6 +2143,14 @@ private:
             openOverlay(Overlay::Settings);
         else if (action == "history")
             openOverlay(Overlay::History);
+        else if (action == "bookmarks")
+            openOverlay(Overlay::Bookmarks);
+        else if (action == "downloads")
+            openOverlay(Overlay::Downloads);
+        else if (action == "find")
+            openFindBar();
+        else if (action == "reader")
+            toggleReader();
     }
 
     void handleStartPageLink(const std::string& url)
@@ -1711,6 +2162,395 @@ private:
             scheduleAction("settings");
         else if (target == "history")
             scheduleAction("history");
+        else if (target == "bookmarks")
+            scheduleAction("bookmarks");
+        else if (target == "downloads")
+            scheduleAction("downloads");
+    }
+
+    // ---- tab strip scrolling ----------------------------------------------------------------------
+
+    void ensureActiveTabVisible()
+    {
+        int count = static_cast<int>(tabs_.size());
+        if (count <= 1 || activeIndex_ < 0)
+            return;
+        int fullAvailable = std::max(S(40), width_ - S(16));
+        if (count * S(96) <= fullAvailable)
+            return;
+        int tabArea = std::max(S(40), fullAvailable - S(48));
+        int visibleCount = std::max(1, tabArea / S(132));
+        if (activeIndex_ < tabOffset_)
+            tabOffset_ = activeIndex_;
+        if (activeIndex_ >= tabOffset_ + visibleCount)
+            tabOffset_ = activeIndex_ - visibleCount + 1;
+        tabOffset_ = std::max(0, tabOffset_);
+    }
+
+    void scrollTabs(int delta)
+    {
+        int count = static_cast<int>(tabs_.size());
+        if (count <= 1 || !tabBarR_.valid())
+            return;
+        int fullAvailable = std::max(S(40), width_ - S(16));
+        if (count * S(96) <= fullAvailable)
+            return;
+        int tabArea = std::max(S(40), fullAvailable - S(48));
+        int visibleCount = std::max(1, tabArea / S(132));
+        int next = std::max(0, std::min(std::max(0, count - visibleCount), tabOffset_ + delta));
+        if (next != tabOffset_) {
+            tabOffset_ = next;
+            layout();
+            invalidate();
+        }
+    }
+
+    // ---- Find on Page ---------------------------------------------------------------------------
+
+    std::string currentFindText() const
+    {
+        if (editMode_ == EditMode::Find && edit_)
+            return util::trim(readEditText());
+        return findQuery_;
+    }
+
+    void resetFindState()
+    {
+        findVisible_ = false;
+        findQuery_.clear();
+        findCount_ = 0;
+        findIndex_ = -1;
+        findStatus_.clear();
+        findCase_ = false;
+    }
+
+    void openFindBar()
+    {
+        if (closing_ || overlay_ == Overlay::Dialog)
+            return;
+        if (overlay_ != Overlay::NoOverlay)
+            closeOverlay();
+        if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
+            commitSettingsField();
+        if (editMode_ != EditMode::None && editMode_ != EditMode::Find)
+            hideEdit();
+        findVisible_ = true;
+        focus_ = Focus::Find;
+        layout();
+        if (Tab* tab = activeTab()) {
+            if (tab->engine)
+                tab->engine->releaseFocus();
+        }
+        showEdit(EditMode::Find, findQuery_, findTextRect(), true);
+        invalidate();
+    }
+
+    void closeFindBar()
+    {
+        if (!findVisible_ && editMode_ != EditMode::Find)
+            return;
+        if (Tab* tab = activeTab()) {
+            if (tab->engine && !isStartPageUrl(tab->url))
+                tab->engine->evaluateJavaScript(page_scripts::findClearJs(), nullptr);
+        }
+        hideEdit();
+        resetFindState();
+        focus_ = Focus::Web;
+        layout();
+        if (Tab* tab = activeTab()) {
+            if (tab->engine)
+                tab->engine->setFocus();
+        }
+        invalidate();
+    }
+
+    void runFind(const std::string& text, bool forward, bool matchCase)
+    {
+        if (closing_)
+            return;
+        findQuery_ = util::trim(text);
+        findCase_ = matchCase;
+        Tab* tab = activeTab();
+        if (findQuery_.empty()) {
+            findCount_ = 0;
+            findIndex_ = -1;
+            findStatus_.clear();
+            if (tab && tab->engine)
+                tab->engine->evaluateJavaScript(page_scripts::findClearJs(), nullptr);
+            invalidateRect(findBarR_);
+            return;
+        }
+        if (!tab || !tab->engine || isStartPageUrl(tab->url)) {
+            findCount_ = 0;
+            findIndex_ = -1;
+            findStatus_ = "Not available";
+            invalidateRect(findBarR_);
+            return;
+        }
+        int tabId = tab->id;
+        std::string query = findQuery_;
+        findStatus_.clear();
+        std::string script = page_scripts::findInstallJs() + "\n" + page_scripts::findSearchJs(query, forward, matchCase);
+        tab->engine->evaluateJavaScript(script, [this, tabId, query, matchCase](const std::string& value, const std::string& error) {
+            if (closing_)
+                return;
+            Tab* tab = findTab(tabId);
+            if (!tab || !findVisible_ || findQuery_ != query || findCase_ != matchCase)
+                return;
+            if (!error.empty()) {
+                findCount_ = 0;
+                findIndex_ = -1;
+                findStatus_ = "Not available";
+            } else {
+                page_scripts::FindResult result = page_scripts::parseFindResult(value);
+                findCount_ = result.valid ? result.count : 0;
+                findIndex_ = result.valid ? result.index : -1;
+                if (!result.valid)
+                    findStatus_ = "Not available";
+                else if (result.count <= 0)
+                    findStatus_ = "Not found";
+                else
+                    findStatus_.clear();
+            }
+            invalidateRect(findBarR_);
+        });
+        invalidateRect(findBarR_);
+    }
+
+    void findStep(bool forward, bool fromShortcut)
+    {
+        if (!findVisible_) {
+            if (!fromShortcut)
+                return;
+            openFindBar();
+            if (findQuery_.empty())
+                return;
+        }
+        std::string text = currentFindText();
+        if (text.empty()) {
+            openFindBar();
+            return;
+        }
+        runFind(text, forward, findCase_);
+    }
+
+    void toggleFindCase()
+    {
+        if (editMode_ == EditMode::Find)
+            findQuery_ = currentFindText();
+        findCase_ = !findCase_;
+        if (!findQuery_.empty())
+            runFind(findQuery_, true, findCase_);
+        else
+            invalidateRect(findBarR_);
+    }
+
+    // ---- Reader mode ----------------------------------------------------------------------------
+
+    void checkReaderAvailability(int tabId)
+    {
+        Tab* tab = findTab(tabId);
+        if (!tab || !tab->engine || !(isHttpUrl(tab->url) || isHttpsUrl(tab->url)))
+            return;
+        std::string checkedUrl = tab->url;
+        std::string script = page_scripts::readerInstallJs() + "\n" + page_scripts::readerCheckJs();
+        tab->engine->evaluateJavaScript(script, [this, tabId, checkedUrl](const std::string& value, const std::string& error) {
+            if (closing_)
+                return;
+            Tab* tab = findTab(tabId);
+            if (!tab || tab->url != checkedUrl)
+                return;
+            bool available = error.empty() && page_scripts::parseReaderAvailable(value);
+            if (tab->readerAvailable == available && (available || !tab->readerOpen))
+                return;
+            tab->readerAvailable = available;
+            if (!available)
+                tab->readerOpen = false;
+            if (isActive(tab)) {
+                layout();
+                invalidate();
+            }
+        });
+    }
+
+    void toggleReader()
+    {
+        if (closing_ || overlay_ == Overlay::Dialog)
+            return;
+        Tab* tab = activeTab();
+        if (!tab || !tab->engine || isStartPageUrl(tab->url))
+            return;
+        if (!tab->readerOpen && !tab->readerAvailable) {
+            showBanner("Reader is not available on this page.", false, 2500);
+            return;
+        }
+        int tabId = tab->id;
+        std::string openCall = page_scripts::readerOpenJs(shield_.settings.readerTheme, shield_.settings.readerFontSize);
+        if (!openCall.empty() && openCall.back() == ';')
+            openCall.pop_back();
+        // Toggle from the page's real state so an in-page Done/Escape close stays in sync.
+        std::string script = page_scripts::readerInstallJs() + "\n"
+            + "(function(){ var r = window.__safariReader;"
+              " if (!r) return JSON.stringify({ ok: false, open: false, reason: \"Reader is not available\" });"
+              " if (r.isOpen && r.isOpen() === \"true\") { r.close(); return JSON.stringify({ ok: true, open: false }); }"
+              " var result = JSON.parse(" + openCall + ");"
+              " result.open = !!result.ok; return JSON.stringify(result); })()";
+        tab->engine->evaluateJavaScript(script, [this, tabId](const std::string& value, const std::string& error) {
+            if (closing_)
+                return;
+            Tab* tab = findTab(tabId);
+            if (!tab)
+                return;
+            if (!error.empty()) {
+                showBanner("Reader could not open: " + error, true, 3000);
+                if (isActive(tab))
+                    invalidate();
+                return;
+            }
+            std::string parseError;
+            Json parsed = Json::parse(value, &parseError);
+            if (parsed.isString()) {
+                parseError.clear();
+                parsed = Json::parse(parsed.asString(), &parseError);
+            }
+            if (!parseError.empty() || !parsed.isObject()) {
+                showBanner("Reader could not open.", true, 3000);
+                if (isActive(tab))
+                    invalidate();
+                return;
+            }
+            tab->readerOpen = parsed.getBool("open", false);
+            if (!parsed.getBool("ok", false)) {
+                std::string reason = parsed.getString("reason", "No article found on this page");
+                showBanner("Reader could not open: " + reason, false, 3000);
+            }
+            if (isActive(tab))
+                invalidate();
+        });
+        invalidate();
+    }
+
+    // ---- Bookmarks ------------------------------------------------------------------------------
+
+    void refreshBookmarkEntries()
+    {
+        bookmarkEntries_ = bookmarks_.bookmarks();
+        std::sort(bookmarkEntries_.begin(), bookmarkEntries_.end(), [](const Bookmark& a, const Bookmark& b) {
+            if (a.addedAt != b.addedAt)
+                return a.addedAt > b.addedAt;
+            return a.position < b.position;
+        });
+        int visibleRows = std::max(1, bookmarksListR_.h / std::max(1, bookmarksRowHeight_));
+        int maxScroll = std::max(0, static_cast<int>(bookmarkEntries_.size()) - visibleRows);
+        bookmarkScroll_ = std::max(0, std::min(maxScroll, bookmarkScroll_));
+    }
+
+    void toggleBookmark()
+    {
+        if (closing_ || overlay_ == Overlay::Dialog)
+            return;
+        Tab* tab = activeTab();
+        if (!tab || !(isHttpUrl(tab->url) || isHttpsUrl(tab->url))) {
+            showBanner("This page cannot be bookmarked.", false, 2500);
+            return;
+        }
+        const Bookmark* existing = bookmarks_.findByUrl(tab->url);
+        if (existing) {
+            bookmarks_.removeBookmark(existing->id);
+            showBanner("Bookmark removed.", false, 2200);
+        } else {
+            bookmarks_.addBookmark(tab->url, tab->title.empty() ? hostFromUrl(tab->url) : tab->title, BookmarkStore::kBookmarksBarId);
+            showBanner("Bookmark added.", false, 2200);
+        }
+        refreshBookmarkEntries();
+        invalidate();
+    }
+
+    void removeBookmarkById(const std::string& id)
+    {
+        if (!bookmarks_.removeBookmark(id))
+            return;
+        computeBookmarksLayout();
+        refreshBookmarkEntries();
+        invalidate();
+    }
+
+    void handleBookmarkScroll(int delta)
+    {
+        computeBookmarksLayout();
+        int visibleRows = std::max(1, bookmarksListR_.h / std::max(1, bookmarksRowHeight_));
+        int maxScroll = std::max(0, static_cast<int>(bookmarkEntries_.size()) - visibleRows);
+        bookmarkScroll_ = std::max(0, std::min(maxScroll, bookmarkScroll_ + delta));
+        invalidate();
+    }
+
+    // ---- Downloads ------------------------------------------------------------------------------
+
+    void handleDownloadScroll(int delta)
+    {
+        computeDownloadsLayout();
+        int visibleRows = std::max(1, downloadsListR_.h / std::max(1, downloadsRowHeight_));
+        int maxScroll = std::max(0, static_cast<int>(downloads_.items().size()) - visibleRows);
+        downloadScroll_ = std::max(0, std::min(maxScroll, downloadScroll_ + delta));
+        invalidate();
+    }
+
+    void openDownloadsFolder()
+    {
+        std::string dir = shield_.settings.downloadDirectory.empty() ? paths_.downloadsDir : shield_.settings.downloadDirectory;
+        util::ensureDir(dir);
+        std::wstring params = L"\"" + widen(dir) + L"\"";
+        ShellExecuteW(hwnd_, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
+    void showDownloadInFolder(const DownloadItem& item)
+    {
+        if (item.path.empty())
+            return;
+        std::wstring params;
+        if (util::fileExists(item.path)) {
+            params = L"/select,\"" + widen(item.path) + L"\"";
+        } else {
+            std::string dir = util::dirName(item.path);
+            if (dir.empty() || !util::fileExists(dir)) {
+                showBanner("The downloaded file is no longer there.", false, 2500);
+                return;
+            }
+            params = L"\"" + widen(dir) + L"\"";
+        }
+        ShellExecuteW(hwnd_, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
+    // ---- recently closed tabs -------------------------------------------------------------------
+
+    void pushClosedTab(const Tab& tab)
+    {
+        if (tab.privateMode)
+            return;
+        std::string url = tab.pendingUrl.empty() ? tab.url : tab.pendingUrl;
+        if (url.empty() || url == "about:blank")
+            url = tab.url;
+        if (url.empty() || url == "about:blank")
+            return;
+        closedTabs_.push_back(ClosedTab { url, tab.title });
+        if (closedTabs_.size() > 20)
+            closedTabs_.erase(closedTabs_.begin());
+    }
+
+    void reopenClosedTab()
+    {
+        if (closing_)
+            return;
+        if (closedTabs_.empty()) {
+            showBanner("No closed tabs to reopen.", false, 2000);
+            return;
+        }
+        ClosedTab entry = closedTabs_.back();
+        closedTabs_.pop_back();
+        if (overlay_ != Overlay::NoOverlay && overlay_ != Overlay::Dialog)
+            closeOverlay();
+        createTab(entry.url, false, true, false);
+        focusWeb();
     }
 
     // ---- dialogs ---------------------------------------------------------------------------------
@@ -1896,6 +2736,14 @@ private:
             settings.sleepBackgroundTabs = !settings.sleepBackgroundTabs;
             shield_.saveSettings();
             break;
+        case ToggleSetting::BookmarksBar:
+            settings.bookmarksBarVisible = !settings.bookmarksBarVisible;
+            shield_.saveSettings();
+            if (Tab* tab = activeTab()) {
+                if (isStartPageUrl(tab->url) && tab->engine)
+                    loadStartPage(*tab);
+            }
+            break;
         }
         invalidate();
     }
@@ -1954,15 +2802,30 @@ private:
         if (overlay_ == Overlay::Settings)
             commitSettingsField();
         hideEdit();
+        if (findVisible_) {
+            if (Tab* tab = activeTab()) {
+                if (tab->engine && !isStartPageUrl(tab->url))
+                    tab->engine->evaluateJavaScript(page_scripts::findClearJs(), nullptr);
+            }
+            resetFindState();
+        }
         if (overlay == Overlay::History) {
             historyEntries_ = history_.recent(200);
             historyScroll_ = 0;
+        } else if (overlay == Overlay::Bookmarks) {
+            computeBookmarksLayout();
+            bookmarkScroll_ = 0;
+            refreshBookmarkEntries();
+        } else if (overlay == Overlay::Downloads) {
+            computeDownloadsLayout();
+            downloadScroll_ = 0;
         }
+        hoverKey_ = HoverNone;
         overlay_ = overlay;
         focus_ = Focus::Web;
         settingsField_ = SettingField::NoField;
         setEngineShown(false);
-        layoutOverlay();
+        layout();
         SetFocus(hwnd_);
         invalidate();
     }
@@ -1973,6 +2836,7 @@ private:
             return;
         if (overlay_ == Overlay::Settings)
             commitSettingsField();
+        hoverKey_ = HoverNone;
         overlay_ = Overlay::NoOverlay;
         settingsField_ = SettingField::NoField;
         focusWeb();
@@ -1992,6 +2856,8 @@ private:
             return;
         if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
             commitSettingsField();
+        if (editMode_ == EditMode::Find)
+            findQuery_ = currentFindText();
         overlay_ = Overlay::NoOverlay;
         settingsField_ = SettingField::NoField;
         focus_ = Focus::Address;
@@ -2040,6 +2906,8 @@ private:
             return;
         if (editMode_ == EditMode::SettingsHomepage || editMode_ == EditMode::SettingsUserAgent)
             commitSettingsField();
+        if (editMode_ == EditMode::Find)
+            findQuery_ = currentFindText();
         overlay_ = Overlay::NoOverlay;
         settingsField_ = SettingField::NoField;
         focus_ = Focus::Search;
@@ -2385,6 +3253,8 @@ private:
             tab->zoom = std::max(0.25, std::min(5.0, zoom));
         }
         tab->engine->setZoom(tab->zoom);
+        if (statusBarR_.valid())
+            invalidateRect(statusBarR_);
     }
 
     void clearHistoryNow()
@@ -2416,13 +3286,17 @@ private:
             newTabAction(false);
             return true;
         }
-        if (matches("Primary+Shift+P")) {
+        if (matches("Primary+Shift+P") || matches("Primary+Shift+N")) {
             newTabAction(true);
             return true;
         }
         if (matches("Primary+W")) {
             if (Tab* tab = activeTab())
                 scheduleCloseTab(tab->id);
+            return true;
+        }
+        if (matches("Primary+Shift+T")) {
+            reopenClosedTab();
             return true;
         }
         if (matches("Control+Tab")) {
@@ -2437,7 +3311,7 @@ private:
             focusAddressBar();
             return true;
         }
-        if (matches("Primary+Shift+R")) {
+        if (matches("Primary+Alt+R")) {
             Tab* tab = activeTab();
             if (tab && tab->engine)
                 tab->engine->reloadIgnoringCache();
@@ -2445,6 +3319,31 @@ private:
         }
         if (matches("Primary+R")) {
             reloadActive();
+            return true;
+        }
+        if (matches("Primary+F")) {
+            openFindBar();
+            return true;
+        }
+        if (matches("Primary+G") || matches("Primary+Shift+G") || matches("F3") || matches("Shift+F3")) {
+            bool forward = !matches("Primary+Shift+G") && !matches("Shift+F3");
+            findStep(forward, true);
+            return true;
+        }
+        if (matches("Primary+D")) {
+            toggleBookmark();
+            return true;
+        }
+        if (matches("Primary+Alt+B") || matches("Primary+B")) {
+            toggleOverlay(Overlay::Bookmarks);
+            return true;
+        }
+        if (matches("Primary+Shift+J")) {
+            toggleOverlay(Overlay::Downloads);
+            return true;
+        }
+        if (matches("Primary+Shift+R")) {
+            toggleReader();
             return true;
         }
         if (matches("Primary+[")) {
@@ -2463,7 +3362,7 @@ private:
             goForward();
             return true;
         }
-        if (matches("Primary+H")) {
+        if (matches("Primary+H") || matches("Primary+Y")) {
             openOverlay(Overlay::History);
             return true;
         }
@@ -2488,6 +3387,10 @@ private:
             return true;
         }
         if (spec == "Escape") {
+            if (overlay_ == Overlay::NoOverlay && findVisible_) {
+                closeFindBar();
+                return true;
+            }
             Tab* tab = activeTab();
             if (tab && tab->loading && tab->engine) {
                 tab->engine->stopLoading();
@@ -2559,6 +3462,33 @@ private:
             }
             return false;
         }
+        if (overlay_ == Overlay::Bookmarks || overlay_ == Overlay::Downloads) {
+            if (vk == VK_ESCAPE) {
+                closeOverlay();
+                return true;
+            }
+            if (vk == VK_DOWN || vk == VK_UP) {
+                if (overlay_ == Overlay::Bookmarks)
+                    handleBookmarkScroll(vk == VK_DOWN ? 1 : -1);
+                else
+                    handleDownloadScroll(vk == VK_DOWN ? 1 : -1);
+                return true;
+            }
+            if (vk == VK_NEXT || vk == VK_PRIOR) {
+                bool down = vk == VK_NEXT;
+                if (overlay_ == Overlay::Bookmarks) {
+                    computeBookmarksLayout();
+                    int rows = std::max(1, bookmarksListR_.h / std::max(1, bookmarksRowHeight_));
+                    handleBookmarkScroll(down ? rows - 1 : -(rows - 1));
+                } else {
+                    computeDownloadsLayout();
+                    int rows = std::max(1, downloadsListR_.h / std::max(1, downloadsRowHeight_));
+                    handleDownloadScroll(down ? rows - 1 : -(rows - 1));
+                }
+                return true;
+            }
+            return false;
+        }
         if (overlay_ == Overlay::Settings) {
             if (vk == VK_ESCAPE) {
                 closeOverlay();
@@ -2566,7 +3496,7 @@ private:
             }
             return false;
         }
-        if (focus_ == Focus::Address || focus_ == Focus::Search)
+        if (focus_ == Focus::Address || focus_ == Focus::Search || focus_ == Focus::Find)
             return false;
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -2575,7 +3505,7 @@ private:
         std::string token = keyTokenFromVirtualKey(vk);
         if (token.empty())
             return false;
-        if (!(ctrl || alt || vk == VK_F5 || vk == VK_F11 || vk == VK_ESCAPE))
+        if (!(ctrl || alt || vk == VK_F3 || vk == VK_F5 || vk == VK_F11 || vk == VK_ESCAPE))
             return false;
         std::string spec = portableEventSpec(token, ctrl, alt, shift, meta, false);
         if (spec.empty())
@@ -2604,8 +3534,23 @@ private:
         case MenuNewPrivateTab:
             newTabAction(true);
             break;
+        case MenuReopenTab:
+            reopenClosedTab();
+            break;
+        case MenuBookmarks:
+            openOverlay(Overlay::Bookmarks);
+            break;
+        case MenuDownloads:
+            openOverlay(Overlay::Downloads);
+            break;
         case MenuHistory:
             openOverlay(Overlay::History);
+            break;
+        case MenuFind:
+            openFindBar();
+            break;
+        case MenuReader:
+            toggleReader();
             break;
         case MenuSettings:
             openOverlay(Overlay::Settings);
@@ -2618,8 +3563,179 @@ private:
         }
     }
 
+    // Returns a stable id for the control under the pointer, so hover highlights repaint only
+    // when the pointer moves to or from a control.
+    int hoverKeyAt(int x, int y)
+    {
+        if (overlay_ == Overlay::Dialog) {
+            computeDialogLayout();
+            if (dialogOkR_.contains(x, y))
+                return HoverDialogOk;
+            if (dialogCancelR_.valid() && dialogCancelR_.contains(x, y))
+                return HoverDialogCancel;
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::Menu) {
+            computeMenuLayout();
+            if (menuPanelR_.contains(x, y))
+                return menuActionAt(x, y) >= 0 ? HoverMenuItemBase + menuActionAt(x, y) : HoverNone;
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::Shield) {
+            computeShieldLayout();
+            if (!shieldPanelR_.contains(x, y))
+                return HoverNone;
+            if (shieldSiteR_.contains(x, y))
+                return HoverShieldSite;
+            if (shieldGlobalR_.contains(x, y))
+                return HoverShieldGlobal;
+            if (shieldUpdateR_.contains(x, y))
+                return HoverShieldUpdate;
+            if (shieldSettingsR_.contains(x, y))
+                return HoverShieldSettings;
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::Settings) {
+            computeSettingsLayout();
+            if (!settingsPanelR_.contains(x, y))
+                return HoverNone;
+            if (settingsClearR_.contains(x, y))
+                return HoverSettingsClear;
+            if (settingsDoneR_.contains(x, y))
+                return HoverSettingsDone;
+            for (int i = 0; i < kSettingRows; ++i) {
+                if (settingsRowR_[i].contains(x, y))
+                    return HoverSettingsRowBase + i;
+            }
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::History) {
+            computeHistoryLayout();
+            if (!historyPanelR_.contains(x, y))
+                return HoverNone;
+            if (historyClearR_.contains(x, y))
+                return HoverHistoryClear;
+            if (historyCloseR_.contains(x, y))
+                return HoverHistoryClose;
+            if (historyListR_.contains(x, y)) {
+                int row = (y - historyListR_.y) / std::max(1, historyRowHeight_) + historyScroll_;
+                if (row >= 0 && row < static_cast<int>(historyEntries_.size()))
+                    return HoverHistoryRowBase + row;
+            }
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::Bookmarks) {
+            computeBookmarksLayout();
+            if (!bookmarksPanelR_.contains(x, y))
+                return HoverNone;
+            if (bookmarksAddR_.contains(x, y))
+                return HoverBookmarksAdd;
+            if (bookmarksDoneR_.contains(x, y))
+                return HoverBookmarksDone;
+            if (bookmarksListR_.contains(x, y)) {
+                int visibleRow = (y - bookmarksListR_.y) / std::max(1, bookmarksRowHeight_);
+                int row = visibleRow + bookmarkScroll_;
+                if (row >= 0 && row < static_cast<int>(bookmarkEntries_.size())) {
+                    Rect removeR { bookmarksListR_.x + bookmarksListR_.w - S(32),
+                        bookmarksListR_.y + visibleRow * bookmarksRowHeight_ + (bookmarksRowHeight_ - S(24)) / 2, S(24), S(24) };
+                    return removeR.contains(x, y) ? HoverBookmarksRowBase + row * 2 + 1 : HoverBookmarksRowBase + row * 2;
+                }
+            }
+            return HoverNone;
+        }
+        if (overlay_ == Overlay::Downloads) {
+            computeDownloadsLayout();
+            if (!downloadsPanelR_.contains(x, y))
+                return HoverNone;
+            if (downloadsFolderR_.contains(x, y))
+                return HoverDownloadsFolder;
+            if (downloadsClearR_.contains(x, y))
+                return HoverDownloadsClear;
+            if (downloadsDoneR_.contains(x, y))
+                return HoverDownloadsDone;
+            if (downloadsListR_.contains(x, y)) {
+                int row = (y - downloadsListR_.y) / std::max(1, downloadsRowHeight_) + downloadScroll_;
+                if (row >= 0 && row < static_cast<int>(downloads_.items().size()))
+                    return HoverDownloadsRowBase + row;
+            }
+            return HoverNone;
+        }
+        if (findBarR_.valid() && findBarR_.contains(x, y)) {
+            if (findCaseR_.contains(x, y))
+                return HoverFindCase;
+            if (findPrevR_.contains(x, y))
+                return HoverFindPrev;
+            if (findNextR_.contains(x, y))
+                return HoverFindNext;
+            if (findDoneR_.contains(x, y))
+                return HoverFindDone;
+            return HoverNone;
+        }
+        if (statusBarR_.valid() && statusBarR_.contains(x, y)) {
+            Tab* tab = activeTab();
+            if (tab && std::fabs(tab->zoom - 1.0) > 0.001
+                && Rect { width_ - S(70), statusBarR_.y, S(62), statusBarR_.h }.contains(x, y))
+                return HoverStatusZoom;
+            return HoverNone;
+        }
+        if (tabBarR_.valid() && tabBarR_.contains(x, y)) {
+            if (tabLeftR_.valid() && tabLeftR_.contains(x, y))
+                return HoverTabScrollLeft;
+            if (tabRightR_.valid() && tabRightR_.contains(x, y))
+                return HoverTabScrollRight;
+            for (const TabRect& tabRect : tabRects_) {
+                if (tabRect.close.contains(x, y))
+                    return HoverTabBase + tabRect.index * 2 + 1;
+                if (tabRect.rect.contains(x, y))
+                    return HoverTabBase + tabRect.index * 2;
+            }
+            return HoverNone;
+        }
+        if (toolbarR_.contains(x, y)) {
+            if (addressReaderVisible() && addressReaderRect().contains(x, y))
+                return HoverAddressReader;
+            if (addressBookmarkable() && addressStarRect().contains(x, y))
+                return HoverAddressStar;
+            if (backR_.contains(x, y))
+                return HoverBack;
+            if (forwardR_.contains(x, y))
+                return HoverForward;
+            if (reloadR_.contains(x, y))
+                return HoverReload;
+            if (newTabR_.contains(x, y))
+                return HoverNewTab;
+            if (shieldR_.contains(x, y))
+                return HoverShield;
+            if (menuR_.contains(x, y))
+                return HoverMenu;
+            return HoverNone;
+        }
+        return HoverNone;
+    }
+
+    void handleMiddleClick(int x, int y)
+    {
+        if (overlay_ != Overlay::NoOverlay || !tabBarR_.valid() || !tabBarR_.contains(x, y))
+            return;
+        for (const TabRect& tabRect : tabRects_) {
+            if (tabRect.rect.contains(x, y)) {
+                scheduleCloseTab(tabRect.id);
+                return;
+            }
+        }
+    }
+
+    void refocusFindEdit()
+    {
+        if (!findVisible_ || !edit_)
+            return;
+        focus_ = Focus::Find;
+        showEdit(EditMode::Find, findQuery_, findTextRect(), false);
+    }
+
     void handleClick(int x, int y)
     {
+        hoverKey_ = HoverNone;
         if (overlay_ == Overlay::Dialog) {
             computeDialogLayout();
             if (dialog_.field && dialogFieldR_.contains(x, y)) {
@@ -2711,13 +3827,26 @@ private:
                 setSettingsField(SettingField::UserAgent);
                 return;
             }
-            static const ToggleSetting rowToggles[7] = { ToggleSetting::JavaScript, ToggleSetting::Popups, ToggleSetting::Tracking,
-                ToggleSetting::Shield, ToggleSetting::RestoreSession, ToggleSetting::ClearOnExit, ToggleSetting::UnloadTabs };
-            for (int i = 0; i < 7; ++i) {
+            static const ToggleSetting rowToggles[8] = { ToggleSetting::JavaScript, ToggleSetting::Popups, ToggleSetting::Tracking,
+                ToggleSetting::Shield, ToggleSetting::RestoreSession, ToggleSetting::ClearOnExit, ToggleSetting::UnloadTabs,
+                ToggleSetting::BookmarksBar };
+            for (int i = 0; i < 8; ++i) {
                 if (settingsRowR_[3 + i].contains(x, y)) {
                     toggleSetting(rowToggles[i]);
                     return;
                 }
+            }
+            if (settingsRowR_[11].contains(x, y)) {
+                static const char* themes[3] = { "light", "sepia", "dark" };
+                int next = 0;
+                for (int i = 0; i < 3; ++i) {
+                    if (shield_.settings.readerTheme == themes[i])
+                        next = (i + 1) % 3;
+                }
+                shield_.settings.readerTheme = themes[next];
+                shield_.saveSettings();
+                invalidate();
+                return;
             }
             return;
         }
@@ -2752,14 +3881,131 @@ private:
             return;
         }
 
+        if (overlay_ == Overlay::Bookmarks) {
+            computeBookmarksLayout();
+            if (!bookmarksPanelR_.contains(x, y)) {
+                closeOverlay();
+                return;
+            }
+            if (bookmarksAddR_.contains(x, y)) {
+                Tab* tab = activeTab();
+                if (tab && (isHttpUrl(tab->url) || isHttpsUrl(tab->url)) && !bookmarks_.isBookmarked(tab->url)) {
+                    bookmarks_.addBookmark(tab->url, tab->title.empty() ? hostFromUrl(tab->url) : tab->title, BookmarkStore::kBookmarksBarId);
+                }
+                refreshBookmarkEntries();
+                invalidate();
+                return;
+            }
+            if (bookmarksDoneR_.contains(x, y)) {
+                closeOverlay();
+                return;
+            }
+            if (bookmarksListR_.contains(x, y)) {
+                int visibleRow = (y - bookmarksListR_.y) / std::max(1, bookmarksRowHeight_);
+                int row = visibleRow + bookmarkScroll_;
+                if (row >= 0 && row < static_cast<int>(bookmarkEntries_.size())) {
+                    const Bookmark entry = bookmarkEntries_[static_cast<std::size_t>(row)];
+                    Rect removeR { bookmarksListR_.x + bookmarksListR_.w - S(32),
+                        bookmarksListR_.y + visibleRow * bookmarksRowHeight_ + (bookmarksRowHeight_ - S(24)) / 2, S(24), S(24) };
+                    if (removeR.contains(x, y)) {
+                        removeBookmarkById(entry.id);
+                        return;
+                    }
+                    closeOverlay();
+                    if (Tab* tab = activeTab()) {
+                        navigateTab(*tab, entry.url);
+                        focusWeb();
+                    }
+                }
+            }
+            return;
+        }
+        if (overlay_ == Overlay::Downloads) {
+            computeDownloadsLayout();
+            if (!downloadsPanelR_.contains(x, y)) {
+                closeOverlay();
+                return;
+            }
+            if (downloadsFolderR_.contains(x, y)) {
+                openDownloadsFolder();
+                return;
+            }
+            if (downloadsClearR_.contains(x, y)) {
+                downloads_.clearFinished();
+                computeDownloadsLayout();
+                downloadScroll_ = 0;
+                invalidate();
+                return;
+            }
+            if (downloadsDoneR_.contains(x, y)) {
+                closeOverlay();
+                return;
+            }
+            if (downloadsListR_.contains(x, y)) {
+                int row = (y - downloadsListR_.y) / std::max(1, downloadsRowHeight_) + downloadScroll_;
+                if (row >= 0 && row < static_cast<int>(downloads_.items().size())) {
+                    const DownloadItem& item = downloads_.items()[static_cast<std::size_t>(row)];
+                    if (!item.isActive())
+                        showDownloadInFolder(item);
+                }
+            }
+            return;
+        }
+
+        if (findBarR_.valid() && findBarR_.contains(x, y)) {
+            computeFindLayout();
+            if (findEditR_.contains(x, y) && editMode_ != EditMode::Find) {
+                focus_ = Focus::Find;
+                showEdit(EditMode::Find, findQuery_, findTextRect(), true);
+                invalidate();
+                return;
+            }
+            if (findCaseR_.contains(x, y)) {
+                toggleFindCase();
+                refocusFindEdit();
+                return;
+            }
+            if (findPrevR_.contains(x, y)) {
+                findStep(false, false);
+                refocusFindEdit();
+                return;
+            }
+            if (findNextR_.contains(x, y)) {
+                findStep(true, false);
+                refocusFindEdit();
+                return;
+            }
+            if (findDoneR_.contains(x, y)) {
+                closeFindBar();
+                return;
+            }
+            return;
+        }
+
+        if (statusBarR_.valid() && statusBarR_.contains(x, y)) {
+            Tab* tab = activeTab();
+            if (tab && std::fabs(tab->zoom - 1.0) > 0.001
+                && Rect { width_ - S(70), statusBarR_.y, S(62), statusBarR_.h }.contains(x, y))
+                changeZoom(0.0);
+            return;
+        }
+
         if (tabBarR_.valid() && tabBarR_.contains(x, y)) {
-            for (std::size_t i = 0; i < tabRects_.size() && i < tabs_.size(); ++i) {
-                if (tabRects_[i].close.contains(x, y)) {
-                    scheduleCloseTab(tabRects_[i].id);
+            if (tabLeftR_.valid() && tabLeftR_.contains(x, y)) {
+                scrollTabs(-1);
+                return;
+            }
+            if (tabRightR_.valid() && tabRightR_.contains(x, y)) {
+                scrollTabs(1);
+                return;
+            }
+            for (const TabRect& tabRect : tabRects_) {
+                if (tabRect.close.contains(x, y)) {
+                    scheduleCloseTab(tabRect.id);
                     return;
                 }
-                if (tabRects_[i].rect.contains(x, y)) {
-                    selectTab(static_cast<int>(i));
+                if (tabRect.rect.contains(x, y)) {
+                    selectTab(tabRect.index);
                     return;
                 }
             }
@@ -2779,6 +4025,10 @@ private:
                 reloadActive();
             } else if (newTabR_.contains(x, y))
                 newTabAction(false);
+            else if (addressReaderVisible() && addressReaderRect().contains(x, y))
+                toggleReader();
+            else if (addressBookmarkable() && addressStarRect().contains(x, y))
+                toggleBookmark();
             else if (shieldR_.contains(x, y))
                 toggleOverlay(Overlay::Shield);
             else if (addressR_.contains(x, y))
@@ -2804,6 +4054,57 @@ private:
     }
 
     // ---- drawing ---------------------------------------------------------------------------------
+
+    Gdiplus::Bitmap* faviconFor(const std::string& path)
+    {
+        if (path.empty())
+            return nullptr;
+        auto it = faviconCache_.find(path);
+        if (it != faviconCache_.end())
+            return it->second;
+        Gdiplus::Bitmap* bitmap = nullptr;
+        if (util::fileExists(path)) {
+            std::wstring wide = widen(path);
+            Gdiplus::Bitmap* loaded = new Gdiplus::Bitmap(wide.c_str());
+            if (loaded->GetLastStatus() == Gdiplus::Ok && loaded->GetWidth() > 0 && loaded->GetHeight() > 0) {
+                // Copy the pixels so the icon file is closed and can be replaced by a refresh.
+                Gdiplus::Bitmap* copy = loaded->Clone(0, 0, static_cast<INT>(loaded->GetWidth()), static_cast<INT>(loaded->GetHeight()), PixelFormat32bppPARGB);
+                if (copy && copy->GetLastStatus() == Gdiplus::Ok)
+                    bitmap = copy;
+                else
+                    delete copy;
+            }
+            delete loaded;
+        }
+        faviconCache_[path] = bitmap;
+        return bitmap;
+    }
+
+    void invalidateFavicon(const std::string& path)
+    {
+        auto it = faviconCache_.find(path);
+        if (it == faviconCache_.end())
+            return;
+        delete it->second;
+        faviconCache_.erase(it);
+    }
+
+    void drawSiteIcon(Gdiplus::Graphics& g, const Rect& area, const std::string& faviconPath, unsigned int fallbackRgb)
+    {
+        Gdiplus::Bitmap* bitmap = faviconFor(faviconPath);
+        if (!bitmap) {
+            drawTabGlobe(g, area, fallbackRgb);
+            return;
+        }
+        Gdiplus::GraphicsState state = g.Save();
+        if (!lowEnd_)
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        int size = std::min(area.w, area.h);
+        int x = area.x + (area.w - size) / 2;
+        int y = area.y + (area.h - size) / 2;
+        g.DrawImage(bitmap, Gdiplus::Rect(x, y, size, size));
+        g.Restore(state);
+    }
 
     void ensureBackBuffer(HDC reference)
     {
@@ -2885,42 +4186,63 @@ private:
         Tab* active = activeTab();
 
         // Safari tabs: below the toolbar, rounded top corners, hidden with one tab.
-        for (std::size_t i = 0; i < tabRects_.size() && i < tabs_.size(); ++i) {
-            const Tab& tab = *tabs_[i];
-            const TabRect& tabRect = tabRects_[i];
+        for (const TabRect& tabRect : tabRects_) {
+            if (tabRect.index < 0 || tabRect.index >= static_cast<int>(tabs_.size()))
+                continue;
+            const Tab& tab = *tabs_[static_cast<std::size_t>(tabRect.index)];
             bool isCurrent = active == &tab;
+            bool tabHover = hoverKey_ == HoverTabBase + tabRect.index * 2;
+            bool closeHover = hoverKey_ == HoverTabBase + tabRect.index * 2 + 1;
             Rect tabBody { tabRect.rect.x + S(1), tabRect.rect.y + S(3), tabRect.rect.w - S(2), tabRect.rect.h - S(3) };
             Gdiplus::GraphicsPath tabPath;
             addTopRoundRect(tabPath, tabBody, static_cast<float>(S(7)));
             if (isCurrent) {
                 Gdiplus::LinearGradientBrush fill(Gdiplus::Point(0, tabBody.y), Gdiplus::Point(0, tabBody.y + tabBody.h),
-                    colorOf(0xfdfdfd), colorOf(0xdfe0e0));
+                    colorOf(0xfefefe), colorOf(0xdadbdb));
                 g.FillPath(&fill, &tabPath);
-                Gdiplus::Pen border(colorOf(0x7c7d7e), static_cast<float>(std::max(1, S(1))));
+                Gdiplus::Pen border(colorOf(0x767778), static_cast<float>(std::max(1, S(1))));
                 g.DrawPath(&border, &tabPath);
+                // Soft top highlight like Safari 2's active tab.
+                Gdiplus::Pen top(colorOf(0xffffff, 0.85f), static_cast<float>(std::max(1, S(1))));
+                g.DrawLine(&top, tabBody.x + S(4), tabBody.y + S(1), tabBody.x + tabBody.w - S(4), tabBody.y + S(1));
             } else {
                 Gdiplus::LinearGradientBrush fill(Gdiplus::Point(0, tabBody.y), Gdiplus::Point(0, tabBody.y + tabBody.h),
-                    colorOf(0xffffff, 0.34f), colorOf(0xffffff, 0.06f));
+                    colorOf(0xffffff, tabHover ? 0.62f : 0.30f), colorOf(0xffffff, tabHover ? 0.22f : 0.05f));
                 g.FillPath(&fill, &tabPath);
-                Gdiplus::Pen border(colorOf(0x4a4a4a, 0.32f), static_cast<float>(std::max(1, S(1))));
+                Gdiplus::Pen border(colorOf(tabHover ? 0x4f7fbd : 0x4a4a4a, tabHover ? 0.55f : 0.30f), static_cast<float>(std::max(1, S(1))));
                 g.DrawPath(&border, &tabPath);
             }
-            Rect globe { tabRect.rect.x + S(25), tabRect.rect.y + (tabRect.rect.h - S(16)) / 2, S(16), S(16) };
-            drawTabGlobe(g, globe, isCurrent ? 0x4a4a4f : kMuted);
+            Rect iconArea { tabRect.rect.x + S(24), tabRect.rect.y + (tabRect.rect.h - S(16)) / 2, S(16), S(16) };
+            drawSiteIcon(g, iconArea, tab.faviconPath, isCurrent ? 0x4a4a4f : kMuted);
             std::string label = tab.title;
             if (label.empty())
                 label = isStartPageUrl(tab.url) || tab.url.empty() ? (tab.privateMode ? "New Private Tab" : "New Tab") : hostFromUrl(tab.url);
             if (tab.privateMode)
                 label = "Private " + std::string(u8"\u00B7") + " " + label;
-            int titleLeft = tabRect.rect.x + S(45);
+            int titleLeft = tabRect.rect.x + S(44);
             int titleRight = tabRect.rect.x + tabRect.rect.w - (tab.suspended ? S(20) : S(6));
             Rect titleArea { titleLeft, tabRect.rect.y, std::max(S(8), titleRight - titleLeft), tabRect.rect.h };
             unsigned int titleColor = tab.suspended ? 0x8a8a8e : (isCurrent ? 0x1a1a1a : 0x3c3d3f);
-            drawTextEllipsized(g, titleArea, label, 12.5, false, tab.privateMode, titleColor, 0);
+            drawTextEllipsized(g, titleArea, label, 12.5, isCurrent, tab.privateMode, titleColor, 0);
             if (tab.suspended)
                 drawTextCentered(g, Rect { tabRect.rect.x + tabRect.rect.w - S(20), tabRect.rect.y, S(14), tabRect.rect.h }, "z", 11.0, true, kMuted);
             // Classic Mac Safari 2 tab: the close box sits on the left edge.
-            drawTextCentered(g, tabRect.close, u8"\u00D7", 15.0, false, isCurrent ? 0x3c3d3f : kMuted);
+            if (closeHover) {
+                float rad = static_cast<float>(S(8));
+                float cx = static_cast<float>(tabRect.close.x) + static_cast<float>(tabRect.close.w) / 2.0f;
+                float cy = static_cast<float>(tabRect.close.y) + static_cast<float>(tabRect.close.h) / 2.0f;
+                Gdiplus::SolidBrush hover(colorOf(0xd9534f));
+                g.FillEllipse(&hover, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f);
+            }
+            drawTextCentered(g, tabRect.close, u8"\u00D7", 15.0, false, closeHover ? 0xffffff : (isCurrent ? 0x3c3d3f : kMuted));
+        }
+        if (tabLeftR_.valid()) {
+            bool leftHover = hoverKey_ == HoverTabScrollLeft;
+            bool rightHover = hoverKey_ == HoverTabScrollRight;
+            fillGlossRect(g, tabLeftR_, 5, leftHover ? 0xe8f1ff : 0xffffff, leftHover ? 0xbcd9ff : 0xd2d4d4, leftHover ? kFocusRing : 0x777879);
+            drawChromeButton(g, tabLeftR_, 0, kInk);
+            fillGlossRect(g, tabRightR_, 5, rightHover ? 0xe8f1ff : 0xffffff, rightHover ? 0xbcd9ff : 0xd2d4d4, rightHover ? kFocusRing : 0x777879);
+            drawChromeButton(g, tabRightR_, 1, kInk);
         }
 
         // Toolbar: conjoined glossy back/forward capsule.
@@ -2928,11 +4250,17 @@ private:
         fillRect(g, Rect { backR_.x + backR_.w, backR_.y + S(2), std::max(1, S(1)), backR_.h - S(4) }, 0x777879, 0.7f);
         unsigned int backColor = active && active->canBack ? kInk : 0x9a9a9e;
         unsigned int forwardColor = active && active->canForward ? kInk : 0x9a9a9e;
+        if (hoverKey_ == HoverBack)
+            drawHoverRing(g, backR_, 6);
+        if (hoverKey_ == HoverForward)
+            drawHoverRing(g, forwardR_, 6);
         drawChromeButton(g, backR_, 0, backColor);
         drawChromeButton(g, forwardR_, 1, forwardColor);
 
         // Safari 2 Stop/Reload button: a separate glossy Aqua square next to the capsule.
         fillGlossRect(g, reloadR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        if (hoverKey_ == HoverReload)
+            drawHoverRing(g, reloadR_, 6);
         if (active && active->loading)
             drawTextCentered(g, reloadR_, u8"\u00D7", 15.0, false, kInk);
         else
@@ -2940,13 +4268,19 @@ private:
 
         // New Tab "+", Shield and menu buttons (glossy Aqua squares).
         fillGlossRect(g, newTabR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        if (hoverKey_ == HoverNewTab)
+            drawHoverRing(g, newTabR_, 6);
         drawTextCentered(g, newTabR_, "+", 20.0, false, kInk);
         fillGlossRect(g, shieldR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        if (hoverKey_ == HoverShield)
+            drawHoverRing(g, shieldR_, 6);
         bool web = active && !hostFromUrl(active->url).empty() && (isHttpUrl(active->url) || isHttpsUrl(active->url));
         bool https = active && isHttpsUrl(active->url);
         bool shieldOff = (web && shield_.hostAllowed(hostFromUrl(active->url))) || !shield_.settings.enableContentBlocker;
         drawShieldIcon(g, shieldR_, shieldOff);
         fillGlossRect(g, menuR_, 6, 0xffffff, 0xd2d4d4, 0x777879);
+        if (hoverKey_ == HoverMenu)
+            drawHoverRing(g, menuR_, 6);
         {
             float u = static_cast<float>(S(1));
             Gdiplus::Pen pen(colorOf(kInk), std::max(1.0f, 1.6f * u));
@@ -2977,10 +4311,24 @@ private:
             Gdiplus::Pen focusPen(colorOf(kFocusRing), static_cast<float>(std::max(2, S(2))));
             g.DrawPath(&focusPen, &focusPath);
         }
-        drawTabGlobe(g, Rect { addressR_.x + S(6), addressR_.y, S(16), addressR_.h }, web ? 0x4a4a4f : 0x8a8a8e);
-        drawSecurityIcon(g, Rect { addressR_.x + addressR_.w - S(22), addressR_.y, S(18), addressR_.h }, web ? (https ? 1 : 2) : 0);
+        drawSiteIcon(g, Rect { addressR_.x + S(6), addressR_.y, S(16), addressR_.h }, active ? active->faviconPath : std::string(),
+            web ? 0x4a4a4f : 0x8a8a8e);
+        drawSecurityIcon(g, addressSecurityRect(), web ? (https ? 1 : 2) : 0);
+        bool showStar = addressBookmarkable();
+        bool showReader = addressReaderVisible();
+        if (showStar) {
+            bool bookmarked = active && bookmarks_.isBookmarked(active->url);
+            drawStarIcon(g, addressStarRect(), bookmarked, hoverKey_ == HoverAddressStar);
+        }
+        if (showReader)
+            drawReaderIcon(g, addressReaderRect(), active && active->readerOpen, hoverKey_ == HoverAddressReader);
         int addressTextLeft = addressR_.x + S(25);
-        int addressTextWidth = std::max(S(10), addressR_.w - S(25) - S(24));
+        int addressTextRight = addressR_.x + addressR_.w - S(24);
+        if (showStar)
+            addressTextRight -= S(20);
+        if (showReader)
+            addressTextRight -= S(22);
+        int addressTextWidth = std::max(S(10), addressTextRight - addressTextLeft);
         if (editMode_ == EditMode::Address) {
             // The native EDIT control draws the text.
         } else if (active && !addressText_.empty()) {
@@ -3016,6 +4364,62 @@ private:
             drawTextEllipsized(g, bannerR_, banner_, 12.5, false, false, bannerError_ ? 0xffffff : 0x15335e, 12);
         }
 
+        // Find bar (Safari-style bar above the page).
+        if (findVisible_ && findBarR_.valid()) {
+            Gdiplus::LinearGradientBrush bar(Gdiplus::Point(0, findBarR_.y), Gdiplus::Point(0, findBarR_.y + findBarR_.h),
+                colorOf(0xf7f7f7), colorOf(0xe3e3e3));
+            g.FillRectangle(&bar, findBarR_.x, findBarR_.y, findBarR_.w, findBarR_.h);
+            fillRect(g, Rect { 0, findBarR_.y, width_, std::max(1, S(1)) }, 0x9c9d9e, 0.7f);
+            fillRect(g, Rect { 0, findBarR_.y + findBarR_.h - std::max(1, S(1)), width_, std::max(1, S(1)) }, 0x9c9d9e, 0.7f);
+            drawTextLeft(g, Rect { S(8), findBarR_.y, S(40), findBarR_.h }, "Find:", 12.5, false, kInk, 0);
+            fillGlossRect(g, findEditR_, 5, 0xffffff, 0xf4f4f4,
+                focus_ == Focus::Find && editMode_ == EditMode::Find ? kFocusRing : 0x8a8b8c);
+            if (editMode_ != EditMode::Find) {
+                if (findQuery_.empty())
+                    drawTextEllipsized(g, findEditR_, "Search this page", 12.5, false, false, 0x8a8a8e, 7);
+                else
+                    drawTextEllipsized(g, findEditR_, findQuery_, 12.5, false, false, 0x111111, 7);
+            }
+            std::string countText = findStatus_;
+            if (countText.empty() && findCount_ > 0)
+                countText = std::to_string(std::max(0, findIndex_) + 1) + " of " + std::to_string(findCount_);
+            drawTextLeft(g, findCountR_, countText, 12.0, false, findStatus_ == "Not found" ? 0xb3261e : kMuted, 0);
+            fillGlossRect(g, findCaseR_, 5, findCase_ ? 0x8cc2ff : 0xffffff, findCase_ ? kAccentBottom : 0xd2d4d4,
+                hoverKey_ == HoverFindCase ? kFocusRing : 0x8a8b8c);
+            drawTextCentered(g, findCaseR_, "Aa", 11.5, true, findCase_ ? 0xffffff : kInk);
+            fillGlossRect(g, findPrevR_, 5, 0xffffff, 0xd2d4d4, hoverKey_ == HoverFindPrev ? kFocusRing : 0x8a8b8c);
+            drawChromeButton(g, findPrevR_, 4, kInk);
+            fillGlossRect(g, findNextR_, 5, 0xffffff, 0xd2d4d4, hoverKey_ == HoverFindNext ? kFocusRing : 0x8a8b8c);
+            drawChromeButton(g, findNextR_, 5, kInk);
+            drawAquaButton(g, findDoneR_, "Done", false, true, hoverKey_ == HoverFindDone);
+        }
+
+        // Status bar: link target on the left, zoom level on the right (click to reset).
+        if (statusBarR_.valid()) {
+            Gdiplus::LinearGradientBrush status(Gdiplus::Point(0, statusBarR_.y), Gdiplus::Point(0, statusBarR_.y + statusBarR_.h),
+                colorOf(0xf4f4f4), colorOf(0xd9d9d9));
+            g.FillRectangle(&status, statusBarR_.x, statusBarR_.y, statusBarR_.w, statusBarR_.h);
+            fillRect(g, Rect { 0, statusBarR_.y, width_, std::max(1, S(1)) }, 0x8e8f90, 0.8f);
+            std::string leftText;
+            if (active && !active->hoverLink.empty()) {
+                leftText = active->hoverLink;
+            } else if (active && active->loading) {
+                std::string host = hostFromUrl(active->url);
+                leftText = host.empty() ? std::string(u8"Loading\u2026") : "Loading " + host + u8"\u2026";
+            }
+            if (!leftText.empty())
+                drawTextEllipsized(g, Rect { S(8), statusBarR_.y, std::max(S(20), width_ - S(90)), statusBarR_.h }, leftText, 11.5,
+                    false, false, kInk, 0);
+            if (active && std::fabs(active->zoom - 1.0) > 0.001) {
+                char buffer[32];
+                std::snprintf(buffer, sizeof(buffer), "%d%%", static_cast<int>(std::lround(active->zoom * 100.0)));
+                Rect zoomR { width_ - S(70), statusBarR_.y, S(62), statusBarR_.h };
+                if (hoverKey_ == HoverStatusZoom)
+                    fillRoundedRect(g, Rect { zoomR.x + S(4), zoomR.y + S(2), zoomR.w - S(8), zoomR.h - S(4) }, 4, 0xffffff, 0.75f);
+                drawTextRight(g, zoomR, buffer, 11.5, true, kAccent, 8);
+            }
+        }
+
         fillRect(g, contentR_, 0xffffff);
     }
 
@@ -3029,6 +4433,10 @@ private:
             drawSettingsOverlay(g);
         else if (overlay_ == Overlay::History)
             drawHistoryOverlay(g);
+        else if (overlay_ == Overlay::Bookmarks)
+            drawBookmarksOverlay(g);
+        else if (overlay_ == Overlay::Downloads)
+            drawDownloadsOverlay(g);
         else if (overlay_ == Overlay::Dialog)
             drawDialogOverlay(g);
     }
@@ -3037,16 +4445,22 @@ private:
     {
         computeMenuLayout();
         drawPanel(g, menuPanelR_);
-        static const char* labels[MenuActionCount] = { "New Tab", "New Private Tab", "History", "Settings", "Quit" };
-        for (int action = 0; action < MenuActionCount; ++action) {
-            Rect r = menuActionRects_[action];
-            fillGlossRect(g, r, 6, 0xffffff, 0xe9e9e9, 0);
-            drawTextLeft(g, r, labels[action], 13.0, false, kInk, 12);
+        for (const MenuDef& def : menuDefs()) {
+            Rect r = menuActionRects_[def.action];
+            if (!r.valid())
+                continue;
+            bool hovered = hoverKey_ == HoverMenuItemBase + def.action;
+            if (hovered)
+                fillGlossRect(g, r, 6, 0x5ea2ff, kAccentBottom, 0x123f88);
+            else
+                fillGlossRect(g, r, 6, 0xffffff, 0xe9e9e9, 0);
+            bool readerDim = def.action == MenuReader && !addressReaderVisible();
+            drawTextLeft(g, r, def.label, 13.0, false, hovered ? 0xffffff : (readerDim ? 0x8a8a8e : kInk), 12);
+            if (def.shortcut[0] != '\0')
+                drawTextRight(g, r, def.shortcut, 11.5, false, hovered ? 0xeaf3ff : kMuted, 12);
         }
-        int firstSepY = menuActionRects_[MenuNewPrivateTab].y + menuActionRects_[MenuNewPrivateTab].h + S(4);
-        int secondSepY = menuActionRects_[MenuSettings].y + menuActionRects_[MenuSettings].h + S(4);
-        fillRect(g, Rect { menuPanelR_.x + S(10), firstSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5d8);
-        fillRect(g, Rect { menuPanelR_.x + S(10), secondSepY, menuPanelR_.w - S(20), std::max(1, S(1)) }, 0xd5d5d8);
+        for (const Rect& sep : menuSeparators_)
+            fillRect(g, sep, 0xd5d5d8);
     }
 
     void drawShieldOverlay(Gdiplus::Graphics& g)
@@ -3076,8 +4490,9 @@ private:
             std::max(S(10), shieldUpdateR_.y - (shieldPanelR_.y + S(118)) - S(6)) };
         drawWrappedText(g, statsArea, shield_.statsSummary(), 11.5, 0x2c2c2e);
 
-        drawAquaButton(g, shieldUpdateR_, shield_.updateInProgress() ? u8"Updating filter lists\u2026" : "Update filter lists", true);
-        drawAquaButton(g, shieldSettingsR_, u8"Shield settings\u2026", false);
+        drawAquaButton(g, shieldUpdateR_, shield_.updateInProgress() ? u8"Updating filter lists\u2026" : "Update filter lists", true, true,
+            hoverKey_ == HoverShieldUpdate);
+        drawAquaButton(g, shieldSettingsR_, u8"Shield settings\u2026", false, true, hoverKey_ == HoverShieldSettings);
     }
 
     void drawSettingsOverlay(Gdiplus::Graphics& g)
@@ -3089,12 +4504,15 @@ private:
 
         static const char* labels[kSettingRows] = { "Search engine", "Homepage", "Custom User-Agent", "Enable JavaScript",
             "Block pop-ups", "Block cross-site tracking", "GWB Shield", "Restore session on start", "Clear history on exit",
-            "Unload idle tabs" };
+            "Unload idle tabs", "Bookmarks bar on Start Page", "Reader theme" };
         const Settings& s = shield_.settings;
-        bool toggles[7] = { s.enableJavaScript, s.blockPopups, s.blockCrossSiteTracking, s.enableContentBlocker, s.restoreSession,
-            s.clearOnExit, s.sleepBackgroundTabs };
+        bool toggles[8] = { s.enableJavaScript, s.blockPopups, s.blockCrossSiteTracking, s.enableContentBlocker, s.restoreSession,
+            s.clearOnExit, s.sleepBackgroundTabs, s.bookmarksBarVisible };
         for (int i = 0; i < kSettingRows; ++i) {
             Rect row = settingsRowR_[i];
+            bool rowHover = hoverKey_ == HoverSettingsRowBase + i;
+            if (rowHover)
+                fillRect(g, row, 0xeaf3ff);
             if (i > 0)
                 fillRect(g, Rect { row.x, row.y, row.w, std::max(1, S(1)) }, 0xdcdcde);
             drawTextLeft(g, row, labels[i], 12.5, false, kInk, 6);
@@ -3119,7 +4537,7 @@ private:
                     }
                     drawTextEllipsized(g, field, text, 12.5, false, false, placeholder ? 0x8a8a8e : kInk, 7);
                 }
-            } else {
+            } else if (i >= 3 && i <= 10) {
                 bool on = toggles[i - 3];
                 Rect pill { row.x + row.w - S(56), row.y + (row.h - S(22)) / 2, S(48), S(22) };
                 if (on)
@@ -3127,10 +4545,15 @@ private:
                 else
                     fillGlossRect(g, pill, 11, 0xf6f6f6, 0xc9cbcd, 0x8a8b8c);
                 drawTextCentered(g, pill, on ? "ON" : "OFF", 10.5, true, on ? 0xffffff : 0x2b2b2e);
+            } else {
+                std::string theme = s.readerTheme.empty() ? std::string("light") : s.readerTheme;
+                std::string value = theme + "  " + std::string(u8"\u203A");
+                drawTextLeft(g, Rect { row.x + std::max(S(170), settingsPanelR_.w / 2 - S(16)), row.y, row.w, row.h }, value, 12.5, false,
+                    kAccent, 0);
             }
         }
-        drawAquaButton(g, settingsClearR_, "Clear history now", false);
-        drawAquaButton(g, settingsDoneR_, "Done", true);
+        drawAquaButton(g, settingsClearR_, "Clear history now", false, true, hoverKey_ == HoverSettingsClear);
+        drawAquaButton(g, settingsDoneR_, "Done", true, true, hoverKey_ == HoverSettingsDone);
     }
 
     void drawHistoryOverlay(Gdiplus::Graphics& g)
@@ -3154,6 +4577,8 @@ private:
                     break;
                 const HistoryEntry& entry = historyEntries_[static_cast<std::size_t>(index)];
                 Rect rowRect { historyListR_.x, historyListR_.y + row * historyRowHeight_, historyListR_.w, historyRowHeight_ };
+                if (hoverKey_ == HoverHistoryRowBase + index)
+                    fillRect(g, rowRect, 0xeaf3ff);
                 std::string title = entry.title.empty() ? entry.url : entry.title;
                 drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(1), rowRect.w - S(10), S(17) }, title, 12.5, false, false, kInk, 6);
                 drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(14), rowRect.w - S(10), S(15) }, entry.url, 10.5, false, false, kMuted, 6);
@@ -3167,8 +4592,139 @@ private:
             }
             g.Restore(clipState);
         }
-        drawAquaButton(g, historyClearR_, "Clear history", false);
-        drawAquaButton(g, historyCloseR_, "Close", true);
+        drawAquaButton(g, historyClearR_, "Clear history", false, true, hoverKey_ == HoverHistoryClear);
+        drawAquaButton(g, historyCloseR_, "Close", true, true, hoverKey_ == HoverHistoryClose);
+    }
+
+    void drawBookmarksOverlay(Gdiplus::Graphics& g)
+    {
+        computeBookmarksLayout();
+        drawPanel(g, bookmarksPanelR_);
+        Rect header { bookmarksPanelR_.x + S(16), bookmarksPanelR_.y + S(10), bookmarksPanelR_.w - S(32), S(26) };
+        drawTextLeft(g, header, "Bookmarks", 16.0, true, kInk, 2);
+        if (bookmarkEntries_.empty()) {
+            drawTextLeft(g, Rect { bookmarksListR_.x + S(6), bookmarksListR_.y + S(8), bookmarksListR_.w, S(24) },
+                "No bookmarks yet. Press Ctrl+D or click the star in the address field to add this page.", 12.5, false, kMuted, 0);
+        } else {
+            Gdiplus::GraphicsState clipState = g.Save();
+            g.SetClip(Gdiplus::Rect(bookmarksListR_.x, bookmarksListR_.y, bookmarksListR_.w, bookmarksListR_.h));
+            int visibleRows = std::max(1, bookmarksListR_.h / std::max(1, bookmarksRowHeight_));
+            int maxScroll = std::max(0, static_cast<int>(bookmarkEntries_.size()) - visibleRows);
+            bookmarkScroll_ = std::max(0, std::min(maxScroll, bookmarkScroll_));
+            for (int visible = 0; visible < visibleRows; ++visible) {
+                int index = bookmarkScroll_ + visible;
+                if (index >= static_cast<int>(bookmarkEntries_.size()))
+                    break;
+                const Bookmark& entry = bookmarkEntries_[static_cast<std::size_t>(index)];
+                Rect rowRect { bookmarksListR_.x, bookmarksListR_.y + visible * bookmarksRowHeight_, bookmarksListR_.w, bookmarksRowHeight_ };
+                bool rowHover = hoverKey_ == HoverBookmarksRowBase + index * 2;
+                if (rowHover)
+                    fillRect(g, rowRect, 0xeaf3ff);
+                int textWidth = std::max(S(20), rowRect.w - S(40));
+                std::string title = entry.title.empty() ? entry.url : entry.title;
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(3), textWidth, S(19) }, title, 12.5, true, false, kInk, 8);
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(20), textWidth, S(17) }, entry.url, 10.5, false, false, kMuted, 8);
+                Rect removeR { bookmarksListR_.x + bookmarksListR_.w - S(32),
+                    bookmarksListR_.y + visible * bookmarksRowHeight_ + (bookmarksRowHeight_ - S(24)) / 2, S(24), S(24) };
+                bool removeHover = hoverKey_ == HoverBookmarksRowBase + index * 2 + 1;
+                if (removeHover)
+                    fillRoundedRect(g, removeR, 6, 0xd9534f, 0.9f);
+                drawTextCentered(g, removeR, u8"\u00D7", 15.0, false, removeHover ? 0xffffff : kMuted);
+                fillRect(g, Rect { rowRect.x, rowRect.y + rowRect.h - std::max(1, S(1)), rowRect.w, std::max(1, S(1)) }, 0xdcdcde);
+            }
+            if (maxScroll > 0) {
+                int thumb = std::max(S(20), bookmarksListR_.h * visibleRows / static_cast<int>(bookmarkEntries_.size()));
+                int track = bookmarksListR_.h - thumb;
+                int y = bookmarksListR_.y + (maxScroll > 0 ? track * bookmarkScroll_ / maxScroll : 0);
+                fillRoundedRect(g, Rect { bookmarksListR_.x + bookmarksListR_.w - S(5), y, S(4), thumb }, 2, 0xb9babc);
+            }
+            g.Restore(clipState);
+        }
+        bool canAdd = false;
+        if (Tab* tab = activeTab())
+            canAdd = (isHttpUrl(tab->url) || isHttpsUrl(tab->url)) && !bookmarks_.isBookmarked(tab->url);
+        drawAquaButton(g, bookmarksAddR_, "Add this page", false, canAdd, hoverKey_ == HoverBookmarksAdd);
+        drawAquaButton(g, bookmarksDoneR_, "Done", true, true, hoverKey_ == HoverBookmarksDone);
+    }
+
+    void drawDownloadsOverlay(Gdiplus::Graphics& g)
+    {
+        computeDownloadsLayout();
+        drawPanel(g, downloadsPanelR_);
+        Rect header { downloadsPanelR_.x + S(16), downloadsPanelR_.y + S(10), downloadsPanelR_.w - S(32), S(26) };
+        drawTextLeft(g, header, "Downloads", 16.0, true, kInk, 2);
+        const auto& items = downloads_.items();
+        if (items.empty()) {
+            drawTextLeft(g, Rect { downloadsListR_.x + S(6), downloadsListR_.y + S(8), downloadsListR_.w, S(24) },
+                "No downloads yet.", 12.5, false, kMuted, 0);
+        } else {
+            Gdiplus::GraphicsState clipState = g.Save();
+            g.SetClip(Gdiplus::Rect(downloadsListR_.x, downloadsListR_.y, downloadsListR_.w, downloadsListR_.h));
+            int visibleRows = std::max(1, downloadsListR_.h / std::max(1, downloadsRowHeight_));
+            int maxScroll = std::max(0, static_cast<int>(items.size()) - visibleRows);
+            downloadScroll_ = std::max(0, std::min(maxScroll, downloadScroll_));
+            for (int visible = 0; visible < visibleRows; ++visible) {
+                int index = downloadScroll_ + visible;
+                if (index >= static_cast<int>(items.size()))
+                    break;
+                const DownloadItem& item = items[static_cast<std::size_t>(index)];
+                Rect rowRect { downloadsListR_.x, downloadsListR_.y + visible * downloadsRowHeight_, downloadsListR_.w, downloadsRowHeight_ };
+                if (hoverKey_ == HoverDownloadsRowBase + index && !item.isActive())
+                    fillRect(g, rowRect, 0xeaf3ff);
+                int textWidth = std::max(S(20), rowRect.w - S(12));
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(3), textWidth, S(19) }, item.filename.empty() ? item.url : item.filename,
+                    12.5, true, false, kInk, 8);
+                std::string detail;
+                if (item.state == "completed") {
+                    detail = "Completed";
+                    if (item.totalBytes > 0)
+                        detail += " \u00B7 " + util::formatBytes(item.totalBytes);
+                    detail += " \u00B7 click to show in folder";
+                } else if (item.state == "failed") {
+                    detail = "Failed" + (item.error.empty() ? std::string() : " \u00B7 " + item.error);
+                } else if (item.state == "cancelled") {
+                    detail = "Cancelled";
+                } else {
+                    double progress = item.progress();
+                    detail = "Downloading";
+                    if (item.totalBytes > 0 && progress >= 0.0) {
+                        detail += " \u00B7 " + std::to_string(static_cast<int>(std::lround(progress * 100.0))) + "%";
+                        detail += " \u00B7 " + util::formatBytes(item.receivedBytes) + " of " + util::formatBytes(item.totalBytes);
+                    } else if (item.receivedBytes > 0) {
+                        detail += " \u00B7 " + util::formatBytes(item.receivedBytes);
+                    }
+                }
+                drawTextEllipsized(g, Rect { rowRect.x, rowRect.y + S(21), textWidth, S(16) }, detail, 10.5, false, false,
+                    item.state == "failed" ? 0xb3261e : kMuted, 8);
+                if (item.isActive()) {
+                    Rect bar { rowRect.x + S(8), rowRect.y + rowRect.h - S(10), rowRect.w - S(16), S(4) };
+                    fillRoundedRect(g, bar, 2, 0xc9cbcd);
+                    double progress = item.progress();
+                    if (progress > 0.0) {
+                        Rect filled { bar.x, bar.y, std::max(S(3), static_cast<int>(bar.w * std::min(1.0, progress))), bar.h };
+                        fillRoundedRect(g, filled, 2, kAccent);
+                    }
+                }
+                fillRect(g, Rect { rowRect.x, rowRect.y + rowRect.h - std::max(1, S(1)), rowRect.w, std::max(1, S(1)) }, 0xdcdcde);
+            }
+            if (maxScroll > 0) {
+                int thumb = std::max(S(20), downloadsListR_.h * visibleRows / static_cast<int>(items.size()));
+                int track = downloadsListR_.h - thumb;
+                int y = downloadsListR_.y + (maxScroll > 0 ? track * downloadScroll_ / maxScroll : 0);
+                fillRoundedRect(g, Rect { downloadsListR_.x + downloadsListR_.w - S(5), y, S(4), thumb }, 2, 0xb9babc);
+            }
+            g.Restore(clipState);
+        }
+        bool anyFinished = false;
+        for (const DownloadItem& item : items) {
+            if (!item.isActive()) {
+                anyFinished = true;
+                break;
+            }
+        }
+        drawAquaButton(g, downloadsFolderR_, "Open folder", false, true, hoverKey_ == HoverDownloadsFolder);
+        drawAquaButton(g, downloadsClearR_, "Clear list", false, anyFinished, hoverKey_ == HoverDownloadsClear);
+        drawAquaButton(g, downloadsDoneR_, "Done", true, true, hoverKey_ == HoverDownloadsDone);
     }
 
     void drawDialogOverlay(Gdiplus::Graphics& g)
@@ -3188,8 +4744,8 @@ private:
             fillGlossRect(g, dialogFieldR_, 6, 0xffffff, 0xf4f4f4, editMode_ == EditMode::DialogPrompt ? kFocusRing : 0xb5b6b8);
         }
         if (dialogCancelR_.valid())
-            drawAquaButton(g, dialogCancelR_, "Cancel", false);
-        drawAquaButton(g, dialogOkR_, "OK", true);
+            drawAquaButton(g, dialogCancelR_, "Cancel", false, true, hoverKey_ == HoverDialogCancel);
+        drawAquaButton(g, dialogOkR_, "OK", true, true, hoverKey_ == HoverDialogOk);
     }
 
     // ---- state -----------------------------------------------------------------------------------
@@ -3197,6 +4753,8 @@ private:
     gwb::WindowsPaths paths_;
     gwb::WindowsShield shield_;
     HistoryStore history_;
+    BookmarkStore bookmarks_;
+    DownloadStore downloads_;
     std::shared_ptr<bool> alive_;
 
     HWND hwnd_ = nullptr;
@@ -3208,6 +4766,7 @@ private:
     int height_ = 800;
     int crashTabId_ = 0;
     bool lowEnd_ = false;
+    bool unloadLowHardware_ = false;
     HANDLE lowMemory_ = nullptr;
     int lastBoundsTabId_ = 0;
     Rect lastBoundsRect_;
@@ -3221,6 +4780,8 @@ private:
     Rect toolbarR_;
     Rect progressR_;
     Rect bannerR_;
+    Rect findBarR_;
+    Rect statusBarR_;
     Rect contentR_;
     Rect backR_;
     Rect forwardR_;
@@ -3231,9 +4792,20 @@ private:
     Rect shieldR_;
     Rect menuR_;
     std::vector<TabRect> tabRects_;
+    int tabOffset_ = 0;
+    Rect tabLeftR_;
+    Rect tabRightR_;
+
+    Rect findEditR_;
+    Rect findCountR_;
+    Rect findCaseR_;
+    Rect findPrevR_;
+    Rect findNextR_;
+    Rect findDoneR_;
 
     Rect menuPanelR_;
     Rect menuActionRects_[MenuActionCount];
+    std::vector<Rect> menuSeparators_;
     Rect shieldPanelR_;
     Rect shieldSiteR_;
     Rect shieldGlobalR_;
@@ -3252,6 +4824,22 @@ private:
     int historyRowHeight_ = 30;
     int historyScroll_ = 0;
     std::vector<HistoryEntry> historyEntries_;
+    Rect bookmarksPanelR_;
+    Rect bookmarksListR_;
+    Rect bookmarksAddR_;
+    Rect bookmarksDoneR_;
+    int bookmarksRowHeight_ = 44;
+    int bookmarkScroll_ = 0;
+    std::vector<Bookmark> bookmarkEntries_;
+    Rect downloadsPanelR_;
+    Rect downloadsListR_;
+    Rect downloadsFolderR_;
+    Rect downloadsClearR_;
+    Rect downloadsDoneR_;
+    int downloadsRowHeight_ = 50;
+    int downloadScroll_ = 0;
+    std::map<std::string, Gdiplus::Bitmap*> faviconCache_;
+    std::vector<ClosedTab> closedTabs_;
     Rect dialogPanelR_;
     Rect dialogFieldR_;
     Rect dialogOkR_;
@@ -3265,6 +4853,14 @@ private:
     bool bannerError_ = false;
     std::string addressText_;
     std::string searchText_;
+    bool findVisible_ = false;
+    std::string findQuery_;
+    int findCount_ = 0;
+    int findIndex_ = -1;
+    bool findCase_ = false;
+    std::string findStatus_;
+    int hoverKey_ = HoverNone;
+    bool mouseTracking_ = false;
     Overlay overlay_ = Overlay::NoOverlay;
     DialogState dialog_;
     Focus focus_ = Focus::Web;

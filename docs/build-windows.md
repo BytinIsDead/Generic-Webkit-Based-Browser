@@ -280,38 +280,69 @@ executable):
 ```
 
 The native Windows frontend accepts one optional positional argument (a URL or search text); it
-starts with the start page when no argument is given. The lean Windows frontend keeps the feature
-set small: tabs, private tabs, navigation/address/search, start page with Top Sites, history,
-settings (search engine, homepage, custom user agent, JavaScript, popup blocking, cross-site
-tracking, Shield, unload idle tabs), GWB Shield with native WebKit content filters and filter-list
-downloads, downloads to `%USERPROFILE%\Downloads`, JavaScript dialogs, popup blocking, crash
-auto-reload and session restore. It omits the MV2 extension host, bookmarks/reading-list UI, Find,
-Reader, autofill, Firefox cookie import and share, like the lean Unix frontend.
+starts with the start page when no argument is given. Features: tabs, private tabs,
+navigation/address/search, start page with Top Sites and a bookmarks bar, history, bookmarks,
+downloads manager, Find on Page, Reader mode, recent closed tabs, settings (search engine,
+homepage, custom user agent, JavaScript, popup blocking, cross-site tracking, Shield, session
+restore, clear on exit, unload idle tabs, bookmarks bar on Start Page, Reader theme), GWB Shield
+with native WebKit content filters and filter-list downloads, downloads to
+`%USERPROFILE%\Downloads`, JavaScript dialogs, popup blocking, crash auto-reload and session
+restore. It omits the MV2 extension host, reading-list UI, autofill, Firefox cookie import and
+share, like the lean Unix frontend.
 
 The frontend is native Win32 + GDI+ (no Qt, no WinUI 3 runtime) with a Safari 2 (Mac OS X Tiger)
 window chrome: the native Windows title bar shows the page title, and the client area has a
 brushed-metal toolbar with the conjoined glossy back/forward capsule, a separate Stop/Reload
-glossy square, the New Tab `+` glossy square, a rectangular white address field (page icon, a
-Safari-blue fill that grows while the page loads, and a padlock for HTTPS or a warning for HTTP),
-a separate pill-shaped search field (shows the configured search engine name and always searches),
-and the GWB Shield and menu glossy squares. A tab strip sits below the toolbar and appears when
-two or more tabs are open, like Safari 2; tabs have rounded top corners, a close box on the left
-edge, a site globe icon, title and a gray `z` while unloaded.
+glossy square, the New Tab `+` glossy square, a rectangular white address field (site favicon, a
+Safari-blue fill that grows while the page loads, a padlock for HTTPS or a warning for HTTP, a
+bookmark star and a Reader `R` button when the page supports Reader), a separate pill-shaped
+search field (shows the configured search engine name and always searches), and the GWB Shield
+and menu glossy squares. Buttons, tabs, tab close boxes, menu items, list rows and Aqua buttons
+show hover highlights. A tab strip sits below the toolbar and appears when two or more tabs are
+open, like Safari 2; tabs have rounded top corners, a close box on the left edge (red on hover),
+a site favicon (globe fallback), a bold active title, a gray `z` while unloaded, close on middle
+click, and scroll arrows with mouse-wheel scrolling when many tabs do not fit. A slim Safari-style
+status bar at the bottom shows the hovered link target and the zoom level; click the zoom text to
+reset to 100%. The menu lists New Tab, New Private Tab, Reopen Closed Tab, Bookmarks, Downloads,
+History, Find on Page, Reader, Settings and Quit with their shortcuts.
 
-Idle background tabs unload: after 2 minutes without being active on a low-end machine
-(15 minutes otherwise), or after about 10 seconds when Windows reports low physical memory or
-the commit limit is nearly full, the tab frees its WebKit engine and shows a small `z` in the
-tab strip; selecting it recreates the engine and loads the page again. Tabs that are loading,
-downloading or showing a dialog are skipped. The Settings toggle **Unload idle tabs** (stored as
-`sleepBackgroundTabs` in `settings.json`) turns the feature off. On low-end machines
-(`GWB_LOW_END=1` or 4 GB RAM / 2 cores or less) the chrome also skips shape anti-aliasing and
-shows 6 Top Sites instead of 12. The chrome draws into one cached GDI+ back buffer and repaints
-only the invalid region; the brushed-metal texture and GDI+ fonts are cached, and WebKit is not
-sent a new `setBounds` call unless the content rectangle changes.
+Find on Page uses a bar above the page: type in the field and press `Enter` or `F3` for the next
+match, `Shift+Enter` or `Shift+F3` for the previous one, `Aa` toggles match case, the count shows
+`1 of N` or `Not found`, and `Esc` or **Done** closes the bar and clears the highlights. Reader
+mode uses the shared extraction script; the `R` button in the address field (or `Ctrl+Shift+R`,
+or the menu) opens and closes it, and **Reader theme** in Settings cycles light, sepia and dark.
+Bookmarks: the star in the address field (or `Ctrl+D`) adds or removes the current page in the
+bookmarks bar; `Ctrl+Alt+B` or `Ctrl+B` (or the menu) opens the Bookmarks overlay with open and
+remove per row and **Add this page**; the start page shows the bookmarks bar when **Bookmarks bar
+on Start Page** is on. Downloads: records are stored in `downloads.json` and listed in the
+Downloads overlay (`Ctrl+Shift+J` or the menu) with progress bars, **Open folder**, **Clear list**
+and click-to-show for finished files. `Ctrl+Shift+T` reopens the most recently closed non-private
+tab (up to 20 are remembered for the session).
 
-Data is stored under `%LOCALAPPDATA%\GWB` (settings, history, session, filter lists, WebKit data
-and content-filter cache). The frontend looks for `resources\` next to the executable, its parent
-folder or the repository root.
+Idle background tabs unload: after 2 minutes without being active when the machine has fewer
+than 2 CPU cores or 4 GB of RAM or less (15 minutes otherwise), or after about 10 seconds when
+Windows reports low physical memory or the commit limit is nearly full, the tab frees its WebKit
+engine and shows a small `z` in the tab strip; selecting it recreates the engine and loads the
+page again. Tabs that are loading, downloading or showing a dialog are skipped. The Settings
+toggle **Unload idle tabs** (stored as `sleepBackgroundTabs` in `settings.json`) turns the
+feature off. The rule lives in `browser::util::tabUnloadLowHardware()` (counterpart of
+`lowEndDevice()`; `GWB_LOW_END=1` / `0` overrides both). On low-end machines (`GWB_LOW_END=1` or
+4 GB RAM / 2 cores or less) the chrome also skips shape anti-aliasing and shows 6 Top Sites
+instead of 12. The chrome draws into one cached GDI+ back buffer and repaints only the invalid
+region; the brushed-metal texture, GDI+ fonts and tab favicons are cached, and WebKit is not sent
+a new `setBounds` call unless the content rectangle changes.
+
+Keyboard shortcuts: `Ctrl+T` new tab, `Ctrl+Shift+P` (or `Ctrl+Shift+N`) new private tab, `Ctrl+W`
+close tab, `Ctrl+Shift+T` reopen closed tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` next/previous tab,
+`Ctrl+L` address/search field, `Ctrl+F` Find on Page, `F3` / `Shift+F3` / `Ctrl+G` / `Ctrl+Shift+G`
+find next/previous, `Ctrl+D` add or remove bookmark, `Ctrl+Alt+B` (or `Ctrl+B`) bookmarks,
+`Ctrl+Shift+J` downloads, `Ctrl+H` (or `Ctrl+Y`) history, `Ctrl+Shift+R` Reader, `Ctrl+,` settings,
+`Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom, `Ctrl+R` / `F5` reload, `Ctrl+Alt+R` reload ignoring cache,
+`Alt+Left` / `Alt+Right` back/forward, `F11` maximize or restore.
+
+Data is stored under `%LOCALAPPDATA%\GWB` (settings, history, bookmarks, downloads, session,
+filter lists, WebKit data, favicon cache and content-filter cache). The frontend looks for
+`resources\` next to the executable, its parent folder or the repository root.
 
 ## GPU acceleration
 
@@ -387,8 +418,10 @@ with MSVC, strips debug symbols/import libraries/test tools from the package and
 flags (run 51941823168) failed during CMake configure, before any compilation, because the
 restored cache tree was configured with `DEVELOPER_MODE=ON` and upstream WebKit's identity
 guard rejects changing it to OFF. The build scripts now delete the contents of the old build
-directory except `vcpkg_installed` in that case; the next CI run must confirm the full ThinLTO
-rebuild and links.
+directory except `vcpkg_installed` in that case. The retry, run 51949868917 (build 44, commit
+`6b1bcd8`), passed all active jobs: its Windows job built WinCairo with the ThinLTO flags (build
+step 13:00–14:39 UTC), uploaded the Windows package and Release published `gwb-build-44`. The
+JavaScript/WebAssembly speed of that package has not been measured yet.
 
 The release 42 Windows package (run 51849343524, built before the ThinLTO flags were added) was
 inspected here: `WebKit2.dll` contains Skia symbols and no `cairo_` symbols, there are no Cairo
@@ -402,10 +435,20 @@ logic of `ci/reset-webkit-build-cache.sh` was tested on fake build trees (ON to 
 OFF, CRLF stamps, cache-only fallback using the real `DEVELOPER_MODE:UNINITIALIZED=...` cache
 format, missing files, `vcpkg_installed` kept and old outputs removed), a CMake 4.5.1 mock
 reproduced upstream's identity-guard error and the clean reconfigure after the reset, and the
-changed scripts and workflows pass their syntax checks here. The full WebKit ThinLTO compile/link and
-the resulting JavaScript/WebAssembly speed were not run in this sandbox (no Windows toolchain);
-the next CI `Build` run must confirm them.
+changed scripts and workflows pass their syntax checks here. The full WebKit ThinLTO compile/link
+was later confirmed by CI run 51949868917 (see above); the resulting JavaScript/WebAssembly speed
+was not measured in this sandbox.
 
-The GUI has not been run on Windows in this sandbox:
-verify the window, GPU rendering, dialogs, Shield and downloads locally on a Windows 10/11
-machine and report any issues.
+For the later UI and features pass, `core_tests` passes `core_tests: all 1487751 checks passed`
+locally (including boundary checks for the new tab-unloading rule: 1 core, 2 cores, 4 GB, 8 GB
+and unknown hardware; with `GWB_LOW_END=1` or `0` two hardware-consistency checks are skipped and
+1487749 checks pass), and `core/src/util.cpp` compiles with `g++ 13.3 -Wall -Wextra` without
+warnings. `windows/src/main.cpp` and `windows/src/shield.cpp` were syntax-checked with
+llvm-mingw Clang against the Windows headers (`-Wall -Wextra`) with no errors (only ignored
+`#pragma comment` pragma warnings); the frontend was not linked or run.
+
+The GUI has not been run on Windows in this sandbox: verify the window, hover highlights,
+favicons, tab-strip scrolling and middle-click close, status bar link/zoom text, Find on Page,
+Reader button and themes, bookmark star/overlay/start-page bar, Downloads overlay and
+show-in-folder, reopen closed tab, GPU rendering, dialogs, Shield and downloads locally on a
+Windows 10/11 machine and report any issues.

@@ -1294,6 +1294,29 @@ static void testStartPageAndScripts()
     CHECK_EQ(icons.size(), std::size_t(1));
 }
 
+static void testHardwarePolicy()
+{
+    const unsigned long long gib = 1024ULL * 1024ULL * 1024ULL;
+    // Tab unloading threshold: fewer than 2 CPU cores, or 4 GB of RAM or less.
+    CHECK(util::tabUnloadLowHardware(1, 8 * gib));
+    CHECK(util::tabUnloadLowHardware(2, 4 * gib));
+    CHECK(util::tabUnloadLowHardware(4, 4 * gib));
+    CHECK(util::tabUnloadLowHardware(8, 1 * gib));
+    CHECK(!util::tabUnloadLowHardware(2, 8 * gib));
+    CHECK(!util::tabUnloadLowHardware(4, 8 * gib));
+    CHECK(!util::tabUnloadLowHardware(4, 16 * gib));
+    CHECK(!util::tabUnloadLowHardware(4, 4 * gib + 1));
+    CHECK(!util::tabUnloadLowHardware(0, 0)); // unknown hardware is not treated as low-end
+    // hardwareInfo() is always safe to call and lowEndDevice() stays consistent with it.
+    util::HardwareInfo info = util::hardwareInfo();
+    const unsigned long long fourGiB = 4ULL * gib;
+    bool expectedLowEnd = (info.memoryBytes > 0 && info.memoryBytes <= fourGiB) || (info.cpuCount > 0 && info.cpuCount <= 2);
+    if (util::getEnv("GWB_LOW_END").empty()) {
+        CHECK_EQ(util::lowEndDevice(), expectedLowEnd);
+        CHECK_EQ(util::tabUnloadLowHardware(), util::tabUnloadLowHardware(info.cpuCount, info.memoryBytes));
+    }
+}
+
 static bool validWebkitDomains(const Json& value, bool requireStar)
 {
     if (!value.isArray() || value.size() == 0)
@@ -1671,6 +1694,7 @@ int main()
     testExtensionRuntime();
     testExtensionSecurity();
     testStartPageAndScripts();
+    testHardwarePolicy();
     testAdblock();
     testFirefoxCookies();
 

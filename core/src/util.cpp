@@ -289,54 +289,90 @@ std::string getEnv(const std::string& name)
     return value ? std::string(value) : std::string();
 }
 
-bool lowEndDevice()
+namespace {
+
+// -1 = not set, 0 = forced off (GWB_LOW_END=0), 1 = forced on (GWB_LOW_END=1).
+int lowEndOverride()
+{
+    const std::string value = toLower(trim(getEnv("GWB_LOW_END")));
+    if (value == "1" || value == "true" || value == "yes" || value == "on")
+        return 1;
+    if (value == "0" || value == "false" || value == "no" || value == "off")
+        return 0;
+    return -1;
+}
+
+} // namespace
+
+HardwareInfo hardwareInfo()
 {
     // Checked once; the machine's RAM and core count do not change while the browser runs.
-    static const bool lowEnd = []() {
-        const std::string overrideValue = toLower(trim(getEnv("GWB_LOW_END")));
-        if (overrideValue == "1" || overrideValue == "true" || overrideValue == "yes" || overrideValue == "on")
-            return true;
-        if (overrideValue == "0" || overrideValue == "false" || overrideValue == "no" || overrideValue == "off")
-            return false;
-
-        unsigned long long memoryBytes = 0;
-        unsigned int cpuCount = 0;
+    static const HardwareInfo detected = []() {
+        HardwareInfo info;
 #if defined(_WIN32)
         MEMORYSTATUSEX status;
         status.dwLength = sizeof(status);
         if (GlobalMemoryStatusEx(&status))
-            memoryBytes = status.ullTotalPhys;
+            info.memoryBytes = status.ullTotalPhys;
         SYSTEM_INFO systemInfo;
         GetSystemInfo(&systemInfo);
         if (systemInfo.dwNumberOfProcessors > 0)
-            cpuCount = systemInfo.dwNumberOfProcessors;
+            info.cpuCount = systemInfo.dwNumberOfProcessors;
 #elif defined(__APPLE__)
         unsigned long long memory = 0;
         size_t size = sizeof(memory);
         if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0)
-            memoryBytes = memory;
+            info.memoryBytes = memory;
         int cpus = 0;
         size = sizeof(cpus);
         if (sysctlbyname("hw.ncpu", &cpus, &size, nullptr, 0) == 0 && cpus > 0)
-            cpuCount = static_cast<unsigned int>(cpus);
+            info.cpuCount = static_cast<unsigned int>(cpus);
 #else
         // POSIX: works on Linux, the BSDs, illumos/Solaris and other Unix systems.
         long pages = sysconf(_SC_PHYS_PAGES);
         long pageSize = sysconf(_SC_PAGESIZE);
         if (pages > 0 && pageSize > 0)
-            memoryBytes = static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(pageSize);
+            info.memoryBytes = static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(pageSize);
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
         if (cpus > 0)
-            cpuCount = static_cast<unsigned int>(cpus);
+            info.cpuCount = static_cast<unsigned int>(cpus);
 #endif
-        const unsigned long long fourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-        if (memoryBytes > 0 && memoryBytes <= fourGiB)
-            return true;
-        if (cpuCount > 0 && cpuCount <= 2)
-            return true;
-        return false;
+        return info;
     }();
-    return lowEnd;
+    return detected;
+}
+
+bool tabUnloadLowHardware(unsigned int cpuCount, unsigned long long memoryBytes)
+{
+    const unsigned long long fourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (cpuCount > 0 && cpuCount < 2)
+        return true;
+    if (memoryBytes > 0 && memoryBytes <= fourGiB)
+        return true;
+    return false;
+}
+
+bool tabUnloadLowHardware()
+{
+    const int overrideValue = lowEndOverride();
+    if (overrideValue >= 0)
+        return overrideValue == 1;
+    const HardwareInfo info = hardwareInfo();
+    return tabUnloadLowHardware(info.cpuCount, info.memoryBytes);
+}
+
+bool lowEndDevice()
+{
+    const int overrideValue = lowEndOverride();
+    if (overrideValue >= 0)
+        return overrideValue == 1;
+    const HardwareInfo info = hardwareInfo();
+    const unsigned long long fourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (info.memoryBytes > 0 && info.memoryBytes <= fourGiB)
+        return true;
+    if (info.cpuCount > 0 && info.cpuCount <= 2)
+        return true;
+    return false;
 }
 
 std::string sanitizeFilename(const std::string& name)
