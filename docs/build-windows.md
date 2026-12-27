@@ -231,7 +231,11 @@ Prerequisites for this stage:
 * CMake ≥ 3.21 (in `PATH`), Python 3 (in `PATH`, for `tools/embed_scripts.py`).
 * **No Qt** is needed. The Windows target is a native Win32 + GDI+ application; it links
   Windows system libraries only (`gdiplus`, `winhttp`, `comctl32`, `shell32`, `ole32`, `user32`,
-  `gdi32`) and uses the static MSVC runtime.
+  `gdi32`) and uses the static MSVC runtime. The WinCairo DLLs use the shared VC++ runtime;
+  the CI package (`ci/platforms/windows.sh`, `ci/platforms/windows.ps1`) copies the Microsoft
+  VC++ runtime DLLs (`MSVCP140.dll`, `MSVCP140_2.dll`, `VCRUNTIME140.dll`,
+  `VCRUNTIME140_1.dll`, ...) from the Visual Studio redistributable folder into `bin` next to
+  the exe, so the zip runs on Windows without the VC++ redistributable installed.
 
 From the repository root in PowerShell:
 
@@ -250,7 +254,9 @@ The script:
 The result is `build-cmake\Release\webkit-browser.exe`. No Qt deployment step is needed. The
 WinCairo `bin` files must be next to the exe or on `PATH`. The CI package
 (`ci/platforms/windows.sh`) does all of this automatically and additionally strips debug symbols,
-import libraries and WebKit's own test/developer tools.
+import libraries and WebKit's own test/developer tools, and bundles the Microsoft VC++ runtime
+DLLs. Local builds do not copy those DLLs: they use the VC++ runtime installed with Visual
+Studio.
 
 `build-cmake` is reused between runs, so the Visual Studio generator rebuilds only changed
 files. To cache compiled objects across clean build directories, install `sccache` and use the

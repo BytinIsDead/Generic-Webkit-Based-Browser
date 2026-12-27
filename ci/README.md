@@ -57,7 +57,7 @@ completion markers `<run-id>.done` (`EXIT=<code>`, `FINISHED=<timestamp>`) and
 | `ci/unix-container.sh` | Debian sid container: install WPE WebKit 2.54 + X11/cairo/EGL dev packages, build Unix port, run core tests |
 | `ci/platforms/unix.sh` | Unix-like host: CMake build (WPE + X11/cairo) + tests + Unix source tarball |
 | `ci/platforms/macos.sh` | CMake / Xcode build + `.app` zip (+ dmg when available) |
-| `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions, Skia, JIT tiers and production ThinLTO on) + native Win32/GDI+ browser + stripped Windows package (runtime, no debug symbols/test tools) |
+| `ci/platforms/windows.sh` | build Release WebKit WinCairo from source (content extensions, Skia, JIT tiers and production ThinLTO on) + native Win32/GDI+ browser + stripped Windows package (runtime, VC++ runtime DLLs bundled, no debug symbols/test tools) |
 | `ci/platforms/windows.ps1` | native PowerShell variant of the Windows build |
 | `ci/reset-webkit-build-cache.sh` | shared helper: clears a cached WinCairo build tree whose `DEVELOPER_MODE` differs from the requested one (keeps `vcpkg_installed`) |
 | `ci/platforms/android.sh` | `gradlew assemble<Debug|Release>` (Release by default) + APK copy |

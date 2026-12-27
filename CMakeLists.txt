@@ -3,9 +3,15 @@ cmake_minimum_required(VERSION 3.21)
 project(WebKitBrowser VERSION 1.0.0 LANGUAGES CXX)
 
 if(MSVC)
-    # Static MSVC runtime for every target (core, WinCairo engine and the native Windows frontend),
-    # so the stripped Windows package does not need the Visual C++ redistributable DLLs.
+    # Static MSVC runtime for the browser targets (core, WinCairo engine and the native Windows
+    # frontend). The WinCairo DLLs themselves use the shared VC++ runtime, so the Windows
+    # package also ships the Microsoft VC++ runtime DLLs next to the exe
+    # (ci/platforms/windows.sh, ci/platforms/windows.ps1). CMAKE_MSVC_RUNTIME_LIBRARY selects
+    # the static runtime; the explicit /MT generator expressions repeat it on the targets
+    # because the Ninja browser build used for sccache previously produced a dynamic-CRT
+    # exe (MSVCP140/VCRUNTIME140 imports).
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options("$<$<CONFIG:Release>:/MT>" "$<$<CONFIG:Debug>:/MTd>")
 endif()
 
 # ------------------------------------------------------------------------------------------------

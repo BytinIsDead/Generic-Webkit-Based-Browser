@@ -244,6 +244,34 @@ if (Test-Path (Join-Path $resources 'content-blocker.json')) {
             ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'resources\filters') -Force }
     }
 }
+# Ship the Microsoft VC++ runtime DLLs next to the exe (app-local deployment): the WinCairo
+# DLLs import MSVCP140/MSVCP140_2/VCRUNTIME140/VCRUNTIME140_1, so the package runs on Windows
+# without the VC++ redistributable installed.
+$vcCrtDir = $null
+try {
+    $vswhere = @("${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe", "$env:ProgramFiles\Microsoft Visual Studio\Installer\vswhere.exe") |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($vswhere) {
+        $vsPath = & $vswhere -latest -property installationPath 2>$null | Select-Object -First 1
+        $redistRoot = if ($vsPath) { Join-Path $vsPath 'VC\Redist\MSVC' } else { $null }
+        if ($redistRoot -and (Test-Path $redistRoot)) {
+            $vcCrtDir = Get-ChildItem -Path $redistRoot -Directory -ErrorAction SilentlyContinue |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Get-ChildItem -Path (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue } |
+                Select-Object -First 1 -ExpandProperty FullName
+        }
+    }
+} catch { $vcCrtDir = $null }
+if ($vcCrtDir) {
+    Get-ChildItem -Path $vcCrtDir -Filter '*.dll' -File | ForEach-Object { Copy-Item $_.FullName (Join-Path $pkg 'bin') -Force }
+    Write-Host "[windows] bundled VC++ runtime DLLs from $vcCrtDir"
+}
+# Fail instead of shipping a package that cannot start on a clean Windows install.
+foreach ($dll in @('msvcp140.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+    if (-not (Test-Path (Join-Path $pkg "bin\$dll"))) {
+        throw "[windows] Microsoft VC++ runtime DLL $dll is missing from the package (looked in $(if ($vcCrtDir) { $vcCrtDir } else { 'the Visual Studio redistributable folder' }))"
+    }
+}
 Set-Content -Path (Join-Path $pkg 'RUN_ID') -Value $RunId
 
 $zip = Join-Path $Artifacts "webkit-browser-windows-$RunId.zip"

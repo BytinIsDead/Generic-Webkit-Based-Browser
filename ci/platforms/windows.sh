@@ -94,6 +94,25 @@ load_msvc_env() {
     fi
 }
 
+# Directory with the Microsoft VC++ runtime DLLs (app-local deployment). The WinCairo DLLs
+# import MSVCP140/MSVCP140_2/VCRUNTIME140/VCRUNTIME140_1, so the package ships these DLLs next
+# to the exe and runs on Windows without the VC++ redistributable installed.
+vcRuntimeDllDir() {
+    local VSW="" VSPATH redist best cand
+    for cand in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+        [[ -f "$cand" ]] && VSW="$cand" && break
+    done
+    [[ -n "${VSW}" ]] || return 1
+    VSPATH="$("${VSW}" -latest -property installationPath 2>/dev/null | tr -d '\r')"
+    [[ -n "${VSPATH}" ]] || return 1
+    VSPATH="$(cygpath -u "${VSPATH}" 2>/dev/null || echo "${VSPATH}")"
+    redist="${VSPATH}/VC/Redist/MSVC"
+    [[ -d "${redist}" ]] || return 1
+    best="$(ls -1d "${redist}"/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1 || true)"
+    [[ -n "${best}" && -d "${best}" ]] || return 1
+    printf '%s\n' "${best}"
+}
+
 winCairoDll() {
     for sub in bin bin64 bin32; do
         if [[ -f "${WEBKIT_BUILD_DIR}/${sub}/WebKit2.dll" ]]; then
@@ -385,6 +404,21 @@ fi
 find "${PKG}/bin" -type f \( -name '*.pdb' -o -name '*.lib' -o -name '*.exp' -o -name '*.ilk' \) -delete
 find "${PKG}/bin" -maxdepth 1 -type f \( -iname 'MiniBrowser*' -o -iname 'TestWebKitAPI*' -o -iname 'WebKitTestRunner*' \
     -o -iname 'DumpRenderTree*' -o -iname 'WebKitWebDriver*' -o -iname 'jsc*' \) -delete
+# Ship the Microsoft VC++ runtime DLLs next to the exe (app-local deployment): the WinCairo
+# DLLs import MSVCP140/MSVCP140_2/VCRUNTIME140/VCRUNTIME140_1, so the package runs on Windows
+# without the VC++ redistributable installed.
+VC_CRT_DIR="$(vcRuntimeDllDir || true)"
+if [[ -n "${VC_CRT_DIR}" ]]; then
+    cp -f "${VC_CRT_DIR}"/*.dll "${PKG}/bin/" 2>/dev/null || true
+    echo "[windows] bundled VC++ runtime DLLs from ${VC_CRT_DIR}"
+fi
+# Fail instead of shipping a package that cannot start on a clean Windows install.
+for dll in msvcp140.dll msvcp140_2.dll vcruntime140.dll vcruntime140_1.dll; do
+    if [[ ! -f "${PKG}/bin/${dll}" ]]; then
+        echo "[windows] Microsoft VC++ runtime DLL ${dll} is missing from the package (looked in ${VC_CRT_DIR:-the Visual Studio redistributable folder})" >&2
+        exit 23
+    fi
+done
 # Only the runtime resources the native frontend reads: the built-in content blocker rules and
 # the bundled filter lists. Extension samples and test data are not shipped.
 if [[ -f "${SRC}/resources/content-blocker.json" ]]; then

@@ -214,7 +214,7 @@ jobs:
           - Workflow run: [#${RUN_ID}](${SERVER}/${REPO}/actions/runs/${RUN_ID})
           - GPU acceleration: WinCairo GPU process and accelerated compositing (ANGLE / Direct3D 11) enabled by default
 
-          The zip contains the native Win32/GDI+ GWB browser packaged with the updated WebKit runtime (DLLs and helper processes, no debug symbols or test tools). Only the Windows runtime is updated; other platforms and browser releases are not changed by this workflow.
+          The zip contains the native Win32/GDI+ GWB browser packaged with the updated WebKit runtime (DLLs, helper processes and the Microsoft VC++ runtime DLLs; no debug symbols or test tools). Only the Windows runtime is updated; other platforms and browser releases are not changed by this workflow.
           EOF
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" runtime-files/* --clobber
