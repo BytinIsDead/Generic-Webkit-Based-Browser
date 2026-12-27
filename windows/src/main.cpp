@@ -5059,6 +5059,10 @@ private:
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
+    // JavaScriptCore reads JSC_* options from the environment when WebKitWebProcess starts.
+    // Apply the tuning defaults before the window (and its web process) is created; values
+    // already present in the environment are kept.
+    browser::util::applyJscTuningEnv();
     SetProcessDPIAware();
     {
         HDC screen = GetDC(nullptr);

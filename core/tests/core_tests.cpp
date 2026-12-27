@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1407,6 +1408,45 @@ static void checkWebkitRules(const Json& rules, bool requireStarDomains)
     }
 }
 
+static void testJscTuningEnv()
+{
+    std::vector<util::EnvSetting> settings = util::jscTuningEnv();
+    CHECK(settings.size() >= 12);
+    std::vector<std::string> names;
+    bool sawJit = false;
+    bool sawWasm = false;
+    bool sawScale = false;
+    for (const auto& setting : settings) {
+        CHECK(setting.name.rfind("JSC_", 0) == 0);
+        CHECK(!setting.value.empty());
+        CHECK(std::find(names.begin(), names.end(), setting.name) == names.end());
+        names.push_back(setting.name);
+        if (setting.name == "JSC_useJIT")
+            sawJit = setting.value == "1";
+        if (setting.name == "JSC_useWasmFastMemory")
+            sawWasm = setting.value == "1";
+        if (setting.name == "JSC_jitPolicyScale") {
+            sawScale = true;
+            CHECK_EQ(setting.value, std::string("0.5"));
+        }
+    }
+    CHECK(sawJit);
+    CHECK(sawWasm);
+    CHECK(sawScale);
+#if !defined(_WIN32)
+    // An existing user value is kept; an unset variable is filled in.
+    ::setenv("JSC_jitPolicyScale", "0.75", 1);
+    ::unsetenv("JSC_useDFGJIT");
+    util::applyJscTuningEnv();
+    CHECK_EQ(util::getEnv("JSC_jitPolicyScale"), std::string("0.75"));
+    CHECK_EQ(util::getEnv("JSC_useDFGJIT"), std::string("1"));
+    // A second call has nothing left to set.
+    CHECK_EQ(util::applyJscTuningEnv(), std::size_t(0));
+    ::unsetenv("JSC_jitPolicyScale");
+    ::unsetenv("JSC_useDFGJIT");
+#endif
+}
+
 static void testAdblock()
 {
     AdblockCompiler compiler;
@@ -1648,6 +1688,21 @@ static void testAdblock()
     CHECK(error.empty());
     checkWebkitRules(builtinParsed, true);
 
+    // A host with only cosmetic exceptions and hide controls has no in-page work: "{}"
+    // means the frontend injects no document-start blocker script for it.
+    AdblockCompiler quietCompiler;
+    quietCompiler.addFilterList(
+        "example.org#@#.hidden-by-exception\n"
+        "@@||example.org^$generichide\n");
+    AdblockCompileResult quietResult;
+    quietCompiler.compile(quietResult);
+    CHECK(quietResult.ok);
+    CHECK(quietResult.extendedJson.find("generichide") != std::string::npos);
+    ExtendedBlocker quietBlocker;
+    CHECK(quietBlocker.loadJson(quietResult.extendedJson));
+    CHECK_EQ(quietBlocker.rulesJsonForHost("example.org"), std::string("{}"));
+    CHECK_EQ(quietBlocker.rulesJsonForHost("plain.test"), std::string("{}"));
+
     // Real uBlock Origin package (gitignored build helper, present in the development workspace).
     const std::string uboDir = "build/ubo-release/ext/uBlock0.chromium";
     if (util::fileExists(util::pathJoin(uboDir, "manifest.json"))) {
@@ -1813,6 +1868,7 @@ int main()
     testExtensionSecurity();
     testStartPageAndScripts();
     testHardwarePolicy();
+    testJscTuningEnv();
     testAdblock();
     testFirefoxCookies();
 

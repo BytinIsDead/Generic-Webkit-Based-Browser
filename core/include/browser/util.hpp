@@ -35,6 +35,16 @@ std::string dirName(const std::string& path);
 std::string baseName(const std::string& path);
 std::string extensionOf(const std::string& path);
 std::string getEnv(const std::string& name);
+// JavaScriptCore tuning values (JSC_*) that the frontends set before the first web view is
+// created, so they are inherited by the WebKit web process. jscTuningEnv() lists the values;
+// applyJscTuningEnv() sets only variables that are not already in the environment (a user's
+// JSC_* value wins) and returns how many it set.
+struct EnvSetting {
+    std::string name;
+    std::string value;
+};
+std::vector<EnvSetting> jscTuningEnv();
+std::size_t applyJscTuningEnv();
 struct HardwareInfo {
     unsigned int cpuCount = 0;          // logical processors; 0 when unknown
     unsigned long long memoryBytes = 0; // total physical RAM; 0 when unknown

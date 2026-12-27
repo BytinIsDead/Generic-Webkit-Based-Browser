@@ -119,7 +119,8 @@ public:
     std::size_t ruleCount() const { return rules_.size(); }
     // Compact JSON with the rules that apply to host (exceptions, scriptlets, cosmetic
     // rules, content switches). Generic rules have "g":1; the page script applies them
-    // unless $generichide is active.
+    // unless $generichide is active. Returns "{}" when no in-page rule applies (for example
+    // only cosmetic exceptions or hide controls), so no document-start script is injected.
     std::string rulesJsonForHost(const std::string& host) const;
     // True when host matches a domain pattern: plain domains match the domain and its
     // subdomains; a leading "*." is accepted; "*" labels (for example "example.*") match

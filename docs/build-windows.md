@@ -386,6 +386,11 @@ HTML filters (`##^`), scriptlets (`##+js(...)` and `#%#//scriptlet(...)`) with u
 domain`), `$badfilter`, and overflow CSS rules that do not fit the native caps. Network options
 WebKit content blockers cannot express (`redirect=`, `removeparam`, `csp=`, `to=`, `denyallow=`,
 `method=`, regex lines, ...) are counted in Shield stats but never turned into a broader rule.
+`rulesJsonForHost` returns `{}` when the host has no in-page rules (only cosmetic or scriptlet
+exceptions, hide controls, or nothing at all); the frontend treats that as an empty
+`document-start` script, so no blocker JavaScript is injected for that host. With the full
+uBlock Origin lists the 12,000 overflow generic `css-display-none` selectors still go through
+the in-page engine (the host JSON for `example.com` is about 321 KB in a local probe).
 The cache stores both JSON files (`adblock-cache.json`, `adblock-cache.ext.json`) keyed by a
 compiler-versioned signature, so the lists recompile once after an update.
 
@@ -465,6 +470,18 @@ updated; other platforms and normal browser releases are not changed.
   `WKUserContentControllerAddUserContentFilter`. The first navigation waits for the compile.
   If the WebKit build has no content extensions the compile fails and the CSS fallback from
   `resources/content-blocker.json` is still injected.
+* **Runtime JavaScriptCore tuning.** `wWinMain` calls `browser::util::applyJscTuningEnv()`
+  before creating the window. It sets `JSC_jitPolicyScale=0.5` (halves the JavaScript
+  Baseline/DFG/FTL and WebAssembly BBQ/OMG tier-up thresholds, for example DFG optimization
+  1000 → 500 and FTL 64,000 → 32,000) and sets `JSC_useJIT`, `JSC_useBaselineJIT`,
+  `JSC_useDFGJIT`, `JSC_useFTLJIT`, `JSC_useConcurrentJIT`, `JSC_useWasm`, `JSC_useWasmIPInt`,
+  `JSC_useBBQJIT`, `JSC_useOMGJIT`, `JSC_useOMGInlining` and `JSC_useWasmFastMemory` to `1`
+  (the upstream defaults) through `SetEnvironmentVariableW`. JavaScriptCore reads `JSC_*`
+  variables when `WebKitWebProcess` starts, and WinCairo's `ProcessLauncherWin` creates that
+  process with a null environment block, so the web process inherits the values from the UI
+  process. Variables that are already set are not overwritten: `set JSC_jitPolicyScale=1`
+  restores the upstream thresholds and `set JSC_useJIT=0` disables JIT for debugging. The speed
+  effect of this tuning has not been measured yet.
 * **Cookies.** All persistent engines share one `WKWebsiteDataStore` per profile directory
   whose cookie storage is `<profile>/webkit-data/cookies.sqlite` (WebKit curl CookieJarDB
   schema v2). The shared cookie reader in `core/src/cookies.cpp` is used by the native macOS
@@ -539,6 +556,18 @@ modules, expected here). The Unix workflows chown the root-written ccache direct
 the runner user after `docker run`. The GitHub
 Actions cache hits, the Windows Ninja/MSVC/sccache build, the Debian container ccache mount and
 the Gradle build cache were not executed here.
+
+For the JavaScript/WebAssembly tuning pass, `core_tests` passes
+`core_tests: all 1433593 checks passed` locally (with `GWB_LOW_END=1` or `0`: `1433591`, two
+hardware-consistency checks skipped), including new checks for the tuning environment values,
+user-value preservation and the empty `rulesJsonForHost` result for hosts with only
+exceptions/hide controls; `core/src/util.cpp` and `core/src/adblock.cpp` compile with
+`g++ 13.3 -Wall -Wextra` without warnings. A probe of the real uBlock Origin lists still
+produces 117,059 network rules, 3,428 exceptions, 14,000 native cosmetic rules and 12,000
+extended CSS rules, and `rulesJsonForHost("example.com")` is still 321,389 bytes (generic CSS
+overflow), so pages with those lists still receive the extended blocker script.
+`windows/src/main.cpp` was not recompiled here (no Windows compiler in this sandbox) and the
+JavaScript/WebAssembly speed change was not measured on Windows.
 
 The GUI has not been run on Windows in this sandbox: verify the window, hover highlights,
 favicons, tab-strip scrolling and middle-click close, status bar link/zoom text, Find on Page,

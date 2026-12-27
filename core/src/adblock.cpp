@@ -2018,6 +2018,12 @@ std::string ExtendedBlocker::rulesJsonForHost(const std::string& host) const
         }
     }
 
+    // The in-page script only acts on these rules. A host that has only cosmetic exceptions,
+    // scriptlet exceptions or hide controls gets "{}" and no document-start script.
+    if (css.size() == 0 && procedural.size() == 0 && style.size() == 0 && html.size() == 0
+        && scriptlets.size() == 0 && !elemhide)
+        return "{}";
+
     Json out = Json::object();
     if (css.size() > 0)
         out["css"] = std::move(css);

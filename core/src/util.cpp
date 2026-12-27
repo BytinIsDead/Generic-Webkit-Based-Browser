@@ -289,6 +289,82 @@ std::string getEnv(const std::string& name)
     return value ? std::string(value) : std::string();
 }
 
+std::vector<EnvSetting> jscTuningEnv()
+{
+    return {
+        { "JSC_useJIT", "1" },
+        { "JSC_useBaselineJIT", "1" },
+        { "JSC_useDFGJIT", "1" },
+        { "JSC_useFTLJIT", "1" },
+        { "JSC_useConcurrentJIT", "1" },
+        { "JSC_useWasm", "1" },
+        { "JSC_useWasmIPInt", "1" },
+        { "JSC_useBBQJIT", "1" },
+        { "JSC_useOMGJIT", "1" },
+        { "JSC_useOMGInlining", "1" },
+        { "JSC_useWasmFastMemory", "1" },
+        // Scale JavaScript and WebAssembly tier-up thresholds by 0.5 so code reaches the
+        // optimizing JIT tiers (DFG/FTL, BBQ/OMG) twice as early as the JSC default.
+        { "JSC_jitPolicyScale", "0.5" },
+    };
+}
+
+#if defined(_WIN32)
+namespace {
+
+std::wstring widenEnv(const std::string& value)
+{
+    if (value.empty())
+        return std::wstring();
+    int length = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), static_cast<int>(value.size()), nullptr, 0);
+    if (length <= 0)
+        return std::wstring();
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, value.c_str(), static_cast<int>(value.size()), &wide[0], length);
+    return wide;
+}
+
+bool envVarIsSet(const std::string& name)
+{
+    const std::wstring wideName = widenEnv(name);
+    if (wideName.empty())
+        return false;
+    SetLastError(ERROR_SUCCESS);
+    const DWORD length = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+    return length > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+}
+
+bool setEnvVar(const std::string& name, const std::string& value)
+{
+    const std::wstring wideName = widenEnv(name);
+    if (wideName.empty())
+        return false;
+    const std::wstring wideValue = widenEnv(value);
+    return SetEnvironmentVariableW(wideName.c_str(), wideValue.c_str()) != 0;
+}
+
+} // namespace
+#endif
+
+std::size_t applyJscTuningEnv()
+{
+    std::size_t applied = 0;
+    for (const EnvSetting& setting : jscTuningEnv()) {
+#if defined(_WIN32)
+        if (envVarIsSet(setting.name))
+            continue;
+        if (setEnvVar(setting.name, setting.value))
+            ++applied;
+#else
+        if (std::getenv(setting.name.c_str()))
+            continue;
+        if (::setenv(setting.name.c_str(), setting.value.c_str(), 1) == 0)
+            ++applied;
+#endif
+    }
+    return applied;
+}
+
 namespace {
 
 // -1 = not set, 0 = forced off (GWB_LOW_END=0), 1 = forced on (GWB_LOW_END=1).
