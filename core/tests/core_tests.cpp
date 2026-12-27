@@ -1410,40 +1410,44 @@ static void checkWebkitRules(const Json& rules, bool requireStarDomains)
 
 static void testJscTuningEnv()
 {
+    static const char* const expected[][2] = {
+        { "JSC_thresholdForJITAfterWarmUp", "250" },
+        { "JSC_thresholdForJITSoon", "50" },
+        { "JSC_thresholdForOptimizeAfterWarmUp", "500" },
+        { "JSC_thresholdForOptimizeAfterLongWarmUp", "500" },
+        { "JSC_thresholdForOptimizeSoon", "500" },
+        { "JSC_thresholdForFTLOptimizeAfterWarmUp", "32000" },
+        { "JSC_thresholdForFTLOptimizeSoon", "500" },
+        { "JSC_thresholdForBBQOptimizeAfterWarmUp", "50" },
+        { "JSC_thresholdForBBQOptimizeSoon", "25" },
+        { "JSC_thresholdForOMGOptimizeAfterWarmUp", "12500" },
+        { "JSC_thresholdForOMGOptimizeSoon", "125" },
+    };
+    const std::size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
     std::vector<util::EnvSetting> settings = util::jscTuningEnv();
-    CHECK(settings.size() >= 12);
-    std::vector<std::string> names;
-    bool sawJit = false;
-    bool sawWasm = false;
-    bool sawScale = false;
-    for (const auto& setting : settings) {
-        CHECK(setting.name.rfind("JSC_", 0) == 0);
-        CHECK(!setting.value.empty());
-        CHECK(std::find(names.begin(), names.end(), setting.name) == names.end());
-        names.push_back(setting.name);
-        if (setting.name == "JSC_useJIT")
-            sawJit = setting.value == "1";
-        if (setting.name == "JSC_useWasmFastMemory")
-            sawWasm = setting.value == "1";
-        if (setting.name == "JSC_jitPolicyScale") {
-            sawScale = true;
-            CHECK_EQ(setting.value, std::string("0.5"));
-        }
+    CHECK_EQ(settings.size(), expectedCount);
+    for (std::size_t i = 0; i < settings.size() && i < expectedCount; ++i) {
+        CHECK_EQ(settings[i].name, std::string(expected[i][0]));
+        CHECK_EQ(settings[i].value, std::string(expected[i][1]));
     }
-    CHECK(sawJit);
-    CHECK(sawWasm);
-    CHECK(sawScale);
 #if !defined(_WIN32)
+    std::vector<std::string> saved;
+    for (const auto& setting : settings)
+        saved.push_back(util::getEnv(setting.name));
     // An existing user value is kept; an unset variable is filled in.
-    ::setenv("JSC_jitPolicyScale", "0.75", 1);
-    ::unsetenv("JSC_useDFGJIT");
+    ::setenv("JSC_thresholdForJITAfterWarmUp", "500", 1);
+    ::unsetenv("JSC_thresholdForOptimizeAfterWarmUp");
     util::applyJscTuningEnv();
-    CHECK_EQ(util::getEnv("JSC_jitPolicyScale"), std::string("0.75"));
-    CHECK_EQ(util::getEnv("JSC_useDFGJIT"), std::string("1"));
+    CHECK_EQ(util::getEnv("JSC_thresholdForJITAfterWarmUp"), std::string("500"));
+    CHECK_EQ(util::getEnv("JSC_thresholdForOptimizeAfterWarmUp"), std::string("500"));
     // A second call has nothing left to set.
     CHECK_EQ(util::applyJscTuningEnv(), std::size_t(0));
-    ::unsetenv("JSC_jitPolicyScale");
-    ::unsetenv("JSC_useDFGJIT");
+    for (std::size_t i = 0; i < settings.size(); ++i) {
+        if (saved[i].empty())
+            ::unsetenv(settings[i].name.c_str());
+        else
+            ::setenv(settings[i].name.c_str(), saved[i].c_str(), 1);
+    }
 #endif
 }
 

@@ -291,21 +291,24 @@ std::string getEnv(const std::string& name)
 
 std::vector<EnvSetting> jscTuningEnv()
 {
+    // Half of the JavaScriptCore defaults (the values JSC_jitPolicyScale=0.5 produces on
+    // platforms whose environment path marks options as overridden). On Windows the
+    // environment path assigns an option without marking it overridden, so
+    // notifyOptionsChanged() would not run scaleJITPolicy() for JSC_jitPolicyScale; the
+    // threshold options are set directly so JavaScript (Baseline/DFG/FTL) and WebAssembly
+    // (BBQ/OMG) tier up with half as many executions.
     return {
-        { "JSC_useJIT", "1" },
-        { "JSC_useBaselineJIT", "1" },
-        { "JSC_useDFGJIT", "1" },
-        { "JSC_useFTLJIT", "1" },
-        { "JSC_useConcurrentJIT", "1" },
-        { "JSC_useWasm", "1" },
-        { "JSC_useWasmIPInt", "1" },
-        { "JSC_useBBQJIT", "1" },
-        { "JSC_useOMGJIT", "1" },
-        { "JSC_useOMGInlining", "1" },
-        { "JSC_useWasmFastMemory", "1" },
-        // Scale JavaScript and WebAssembly tier-up thresholds by 0.5 so code reaches the
-        // optimizing JIT tiers (DFG/FTL, BBQ/OMG) twice as early as the JSC default.
-        { "JSC_jitPolicyScale", "0.5" },
+        { "JSC_thresholdForJITAfterWarmUp", "250" },
+        { "JSC_thresholdForJITSoon", "50" },
+        { "JSC_thresholdForOptimizeAfterWarmUp", "500" },
+        { "JSC_thresholdForOptimizeAfterLongWarmUp", "500" },
+        { "JSC_thresholdForOptimizeSoon", "500" },
+        { "JSC_thresholdForFTLOptimizeAfterWarmUp", "32000" },
+        { "JSC_thresholdForFTLOptimizeSoon", "500" },
+        { "JSC_thresholdForBBQOptimizeAfterWarmUp", "50" },
+        { "JSC_thresholdForBBQOptimizeSoon", "25" },
+        { "JSC_thresholdForOMGOptimizeAfterWarmUp", "12500" },
+        { "JSC_thresholdForOMGOptimizeSoon", "125" },
     };
 }
 

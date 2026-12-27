@@ -471,17 +471,28 @@ updated; other platforms and normal browser releases are not changed.
   If the WebKit build has no content extensions the compile fails and the CSS fallback from
   `resources/content-blocker.json` is still injected.
 * **Runtime JavaScriptCore tuning.** `wWinMain` calls `browser::util::applyJscTuningEnv()`
-  before creating the window. It sets `JSC_jitPolicyScale=0.5` (halves the JavaScript
-  Baseline/DFG/FTL and WebAssembly BBQ/OMG tier-up thresholds, for example DFG optimization
-  1000 → 500 and FTL 64,000 → 32,000) and sets `JSC_useJIT`, `JSC_useBaselineJIT`,
-  `JSC_useDFGJIT`, `JSC_useFTLJIT`, `JSC_useConcurrentJIT`, `JSC_useWasm`, `JSC_useWasmIPInt`,
-  `JSC_useBBQJIT`, `JSC_useOMGJIT`, `JSC_useOMGInlining` and `JSC_useWasmFastMemory` to `1`
-  (the upstream defaults) through `SetEnvironmentVariableW`. JavaScriptCore reads `JSC_*`
-  variables when `WebKitWebProcess` starts, and WinCairo's `ProcessLauncherWin` creates that
-  process with a null environment block, so the web process inherits the values from the UI
-  process. Variables that are already set are not overwritten: `set JSC_jitPolicyScale=1`
-  restores the upstream thresholds and `set JSC_useJIT=0` disables JIT for debugging. The speed
-  effect of this tuning has not been measured yet.
+  before creating the window. It sets 11 `JSC_thresholdFor*` variables to half of the
+  JavaScriptCore defaults: `JSC_thresholdForJITAfterWarmUp=250`,
+  `JSC_thresholdForJITSoon=50`, `JSC_thresholdForOptimizeAfterWarmUp=500`,
+  `JSC_thresholdForOptimizeAfterLongWarmUp=500`, `JSC_thresholdForOptimizeSoon=500`,
+  `JSC_thresholdForFTLOptimizeAfterWarmUp=32000`, `JSC_thresholdForFTLOptimizeSoon=500`,
+  `JSC_thresholdForBBQOptimizeAfterWarmUp=50`, `JSC_thresholdForBBQOptimizeSoon=25`,
+  `JSC_thresholdForOMGOptimizeAfterWarmUp=12500` and `JSC_thresholdForOMGOptimizeSoon=125`
+  (upstream defaults: 500, 100, 1000, 1000, 1000, 64000, 1000, 100, 50, 25000, 250), so
+  JavaScript Baseline/DFG/FTL and WebAssembly BBQ/OMG tier up with half as many executions.
+  JavaScriptCore reads `JSC_*` variables when `WebKitWebProcess` starts, and WinCairo's
+  `ProcessLauncherWin` creates that process with a null environment block, so the web
+  process inherits the values from the UI process. The threshold options are set directly
+  instead of `JSC_jitPolicyScale=0.5` because on Windows JSC's
+  `overrideOptionWithHeuristic` path assigns an option without marking it overridden, and
+  `notifyOptionsChanged()` only runs `scaleJITPolicy()` when `jitPolicyScale` was set
+  through `Options::setOption()` (the Cocoa/Linux environment path); setting
+  `JSC_jitPolicyScale` alone changes no threshold on Windows. Variables that are already set
+  are not overwritten, so a user can restore an upstream threshold (for example
+  `set JSC_thresholdForOptimizeAfterWarmUp=1000` or
+  `set JSC_thresholdForFTLOptimizeAfterWarmUp=64000`). The WinCairo Release build already
+  forces the JIT and WebAssembly tiers on at compile time. The speed effect of this tuning
+  has not been measured yet.
 * **Cookies.** All persistent engines share one `WKWebsiteDataStore` per profile directory
   whose cookie storage is `<profile>/webkit-data/cookies.sqlite` (WebKit curl CookieJarDB
   schema v2). The shared cookie reader in `core/src/cookies.cpp` is used by the native macOS
@@ -558,8 +569,8 @@ Actions cache hits, the Windows Ninja/MSVC/sccache build, the Debian container c
 the Gradle build cache were not executed here.
 
 For the JavaScript/WebAssembly tuning pass, `core_tests` passes
-`core_tests: all 1433593 checks passed` locally (with `GWB_LOW_END=1` or `0`: `1433591`, two
-hardware-consistency checks skipped), including new checks for the tuning environment values,
+`core_tests: all 1433575 checks passed` locally (with `GWB_LOW_END=1` or `0`: `1433573`, two
+hardware-consistency checks skipped), including new checks for the exact tuning name/value set,
 user-value preservation and the empty `rulesJsonForHost` result for hosts with only
 exceptions/hide controls; `core/src/util.cpp` and `core/src/adblock.cpp` compile with
 `g++ 13.3 -Wall -Wextra` without warnings. A probe of the real uBlock Origin lists still

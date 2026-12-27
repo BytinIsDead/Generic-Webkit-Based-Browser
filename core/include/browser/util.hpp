@@ -35,10 +35,11 @@ std::string dirName(const std::string& path);
 std::string baseName(const std::string& path);
 std::string extensionOf(const std::string& path);
 std::string getEnv(const std::string& name);
-// JavaScriptCore tuning values (JSC_*) that the frontends set before the first web view is
-// created, so they are inherited by the WebKit web process. jscTuningEnv() lists the values;
-// applyJscTuningEnv() sets only variables that are not already in the environment (a user's
-// JSC_* value wins) and returns how many it set.
+// JavaScriptCore tier-up tuning values (JSC_*) that the Windows frontend sets before the
+// first web view is created, so they are inherited by the WebKit web process. jscTuningEnv()
+// lists the 11 JSC_thresholdFor* options at half of their JSC defaults; applyJscTuningEnv()
+// sets only variables that are not already in the environment (a user's JSC_* value wins)
+// and returns how many it set.
 struct EnvSetting {
     std::string name;
     std::string value;
