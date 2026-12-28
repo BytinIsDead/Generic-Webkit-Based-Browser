@@ -1,7 +1,8 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Build WebKit Browser on Windows (native Win32/GDI+ UI + the WebKit Windows port, WinCairo).
+    Build WebKit Browser on Windows (SDL3 UI + the WebKit Windows port, WinCairo). SDL 3.4.22 is
+    downloaded and built statically by CMake on the first configure.
 
 .DESCRIPTION
     This script does NOT download or build WebKit. Build the WebKit Windows port (WinCairo) from

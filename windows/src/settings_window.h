@@ -1,9 +1,11 @@
-// Separate top-level Settings window for the native Windows port (Win32 + GDI+). It owns its
-// own HWND, paints its sidebar and content with GDI+ and uses native EDIT controls for editable
-// fields (homepage, user agent, my filters, trusted sites, downloads folder).
+// Separate top-level Settings window for the Windows port (SDL3). It owns its own SDL window and
+// SDL_Renderer, paints its sidebar and content through the SDL_Renderer GDI+ work-alike in
+// sdl_gdiplus.h and uses native EDIT controls parented to the SDL window HWND for editable fields
+// (homepage, user agent, my filters, trusted sites, downloads folder).
 #pragma once
 
 #include "shield.h"
+#include "sdl_gdiplus.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -52,6 +54,9 @@ public:
     void notifyChanged();
     bool isVisible() const;
     HWND hwnd() const { return hwnd_; }
+    SDL_WindowID windowId() const;
+    void handleSdlEvent(const SDL_Event& event);
+    void renderIfNeeded();
 
 private:
     enum Section { General = 0, Appearance, Privacy, Shield, Tabs, Downloads, Shortcuts, About, SectionCount };
@@ -68,13 +73,11 @@ private:
     static constexpr int kMaxRows = 12;
     static constexpr int kMaxTrustedVisible = 8;
 
-    static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR ref);
 
-    LRESULT handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void layout();
     void paint();
-    void releaseBackBuffer();
+    void releaseCanvas();
     void invalidate();
     void updateEditVisibility();
     void loadEditsFromSettings();
@@ -101,16 +104,16 @@ private:
 
     int width_ = 740;
     int height_ = 540;
-    HDC backDc_ = nullptr;
-    HBITMAP backBitmap_ = nullptr;
-    HGDIOBJ backOld_ = nullptr;
-    int backW_ = 0;
-    int backH_ = 0;
+    SDL_Window* sdlWindow_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+    SDL_Texture* canvas_ = nullptr;
+    int canvasW_ = 0;
+    int canvasH_ = 0;
+    bool dirty_ = false;
 
     Section section_ = General;
     ShieldTab shieldTab_ = ListsTab;
     int hoverKey_ = HoverNone;
-    bool tracking_ = false;
     int trustedScroll_ = 0;
     std::string statusMessage_;
     std::vector<std::string> visibleTrusted_;

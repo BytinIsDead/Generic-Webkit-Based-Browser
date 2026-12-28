@@ -9,14 +9,12 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <objbase.h>
-#include <gdiplus.h>
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <vector>
 
-#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 
@@ -224,38 +222,48 @@ SettingsWindow::~SettingsWindow()
 
 bool SettingsWindow::create(HWND owner)
 {
-    if (hwnd_)
+    if (sdlWindow_)
         return true;
     owner_ = owner;
-    static bool classRegistered = false;
-    HINSTANCE instance = GetModuleHandleW(nullptr);
-    if (!classRegistered) {
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = &SettingsWindow::windowProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wc.lpszClassName = L"GWBSettingsWindow";
-        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-            return false;
-        classRegistered = true;
-    }
-    RECT work = {};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    int workW = static_cast<int>(work.right - work.left);
-    int workH = static_cast<int>(work.bottom - work.top);
+    SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    SDL_Rect work = { 0, 0, 1280, 800 };
+    if (display)
+        SDL_GetDisplayUsableBounds(display, &work);
+    int workW = work.w > 0 ? work.w : 1280;
+    int workH = work.h > 0 ? work.h : 800;
     int w = std::max(P(560), std::min(P(760), workW - P(40)));
     int h = std::max(P(420), std::min(P(560), workH - P(40)));
-    int x = work.left + (workW - w) / 2;
-    int y = work.top + (workH - h) / 2;
-    hwnd_ = CreateWindowExW(0, L"GWBSettingsWindow", L"GWB Settings", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h,
-        owner, nullptr, instance, this);
-    if (!hwnd_)
+    sdlWindow_ = SDL_CreateWindow("GWB Settings", w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+    if (!sdlWindow_)
         return false;
-    width_ = w;
-    height_ = h;
+    SDL_SetWindowMinimumSize(sdlWindow_, P(560), P(420));
+    SDL_SetWindowPosition(sdlWindow_, work.x + (workW - w) / 2, work.y + (workH - h) / 2);
+    SDL_PropertiesID properties = SDL_GetWindowProperties(sdlWindow_);
+    hwnd_ = static_cast<HWND>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (!hwnd_) {
+        SDL_DestroyWindow(sdlWindow_);
+        sdlWindow_ = nullptr;
+        return false;
+    }
+    if (owner_)
+        SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner_));
+    renderer_ = SDL_CreateRenderer(sdlWindow_, nullptr);
+    if (!renderer_)
+        renderer_ = SDL_CreateRenderer(sdlWindow_, "software");
+    if (!renderer_) {
+        SDL_DestroyWindow(sdlWindow_);
+        sdlWindow_ = nullptr;
+        hwnd_ = nullptr;
+        return false;
+    }
+    SDL_SetRenderVSync(renderer_, 0);
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+    int pixelW = 0;
+    int pixelH = 0;
+    SDL_GetWindowSizeInPixels(sdlWindow_, &pixelW, &pixelH);
+    width_ = std::max(1, pixelW);
+    height_ = std::max(1, pixelH);
+    HINSTANCE instance = GetModuleHandleW(nullptr);
     font_ = CreateFontW(-P(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     auto makeEdit = [this, instance](DWORD style) {
@@ -279,22 +287,35 @@ bool SettingsWindow::create(HWND owner)
 
 void SettingsWindow::destroy()
 {
-    if (hwnd_) {
-        HWND hwnd = hwnd_;
+    if (sdlWindow_) {
+        SDL_Window* window = sdlWindow_;
+        sdlWindow_ = nullptr;
         hwnd_ = nullptr;
-        DestroyWindow(hwnd);
+        homepageEdit_ = userAgentEdit_ = downloadDirEdit_ = myFiltersEdit_ = trustedEdit_ = nullptr;
+        releaseCanvas();
+        if (renderer_) {
+            Gdiplus::ReleaseRenderer(renderer_);
+            SDL_DestroyRenderer(renderer_);
+            renderer_ = nullptr;
+        }
+        SDL_DestroyWindow(window);
+    } else if (renderer_) {
+        Gdiplus::ReleaseRenderer(renderer_);
+        SDL_DestroyRenderer(renderer_);
+        renderer_ = nullptr;
     }
     if (font_) {
         DeleteObject(font_);
         font_ = nullptr;
     }
-    releaseBackBuffer();
+    releaseCanvas();
+    hwnd_ = nullptr;
     homepageEdit_ = userAgentEdit_ = downloadDirEdit_ = myFiltersEdit_ = trustedEdit_ = nullptr;
 }
 
 bool SettingsWindow::isVisible() const
 {
-    return hwnd_ && IsWindowVisible(hwnd_);
+    return sdlWindow_ && !(SDL_GetWindowFlags(sdlWindow_) & SDL_WINDOW_HIDDEN);
 }
 
 void SettingsWindow::show(const std::string& section)
@@ -318,39 +339,40 @@ void SettingsWindow::show(const std::string& section)
     }
     loadEditsFromSettings();
     statusMessage_.clear();
-    ShowWindow(hwnd_, SW_SHOW);
-    ShowWindow(hwnd_, SW_RESTORE);
-    SetForegroundWindow(hwnd_);
+    SDL_ShowWindow(sdlWindow_);
+    if (SDL_GetWindowFlags(sdlWindow_) & SDL_WINDOW_MINIMIZED)
+        SDL_RestoreWindow(sdlWindow_);
+    SDL_RaiseWindow(sdlWindow_);
     updateEditVisibility();
     layout();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidate();
     if (section_ == General && homepageEdit_)
         SetFocus(homepageEdit_);
-    else
+    else if (hwnd_)
         SetFocus(hwnd_);
 }
 
 void SettingsWindow::hide()
 {
-    if (!hwnd_)
+    if (!sdlWindow_)
         return;
     commitFields();
-    ShowWindow(hwnd_, SW_HIDE);
+    SDL_HideWindow(sdlWindow_);
 }
 
 void SettingsWindow::notifyChanged()
 {
-    if (hwnd_ && IsWindowVisible(hwnd_)) {
+    if (isVisible()) {
         loadEditsFromSettings();
         layout();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidate();
     }
 }
 
 void SettingsWindow::invalidate()
 {
-    if (hwnd_)
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (sdlWindow_)
+        dirty_ = true;
 }
 
 void SettingsWindow::loadEditsFromSettings()
@@ -508,12 +530,13 @@ void SettingsWindow::openFolder(const std::string& path)
 
 void SettingsWindow::layout()
 {
-    if (!hwnd_)
+    if (!sdlWindow_)
         return;
-    RECT client = {};
-    GetClientRect(hwnd_, &client);
-    width_ = std::max(1, static_cast<int>(client.right - client.left));
-    height_ = std::max(1, static_cast<int>(client.bottom - client.top));
+    int pixelW = 0;
+    int pixelH = 0;
+    SDL_GetWindowSizeInPixels(sdlWindow_, &pixelW, &pixelH);
+    width_ = std::max(1, pixelW);
+    height_ = std::max(1, pixelH);
     int sidebarW = P(150);
     int pad = P(18);
     contentR_ = { sidebarW + pad, pad, std::max(P(200), width_ - sidebarW - pad * 2), std::max(P(200), height_ - pad * 2) };
@@ -676,50 +699,42 @@ void SettingsWindow::layout()
     }
 }
 
-void SettingsWindow::releaseBackBuffer()
+void SettingsWindow::releaseCanvas()
 {
-    if (backDc_ && backOld_)
-        SelectObject(backDc_, backOld_);
-    if (backBitmap_)
-        DeleteObject(backBitmap_);
-    if (backDc_)
-        DeleteDC(backDc_);
-    backDc_ = nullptr;
-    backBitmap_ = nullptr;
-    backOld_ = nullptr;
-    backW_ = 0;
-    backH_ = 0;
+    if (canvas_) {
+        SDL_DestroyTexture(canvas_);
+        canvas_ = nullptr;
+    }
+    canvasW_ = 0;
+    canvasH_ = 0;
 }
 
 void SettingsWindow::paint()
 {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd_, &ps);
-    if (!hdc)
+    if (!renderer_ || !sdlWindow_ || width_ <= 0 || height_ <= 0)
         return;
-    if (!backDc_ || backW_ != width_ || backH_ != height_) {
-        releaseBackBuffer();
-        backDc_ = CreateCompatibleDC(hdc);
-        if (backDc_) {
-            backBitmap_ = CreateCompatibleBitmap(hdc, std::max(1, width_), std::max(1, height_));
-            if (backBitmap_) {
-                backOld_ = SelectObject(backDc_, backBitmap_);
-                backW_ = width_;
-                backH_ = height_;
-            } else {
-                DeleteDC(backDc_);
-                backDc_ = nullptr;
-            }
+    if (!canvas_ || canvasW_ != width_ || canvasH_ != height_) {
+        releaseCanvas();
+        int canvasW = std::max(1, width_);
+        int canvasH = std::max(1, height_);
+        canvas_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, canvasW, canvasH);
+        if (canvas_) {
+            SDL_SetTextureBlendMode(canvas_, SDL_BLENDMODE_NONE);
+            canvasW_ = canvasW;
+            canvasH_ = canvasH;
         }
     }
-    if (!backDc_ || !backBitmap_) {
-        EndPaint(hwnd_, &ps);
+    if (!canvas_) {
+        dirty_ = false;
         return;
     }
+    dirty_ = false;
+    if (!SDL_SetRenderTarget(renderer_, canvas_))
+        return;
     const Settings& s = shield_.settings;
     int footerY = height_ - P(46);
     {
-        Gdiplus::Graphics g(backDc_);
+        Gdiplus::Graphics g(renderer_);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         fillRect(g, Rect { 0, 0, width_, height_ }, 0xe9eaea);
@@ -924,8 +939,18 @@ void SettingsWindow::paint()
             drawText(g, statusR_, statusMessage_, 11.5, false, kMuted, 0, P(2));
         drawAquaButton(g, doneR_, "Done", true, true, hoverKey_ == HoverDone);
     }
-    BitBlt(hdc, 0, 0, width_, height_, backDc_, 0, 0, SRCCOPY);
-    EndPaint(hwnd_, &ps);
+    SDL_SetRenderTarget(renderer_, nullptr);
+    SDL_SetRenderClipRect(renderer_, nullptr);
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+    SDL_RenderClear(renderer_);
+    SDL_RenderTexture(renderer_, canvas_, nullptr, nullptr);
+    SDL_RenderPresent(renderer_);
+}
+
+void SettingsWindow::renderIfNeeded()
+{
+    if (dirty_)
+        paint();
 }
 
 int SettingsWindow::hoverAt(int x, int y)
@@ -1261,110 +1286,94 @@ LRESULT CALLBACK SettingsWindow::editSubclassProc(HWND hwnd, UINT message, WPARA
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-LRESULT CALLBACK SettingsWindow::windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+SDL_WindowID SettingsWindow::windowId() const
 {
-    SettingsWindow* self = nullptr;
-    if (message == WM_NCCREATE) {
-        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        self = static_cast<SettingsWindow*>(create->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        if (self)
-            self->hwnd_ = hwnd;
-    } else {
-        self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    }
-    if (!self)
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-    return self->handleMessage(hwnd, message, wParam, lParam);
+    return sdlWindow_ ? SDL_GetWindowID(sdlWindow_) : 0;
 }
 
-LRESULT SettingsWindow::handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+void SettingsWindow::handleSdlEvent(const SDL_Event& event)
 {
-    switch (message) {
-    case WM_NCCREATE:
-        return TRUE;
-    case WM_GETMINMAXINFO: {
-        auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
-        info->ptMinTrackSize.x = P(560);
-        info->ptMinTrackSize.y = P(420);
-        return 0;
-    }
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_SIZE:
-        if (wParam != SIZE_MINIMIZED) {
-            int w = LOWORD(lParam);
-            int h = HIWORD(lParam);
-            if (w > 0 && h > 0) {
-                width_ = w;
-                height_ = h;
+    if (!sdlWindow_)
+        return;
+    SDL_WindowID id = windowId();
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (event.window.windowID == id)
+            hide();
+        return;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_RESIZED:
+        if (event.window.windowID == id) {
+            int pixelW = 0;
+            int pixelH = 0;
+            SDL_GetWindowSizeInPixels(sdlWindow_, &pixelW, &pixelH);
+            if (pixelW > 0 && pixelH > 0 && (pixelW != width_ || pixelH != height_)) {
+                width_ = pixelW;
+                height_ = pixelH;
                 layout();
                 invalidate();
             }
         }
-        return 0;
-    case WM_PAINT:
-        paint();
-        return 0;
-    case WM_MOUSEMOVE: {
-        if (!tracking_) {
-            TRACKMOUSEEVENT track = {};
-            track.cbSize = sizeof(track);
-            track.dwFlags = TME_LEAVE;
-            track.hwndTrack = hwnd_;
-            TrackMouseEvent(&track);
-            tracking_ = true;
-        }
-        int key = hoverAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-        if (key != hoverKey_) {
-            hoverKey_ = key;
+        return;
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+        if (event.window.windowID == id)
             invalidate();
-        }
-        return 0;
-    }
-    case WM_MOUSELEAVE:
-        tracking_ = false;
-        if (hoverKey_ != HoverNone) {
+        return;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (event.window.windowID == id && hoverKey_ != HoverNone) {
             hoverKey_ = HoverNone;
             invalidate();
         }
-        return 0;
-    case WM_LBUTTONDOWN:
-        handleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-        return 0;
-    case WM_MOUSEWHEEL:
-        if (section_ == Shield && shieldTab_ == TrustedTab) {
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            ScreenToClient(hwnd_, &pt);
-            if (pt.x >= contentR_.x && pt.x < contentR_.x + contentR_.w && pt.y > contentR_.y + P(120)) {
-                int delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
-                int maxScroll = std::max(0, static_cast<int>(shield_.settings.blockerAllowlist.size()) - kMaxTrustedVisible);
-                int next = std::max(0, std::min(maxScroll, trustedScroll_ + delta));
-                if (next != trustedScroll_) {
-                    trustedScroll_ = next;
-                    layout();
-                    invalidate();
-                }
-                return 0;
+        return;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (event.motion.windowID != id)
+            return;
+        {
+            int key = hoverAt(static_cast<int>(std::lround(event.motion.x)), static_cast<int>(std::lround(event.motion.y)));
+            if (key != hoverKey_) {
+                hoverKey_ = key;
+                invalidate();
             }
         }
-        break;
-    case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) {
-            hide();
-            return 0;
+        return;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (event.button.windowID != id || event.button.button != SDL_BUTTON_LEFT)
+            return;
+        handleClick(static_cast<int>(std::lround(event.button.x)), static_cast<int>(std::lround(event.button.y)));
+        return;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (event.wheel.windowID != id)
+            return;
+        if (section_ == Shield && shieldTab_ == TrustedTab) {
+            int x = static_cast<int>(std::lround(event.wheel.mouse_x));
+            int y = static_cast<int>(std::lround(event.wheel.mouse_y));
+            if (x >= contentR_.x && x < contentR_.x + contentR_.w && y > contentR_.y + P(120)) {
+                float wheelY = event.wheel.y;
+                if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+                    wheelY = -wheelY;
+                if (wheelY != 0.0f) {
+                    int delta = wheelY > 0.0f ? -1 : 1;
+                    int maxScroll = std::max(0, static_cast<int>(shield_.settings.blockerAllowlist.size()) - kMaxTrustedVisible);
+                    int next = std::max(0, std::min(maxScroll, trustedScroll_ + delta));
+                    if (next != trustedScroll_) {
+                        trustedScroll_ = next;
+                        layout();
+                        invalidate();
+                    }
+                }
+            }
         }
-        break;
-    case WM_CLOSE:
-        hide();
-        return 0;
-    case WM_DESTROY:
-        releaseBackBuffer();
-        return 0;
+        return;
+    case SDL_EVENT_KEY_DOWN:
+        if (event.key.windowID == id && event.key.key == SDLK_ESCAPE)
+            hide();
+        return;
     default:
-        break;
+        return;
     }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 } // namespace gwb

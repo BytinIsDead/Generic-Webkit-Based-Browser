@@ -20,7 +20,7 @@ endif()
 #       WPE WebKit 2.54 (wpe-webkit-2.0 + wpe-platform-2.0) with a small in-tree WPEPlatform
 #       X11 backend (engine/unix/wpe_x11.cpp) and a raw Xlib + cairo window — no GTK, no Qt,
 #       no WebKitGTK, no WPEPlatformGTK.
-#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + native Win32/GDI+
+#   Windows : WebKit WinCairo C API (built from https://github.com/WebKit/WebKit) + SDL3
 #             frontend (no Qt)
 #   macOS   : WKWebView (system WebKit) + native AppKit frontend (no Qt)
 #   iOS     : WKWebView + WKWebExtension (Swift, Xcode project)
@@ -256,10 +256,25 @@ endif()
 # Application
 # ------------------------------------------------------------------------------------------------
 if(WIN32)
-    # Native Windows frontend: Win32 + GDI+ (no Qt). The browser chrome (Safari-style
-    # brushed-metal toolbar, tab strip below the toolbar, panels, dialogs) is drawn on the
-    # parent HWND; the page is an embedded WinCairo WKView and one native EDIT control handles
-    # the address bar, settings fields and prompts.
+    # SDL3 frontend (no Qt). SDL3 owns the windows, input, timers and rendering; the browser
+    # chrome (Safari-style brushed-metal toolbar, tab strip below the toolbar, panels, dialogs)
+    # is drawn with SDL_RenderGeometry and stb_truetype through windows/src/sdl_gdiplus.cpp. The
+    # page is an embedded WinCairo WKView parented to the SDL3 window HWND, and one native EDIT
+    # control handles the address bar, settings fields and prompts. SDL3 is pinned and linked
+    # statically so the Windows package needs no extra DLL.
+    enable_language(C)
+    include(FetchContent)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(SDL3
+        URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+        URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427)
+    FetchContent_MakeAvailable(SDL3)
+
     file(GLOB WB_WINDOWS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/windows/src/*.cpp")
 
     add_executable(webkit-browser WIN32 ${WB_WINDOWS_SOURCES})
@@ -267,9 +282,11 @@ if(WIN32)
     target_link_libraries(webkit-browser PRIVATE
         browser_core
         browser_engine
-        gdiplus winhttp comctl32 shell32 ole32 user32 gdi32)
+        SDL3::SDL3-static
+        winhttp comctl32 shell32 ole32 user32 gdi32)
     target_compile_definitions(webkit-browser PRIVATE
         WB_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources"
+        SDL_MAIN_HANDLED
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
         # Speed-optimized Release build (same flags as browser_core/browser_engine above);

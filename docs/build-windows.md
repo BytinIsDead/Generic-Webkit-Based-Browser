@@ -2,8 +2,8 @@
 
 On Windows the browser uses the **WebKit Windows port (WinCairo)** — the same WebKit engine as
 the other platforms, built from source from the official WebKit repository. There is **no
-Chromium/Blink fallback** and **no Qt**: the native Win32 + GDI+ frontend
-(`windows/src/main.cpp`) embeds a WinCairo `WKView` into its own `HWND` through
+Chromium/Blink fallback** and **no Qt**: the SDL3 frontend
+(`windows/src/main.cpp`) embeds a WinCairo `WKView` into the HWND of its SDL3 window through
 `engine/windows/engine_wincairo.cpp` (WebKit C API). Pages are painted with Skia (the port's
 default renderer) and composited with GPU acceleration by WinCairo's GPU process (ANGLE on
 Direct3D 11).
@@ -229,9 +229,13 @@ Prerequisites for this stage:
 * Visual Studio 2022 with the **Desktop development with C++** workload (MSVC compiler and
   Windows SDK).
 * CMake ≥ 3.21 (in `PATH`), Python 3 (in `PATH`, for `tools/embed_scripts.py`).
-* **No Qt** is needed. The Windows target is a native Win32 + GDI+ application; it links
-  Windows system libraries only (`gdiplus`, `winhttp`, `comctl32`, `shell32`, `ole32`, `user32`,
-  `gdi32`) and uses the static MSVC runtime. The WinCairo DLLs use the shared VC++ runtime;
+* **No Qt** is needed. The Windows target is an SDL3 application. SDL 3.4.22 is pinned in
+  `CMakeLists.txt` and fetched by CMake FetchContent on the first configure (network access
+  needed once), then linked statically (`SDL3::SDL3-static`); the package needs no SDL DLL. GDI+
+  is not used: `windows/src/sdl_gdiplus.cpp` draws the chrome through SDL_RenderGeometry with
+  glyph textures from the vendored `stb_truetype`/`stb_image` headers. The target links Windows
+  system libraries (`winhttp`, `comctl32`, `shell32`, `ole32`, `user32`, `gdi32`) and uses the
+  static MSVC runtime. The WinCairo DLLs use the shared VC++ runtime;
   the CI package (`ci/platforms/windows.sh`, `ci/platforms/windows.ps1`) copies the Microsoft
   VC++ runtime DLLs (`MSVCP140.dll`, `MSVCP140_2.dll`, `VCRUNTIME140.dll`,
   `VCRUNTIME140_1.dll`, ...) from the Visual Studio redistributable folder into `bin` next to
@@ -317,7 +321,7 @@ with native WebKit content filters and filter-list downloads, downloads to
 restore. It omits the MV2 extension host, reading-list UI, autofill, Firefox cookie import and
 share, like the lean Unix frontend.
 
-The frontend is native Win32 + GDI+ (no Qt, no WinUI 3 runtime) with a Safari 2 (Mac OS X Tiger)
+The frontend uses SDL3 (no Qt, no WinUI 3 runtime) with a Safari 2 (Mac OS X Tiger)
 window chrome: the native Windows title bar shows the page title, and the client area has a
 brushed-metal toolbar with the conjoined glossy back/forward capsule, a separate Stop/Reload
 glossy square, the New Tab `+` glossy square, a rectangular white address field (site favicon, a
@@ -355,8 +359,8 @@ Downloads overlay (`Ctrl+Shift+J` or the menu) with progress bars, **Open folder
 and click-to-show for finished files. `Ctrl+Shift+T` reopens the most recently closed non-private
 tab (up to 20 are remembered for the session).
 
-Settings open in a separate top-level window (its own HWND and GDI+ painting in
-`windows/src/settings_window.cpp`; `Ctrl+,` or the menu opens it) with a sidebar and these
+Settings open in a separate SDL3 top-level window (its own SDL window, renderer and
+native EDIT controls in `windows/src/settings_window.cpp`; `Ctrl+,` or the menu opens it) with a sidebar and these
 sections: **General** (search engine, homepage, custom User-Agent, restore session, clear history
 on exit, show full URL, clear history now), **Appearance** (bookmarks bar on Start Page, Reader
 theme, Reader font size, default zoom), **Privacy** (JavaScript, pop-ups, cross-site tracking,
@@ -402,9 +406,10 @@ page again. Tabs that are loading, downloading or showing a dialog are skipped. 
 toggle **Unload idle tabs** (stored as `sleepBackgroundTabs` in `settings.json`) turns the
 feature off. The rule lives in `browser::util::tabUnloadLowHardware()` (counterpart of
 `lowEndDevice()`; `GWB_LOW_END=1` / `0` overrides both). On low-end machines (`GWB_LOW_END=1` or
-4 GB RAM / 2 cores or less) the chrome also skips shape anti-aliasing and shows 6 Top Sites
-instead of 12. The chrome draws into one cached GDI+ back buffer and repaints only the invalid
-region; the brushed-metal texture, GDI+ fonts and tab favicons are cached, and WebKit is not sent
+4 GB RAM / 2 cores or less) the chrome shows 6 Top Sites instead of 12. Shape drawing uses
+`SDL_RenderGeometry` triangles without shape anti-aliasing on every machine; text is
+antialiased through glyph alpha. The chrome draws into one cached SDL canvas texture and repaints only the invalid
+region; the brushed-metal texture, SDL glyph-texture fonts and tab favicons are cached, and WebKit is not sent
 a new `setBounds` call unless the content rectangle changes.
 
 Keyboard shortcuts: `Ctrl+T` new tab, `Ctrl+Shift+P` (or `Ctrl+Shift+N`) new private tab, `Ctrl+W`
@@ -433,7 +438,7 @@ needed in `ci/platforms/windows.sh` or `scripts/build-windows.ps1`.
   DLLs (`libEGL.dll`, `libGLESv2.dll`) next to the browser; the CI packaging does.
 * WebKit selects software rendering automatically when no usable Direct3D device is present
   (for example in a VM or Remote Desktop session).
-* The native frontend draws its own chrome (tabs, toolbar, overlays) with GDI+ and does not
+* The frontend draws its own chrome (tabs, toolbar, overlays) through SDL3 (`SDL_RenderGeometry` and glyph textures, no GDI+) and does not
   block the message loop while WebKit renders; GPU compositing removes the slow CPU path that
   made the start page and scrolling stutter on Windows.
 
@@ -451,7 +456,7 @@ updated; other platforms and normal browser releases are not changed.
 ## Windows engine notes
 
 * **Embedding.** `WKViewCreate` creates the WebKit view in a hidden owner window; it is then
-  reparented into the content-area `HWND` of the native Win32 frontend. Resize and visibility
+  reparented into the content-area `HWND` of the SDL3 window. Resize and visibility
   follow the content area through `WKViewSetFrame` / `ShowWindow`.
 * **Policies, dialogs, downloads.** Navigation policy goes through the navigation client to the
   shared `onNavigationPolicy` callback (pop-ups are blocked unless there is a user gesture; new
@@ -506,9 +511,9 @@ updated; other platforms and normal browser releases are not changed.
 ## What is verified
 
 The shared C++ core, the Unix frontend and the CMake project are built and tested on Linux.
-The native Windows frontend (`windows/src/main.cpp`, `windows/src/shield.cpp`) and the shared
-core sources were also compile- and link-checked locally with MinGW-w64 against stubbed engine
-symbols. The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from
+The earlier (pre-SDL3) native Windows frontend (`windows/src/main.cpp`, `windows/src/shield.cpp`)
+and the shared core sources were also compile- and link-checked locally with MinGW-w64 against
+stubbed engine symbols. The GitHub Actions Windows job (`windows-2022`) builds upstream WebKit WinCairo from
 source with `ENABLE_CONTENT_EXTENSIONS=ON` and the JIT CMake flags, compiles and links the
 native Win32/GDI+ frontend and `engine/windows/engine_wincairo.cpp` against the WinCairo C API
 with MSVC, strips debug symbols/import libraries/test tools from the package and uploads
@@ -579,6 +584,24 @@ extended CSS rules, and `rulesJsonForHost("example.com")` is still 321,389 bytes
 overflow), so pages with those lists still receive the extended blocker script.
 `windows/src/main.cpp` was not recompiled here (no Windows compiler in this sandbox) and the
 JavaScript/WebAssembly speed change was not measured on Windows.
+
+For the SDL3 frontend pass, `windows/src/main.cpp`, `windows/src/settings_window.cpp` and
+`windows/src/sdl_gdiplus.cpp` are syntax-checked with llvm-mingw Clang targeting x86_64 Windows
+(`-std=c++17 -fsyntax-only -Wall -Wextra -Wno-unknown-pragmas`, no warnings) against the
+SDL 3.4.22 headers; the `stb_truetype`/`stb_image` headers (v1.28/v2.34) are vendored under
+`windows/src/third_party/`. `sdl_gdiplus.cpp` was also built against SDL 3.4.22 on Linux and run
+with the offscreen video driver and software renderer (solid and gradient fills, rounded paths,
+polygons, ellipses, arcs, rectangular and path clipping, PNG/BMP/ICO loading (stb_image plus
+PNG and BMP entries in ICO containers), a software bitmap canvas, and regular, bold and centered
+text); the read-back pixels matched the expected colors and text pixels. The SHA256 of the SDL 3.4.22 source archive matches the pinned
+`URL_HASH`, and a small CMake FetchContent test project using the same SDL options builds and
+links `SDL3::SDL3-static`. Favicons decode PNG, JPEG, GIF and BMP through stb_image and PNG/BMP
+entries in `.ico` containers. Text uses the Segoe UI face (DejaVu Sans/Arial fallback) with no
+CJK/emoji fallback face yet, and shortcuts take their modifier state from the SDL key event. The Windows binary was not linked or run here (no WinCairo libraries,
+Windows runtime or Windows machine in this sandbox), the SDL3 chrome, Settings window, native
+EDIT integration, input, timers and custom events were not viewed or tested on Windows, and no
+speed was measured. The first Windows CI build that includes this pass must confirm the full
+FetchContent build of SDL3 with MSVC and the linked executable.
 
 The GUI has not been run on Windows in this sandbox: verify the window, hover highlights,
 favicons, tab-strip scrolling and middle-click close, status bar link/zoom text, Find on Page,

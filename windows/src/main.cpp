@@ -1,12 +1,15 @@
-// Windows frontend: a native Win32 (GDI+) window with a Safari 2-style brushed-metal toolbar and
-// a tab strip below it (the tab strip appears when two or more tabs are open).
-// No Qt. Every page is a WebKit Windows port (WinCairo) view from engine/windows/engine_wincairo.cpp
-// embedded as a child HWND. The browser chrome (tabs, toolbar, menus, panels, dialogs) is drawn
-// with GDI+ on the parent window; one native EDIT control is reused for the address bar, the
-// settings text fields and JavaScript prompt dialogs. Shared core code provides URL handling,
-// settings, history, the start page and GWB Shield filter compilation; WinHTTP downloads filter
-// lists. Windows GPU acceleration (WinCairo GPU process + accelerated compositing via ANGLE) is
-// built into the WebKit runtime and used automatically by the embedded WKView.
+// Windows frontend: an SDL3 window with a Safari 2-style brushed-metal toolbar and a tab strip
+// below it (the tab strip appears when two or more tabs are open). No Qt. Every page is a WebKit
+// Windows port (WinCairo) view from engine/windows/engine_wincairo.cpp embedded as a child HWND of
+// the SDL3 window. SDL3 owns the window, input, timers and rendering; the browser chrome (tabs,
+// toolbar, menus, panels, dialogs) is drawn through the SDL_Renderer-based GDI+ work-alike in
+// sdl_gdiplus.h (SDL_RenderGeometry shapes and stb_truetype text). One native EDIT control is
+// reused for the address bar, the settings text fields and JavaScript prompt dialogs. Win32 is
+// used only where WebKit or Windows requires it: the parent HWND for WKView, the EDIT control,
+// memory-pressure checks and opening Explorer. Shared core code provides URL handling, settings,
+// history, the start page and GWB Shield filter compilation; WinHTTP downloads filter lists.
+// Windows GPU acceleration (WinCairo GPU process + accelerated compositing via ANGLE) is built
+// into the WebKit runtime and used automatically by the embedded WKView.
 //
 // Project headers first: windows.h defines macros (such as small and min/max) that clash with the
 // shared core headers.
@@ -35,9 +38,10 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <objbase.h>
-#include <gdiplus.h>
+#include "sdl_gdiplus.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,7 +53,6 @@
 #include <string>
 #include <vector>
 
-#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -695,16 +698,129 @@ struct DialogState {
     bool accepted = false;
 };
 
-constexpr UINT kMsgOpenUrl = WM_APP + 1;
-constexpr UINT kMsgCloseTab = WM_APP + 2;
-constexpr UINT kMsgAction = WM_APP + 3;
-constexpr UINT kMsgFilterDone = WM_APP + 4;
-constexpr UINT kMsgShutdown = WM_APP + 5;
-constexpr UINT kMsgCrashReload = WM_APP + 6;
-constexpr UINT_PTR kTimerBanner = 1;
-constexpr UINT_PTR kTimerCrash = 2;
-constexpr UINT_PTR kTimerSleep = 3;
-constexpr UINT kSleepSweepMs = 15000;
+// Custom SDL events posted from WebKit callbacks and worker threads.
+enum SdlUserEventType : Uint32 {
+    kSdlEventOpenUrl = SDL_EVENT_USER + 1,
+    kSdlEventCloseTab,
+    kSdlEventAction,
+    kSdlEventFilterDone,
+    kSdlEventShutdown,
+    kSdlEventTimerBanner,
+    kSdlEventTimerCrash,
+    kSdlEventTimerSleep,
+};
+constexpr int kTimerBanner = 0;
+constexpr int kTimerCrash = 1;
+constexpr int kTimerSleep = 2;
+constexpr int kTimerCount = 3;
+constexpr Uint32 kSleepSweepMs = 15000;
+
+bool pushSdlUserEvent(Uint32 type, void* data1 = nullptr, void* data2 = nullptr)
+{
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = type;
+    event.user.data1 = data1;
+    event.user.data2 = data2;
+    return SDL_PushEvent(&event);
+}
+
+struct UiTimerFire {
+    int kind = 0;
+    unsigned long long generation = 0;
+};
+
+Uint32 SDLCALL uiTimerCallback(void* userdata, SDL_TimerID, Uint32)
+{
+    std::unique_ptr<UiTimerFire> fire(static_cast<UiTimerFire*>(userdata));
+    if (!fire)
+        return 0;
+    Uint32 type = kSdlEventTimerBanner;
+    if (fire->kind == kTimerCrash)
+        type = kSdlEventTimerCrash;
+    else if (fire->kind == kTimerSleep)
+        type = kSdlEventTimerSleep;
+    pushSdlUserEvent(type, reinterpret_cast<void*>(static_cast<uintptr_t>(fire->generation)), nullptr);
+    return 0;
+}
+
+// Translates an SDL key code to the Windows virtual-key code that the browser shortcuts use.
+WPARAM vkFromSdlKey(SDL_Keycode key)
+{
+    if (key >= SDLK_A && key <= SDLK_Z)
+        return static_cast<WPARAM>(key - SDLK_A + 'A');
+    if (key >= SDLK_0 && key <= SDLK_9)
+        return static_cast<WPARAM>(key);
+    if (key >= SDLK_F1 && key <= SDLK_F12)
+        return static_cast<WPARAM>(VK_F1 + (key - SDLK_F1));
+    switch (key) {
+    case SDLK_RETURN: case SDLK_KP_ENTER: return VK_RETURN;
+    case SDLK_TAB: return VK_TAB;
+    case SDLK_ESCAPE: return VK_ESCAPE;
+    case SDLK_BACKSPACE: return VK_BACK;
+    case SDLK_DELETE: return VK_DELETE;
+    case SDLK_LEFT: return VK_LEFT;
+    case SDLK_RIGHT: return VK_RIGHT;
+    case SDLK_UP: return VK_UP;
+    case SDLK_DOWN: return VK_DOWN;
+    case SDLK_HOME: return VK_HOME;
+    case SDLK_END: return VK_END;
+    case SDLK_PAGEUP: return VK_PRIOR;
+    case SDLK_PAGEDOWN: return VK_NEXT;
+    case SDLK_SPACE: return VK_SPACE;
+    case SDLK_MINUS: return VK_OEM_MINUS;
+    case SDLK_EQUALS: return VK_OEM_PLUS;
+    case SDLK_COMMA: return VK_OEM_COMMA;
+    case SDLK_PERIOD: return VK_OEM_PERIOD;
+    case SDLK_SEMICOLON: return VK_OEM_1;
+    case SDLK_SLASH: return VK_OEM_2;
+    case SDLK_GRAVE: return VK_OEM_3;
+    case SDLK_LEFTBRACKET: return VK_OEM_4;
+    case SDLK_BACKSLASH: return VK_OEM_5;
+    case SDLK_RIGHTBRACKET: return VK_OEM_6;
+    case SDLK_APOSTROPHE: return VK_OEM_7;
+    case SDLK_KP_PLUS: return VK_ADD;
+    case SDLK_KP_MINUS: return VK_SUBTRACT;
+    case SDLK_LSHIFT: case SDLK_RSHIFT: return VK_SHIFT;
+    case SDLK_LCTRL: case SDLK_RCTRL: return VK_CONTROL;
+    case SDLK_LALT: case SDLK_RALT: return VK_MENU;
+    case SDLK_LGUI: return VK_LWIN;
+    case SDLK_RGUI: return VK_RWIN;
+    default: return 0;
+    }
+}
+
+SDL_WindowID eventWindowId(const SDL_Event& event)
+{
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+        return event.window.windowID;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        return event.key.windowID;
+    case SDL_EVENT_MOUSE_MOTION:
+        return event.motion.windowID;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        return event.button.windowID;
+    case SDL_EVENT_MOUSE_WHEEL:
+        return event.wheel.windowID;
+    default:
+        return 0;
+    }
+}
 // Idle limits: 2 minutes when hardware is low (fewer than 2 CPU cores or 4 GB RAM or less),
 // 15 minutes otherwise, and about 10 seconds when memory is nearly full.
 constexpr ULONGLONG kSleepIdleLowEndMs = 2ULL * 60ULL * 1000ULL;
@@ -765,7 +881,7 @@ public:
         , history_(util::pathJoin(paths_.dataDir, "history.json"), false)
         , bookmarks_(util::pathJoin(paths_.dataDir, "bookmarks.json"), false)
         , downloads_(util::pathJoin(paths_.dataDir, "downloads.json"), false)
-        , alive_(std::make_shared<bool>(true))
+        , alive_(std::make_shared<std::atomic<bool>>(true))
     {
         lowEnd_ = util::lowEndDevice();
         unloadLowHardware_ = util::tabUnloadLowHardware();
@@ -774,13 +890,17 @@ public:
     ~BrowserWindow()
     {
         if (alive_)
-            *alive_ = false;
-        if (settingsWindow_)
+            alive_->store(false);
+        if (settingsWindow_) {
             settingsWindow_->destroy();
+            settingsWindow_.reset();
+        }
         tabs_.clear();
         for (auto& entry : faviconCache_)
             delete entry.second;
         faviconCache_.clear();
+        if (sdlWindow_ || renderer_ || edit_ || editFont_ || hwnd_)
+            destroyWindow();
         if (lowMemory_) {
             CloseHandle(lowMemory_);
             lowMemory_ = nullptr;
@@ -798,10 +918,11 @@ public:
         if (!createWindow())
             return false;
         lowMemory_ = CreateMemoryResourceNotification(LowMemoryResourceNotification);
-        RECT client = {};
-        GetClientRect(hwnd_, &client);
-        width_ = std::max(1, static_cast<int>(client.right - client.left));
-        height_ = std::max(1, static_cast<int>(client.bottom - client.top));
+        int pixelW = 0;
+        int pixelH = 0;
+        SDL_GetWindowSizeInPixels(sdlWindow_, &pixelW, &pixelH);
+        width_ = std::max(1, pixelW);
+        height_ = std::max(1, pixelH);
         layout();
         restoreSession(initialUrl);
         return true;
@@ -809,12 +930,32 @@ public:
 
     void show()
     {
-        ShowWindow(hwnd_, SW_SHOW);
-        UpdateWindow(hwnd_);
-        SetForegroundWindow(hwnd_);
+        if (!sdlWindow_)
+            return;
+        SDL_ShowWindow(sdlWindow_);
+        SDL_RaiseWindow(sdlWindow_);
         focusWeb();
-        if (hwnd_)
-            SetTimer(hwnd_, kTimerSleep, kSleepSweepMs, nullptr);
+        setUiTimer(kTimerSleep, kSleepSweepMs);
+        invalidate();
+    }
+
+    int run()
+    {
+        while (!quit_ && sdlWindow_) {
+            paint();
+            if (settingsWindow_)
+                settingsWindow_->renderIfNeeded();
+            SDL_Event event;
+            if (!SDL_WaitEventTimeout(&event, 100)) {
+                if (closing_)
+                    break;
+                continue;
+            }
+            dispatchSdlEvent(event);
+            while (!quit_ && sdlWindow_ && SDL_PollEvent(&event))
+                dispatchSdlEvent(event);
+        }
+        return 0;
     }
 
 private:
@@ -822,33 +963,39 @@ private:
 
     bool createWindow()
     {
-        static bool classRegistered = false;
-        HINSTANCE instance = GetModuleHandleW(nullptr);
-        if (!classRegistered) {
-            WNDCLASSEXW wc = {};
-            wc.cbSize = sizeof(wc);
-            wc.style = CS_HREDRAW | CS_VREDRAW;
-            wc.lpfnWndProc = &BrowserWindow::windowProc;
-            wc.hInstance = instance;
-            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-            wc.lpszClassName = L"GWBWindow";
-            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-                return false;
-            classRegistered = true;
-        }
-        RECT work = {};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        int workW = static_cast<int>(work.right - work.left);
-        int workH = static_cast<int>(work.bottom - work.top);
+        SDL_DisplayID display = SDL_GetPrimaryDisplay();
+        SDL_Rect work = { 0, 0, 1280, 800 };
+        if (display)
+            SDL_GetDisplayUsableBounds(display, &work);
+        int workW = work.w > 0 ? work.w : 1280;
+        int workH = work.h > 0 ? work.h : 800;
         int windowW = std::max(S(480), std::min(S(1280), workW));
         int windowH = std::max(S(360), std::min(S(800), workH));
-        int windowX = work.left + (workW - windowW) / 2;
-        int windowY = work.top + (workH - windowH) / 2;
-        hwnd_ = CreateWindowExW(0, L"GWBWindow", L"GWB", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, windowX, windowY, windowW,
-            windowH, nullptr, nullptr, instance, this);
-        if (!hwnd_)
+        sdlWindow_ = SDL_CreateWindow("GWB", windowW, windowH, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+        if (!sdlWindow_)
             return false;
+        SDL_SetWindowMinimumSize(sdlWindow_, S(480), S(360));
+        SDL_SetWindowPosition(sdlWindow_, work.x + (workW - windowW) / 2, work.y + (workH - windowH) / 2);
+        windowId_ = SDL_GetWindowID(sdlWindow_);
+        SDL_PropertiesID properties = SDL_GetWindowProperties(sdlWindow_);
+        hwnd_ = static_cast<HWND>(SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+        if (!hwnd_) {
+            SDL_DestroyWindow(sdlWindow_);
+            sdlWindow_ = nullptr;
+            return false;
+        }
+        renderer_ = SDL_CreateRenderer(sdlWindow_, nullptr);
+        if (!renderer_)
+            renderer_ = SDL_CreateRenderer(sdlWindow_, "software");
+        if (!renderer_) {
+            SDL_DestroyWindow(sdlWindow_);
+            sdlWindow_ = nullptr;
+            hwnd_ = nullptr;
+            return false;
+        }
+        SDL_SetRenderVSync(renderer_, 0);
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+        HINSTANCE instance = GetModuleHandleW(nullptr);
         edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, S(10), S(10), hwnd_, nullptr, instance, nullptr);
         if (edit_) {
             SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), TRUE);
@@ -861,21 +1008,92 @@ private:
         return true;
     }
 
-    static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+    void setUiTimer(int kind, Uint32 ms)
     {
-        BrowserWindow* self = nullptr;
-        if (message == WM_NCCREATE) {
-            auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-            self = static_cast<BrowserWindow*>(create->lpCreateParams);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            if (self)
-                self->hwnd_ = hwnd;
-        } else {
-            self = reinterpret_cast<BrowserWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (kind < 0 || kind >= kTimerCount)
+            return;
+        killUiTimer(kind);
+        UiTimerSlot& slot = timers_[kind];
+        slot.generation++;
+        slot.active = true;
+        auto* fire = new UiTimerFire { kind, slot.generation };
+        slot.id = SDL_AddTimer(ms, &uiTimerCallback, fire);
+        if (!slot.id) {
+            delete fire;
+            slot.active = false;
         }
-        if (!self)
-            return DefWindowProcW(hwnd, message, wParam, lParam);
-        return self->handleMessage(hwnd, message, wParam, lParam);
+    }
+
+    void killUiTimer(int kind)
+    {
+        if (kind < 0 || kind >= kTimerCount)
+            return;
+        UiTimerSlot& slot = timers_[kind];
+        if (slot.id)
+            SDL_RemoveTimer(slot.id);
+        slot.id = 0;
+        slot.active = false;
+        slot.generation++;
+    }
+
+    void handleUiTimer(int kind, unsigned long long generation)
+    {
+        if (kind < 0 || kind >= kTimerCount)
+            return;
+        UiTimerSlot& slot = timers_[kind];
+        if (!slot.active || slot.generation != generation)
+            return;
+        slot.active = false;
+        slot.id = 0;
+        if (kind == kTimerBanner) {
+            clearBannerNow();
+        } else if (kind == kTimerCrash) {
+            if (!closing_) {
+                Tab* tab = findTab(crashTabId_);
+                if (tab && tab->engine) {
+                    if (isStartPageUrl(tab->url))
+                        loadStartPage(*tab);
+                    else
+                        tab->engine->reload();
+                }
+            }
+            crashTabId_ = 0;
+        } else if (kind == kTimerSleep) {
+            suspendIdleTabs();
+            if (!closing_ && sdlWindow_)
+                setUiTimer(kTimerSleep, kSleepSweepMs);
+        }
+    }
+
+    void destroyWindow()
+    {
+        for (int kind = 0; kind < kTimerCount; ++kind)
+            killUiTimer(kind);
+        if (settingsWindow_) {
+            settingsWindow_->destroy();
+            settingsWindow_.reset();
+        }
+        if (edit_) {
+            RemoveWindowSubclass(edit_, &BrowserWindow::editSubclassProc, 1);
+            edit_ = nullptr;
+        }
+        releaseCanvas();
+        if (renderer_) {
+            Gdiplus::ReleaseRenderer(renderer_);
+            SDL_DestroyRenderer(renderer_);
+            renderer_ = nullptr;
+        }
+        if (sdlWindow_) {
+            SDL_DestroyWindow(sdlWindow_);
+            sdlWindow_ = nullptr;
+        }
+        if (editFont_) {
+            DeleteObject(editFont_);
+            editFont_ = nullptr;
+        }
+        windowId_ = 0;
+        hwnd_ = nullptr;
+        quit_ = true;
     }
 
     static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData)
@@ -893,172 +1111,177 @@ private:
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
-    LRESULT handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+    void dispatchSdlEvent(const SDL_Event& event)
     {
-        switch (message) {
-        case WM_NCCREATE:
-            return TRUE;
-        case WM_GETMINMAXINFO: {
-            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
-            info->ptMinTrackSize.x = S(480);
-            info->ptMinTrackSize.y = S(360);
-            return 0;
+        if (event.type >= kSdlEventOpenUrl && event.type <= kSdlEventTimerSleep) {
+            handleUserEvent(event);
+            return;
         }
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_SIZE:
-            if (wParam != SIZE_MINIMIZED) {
-                int newWidth = LOWORD(lParam);
-                int newHeight = HIWORD(lParam);
-                if (newWidth > 0 && newHeight > 0 && (newWidth != width_ || newHeight != height_)) {
-                    width_ = newWidth;
-                    height_ = newHeight;
-                    layout();
-                    int previousOffset = tabOffset_;
-                    ensureActiveTabVisible();
-                    if (tabOffset_ != previousOffset)
-                        layout();
-                    invalidate();
-                }
+        if (event.type == SDL_EVENT_QUIT) {
+            if (dialog_.active) {
+                pendingShutdown_ = true;
+                finishDialog(false);
+            } else {
+                requestClose();
             }
-            return 0;
-        case WM_PAINT:
-            paint();
-            return 0;
-        case WM_TIMER:
-            if (wParam == kTimerBanner) {
-                KillTimer(hwnd_, kTimerBanner);
-                clearBannerNow();
-            } else if (wParam == kTimerCrash) {
-                KillTimer(hwnd_, kTimerCrash);
-                if (!closing_) {
-                    Tab* tab = findTab(crashTabId_);
-                    if (tab && tab->engine) {
-                        if (isStartPageUrl(tab->url))
-                            loadStartPage(*tab);
-                        else
-                            tab->engine->reload();
-                    }
-                }
-                crashTabId_ = 0;
-            } else if (wParam == kTimerSleep) {
-                suspendIdleTabs();
-            }
-            return 0;
-        case WM_MOUSEWHEEL: {
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            ScreenToClient(hwnd_, &pt);
-            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            int steps = delta / WHEEL_DELTA;
-            if (steps == 0)
-                steps = delta > 0 ? 1 : -1;
-            if (overlay_ == Overlay::History) {
-                computeHistoryLayout();
-                if (historyPanelR_.contains(pt.x, pt.y)) {
-                    handleHistoryScroll(-steps * 3);
-                    return 0;
-                }
-            } else if (overlay_ == Overlay::Bookmarks) {
-                computeBookmarksLayout();
-                if (bookmarksPanelR_.contains(pt.x, pt.y)) {
-                    handleBookmarkScroll(-steps * 3);
-                    return 0;
-                }
-            } else if (overlay_ == Overlay::Downloads) {
-                computeDownloadsLayout();
-                if (downloadsPanelR_.contains(pt.x, pt.y)) {
-                    handleDownloadScroll(-steps * 3);
-                    return 0;
-                }
-            } else if (overlay_ == Overlay::NoOverlay && tabBarR_.valid() && tabBarR_.contains(pt.x, pt.y)) {
-                scrollTabs(steps > 0 ? -1 : 1);
-                return 0;
-            }
-            break;
+            return;
         }
-        case WM_MOUSEMOVE: {
-            if (!mouseTracking_) {
-                TRACKMOUSEEVENT track = {};
-                track.cbSize = sizeof(track);
-                track.dwFlags = TME_LEAVE;
-                track.hwndTrack = hwnd_;
-                TrackMouseEvent(&track);
-                mouseTracking_ = true;
-            }
-            int key = hoverKeyAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            if (key != hoverKey_) {
-                hoverKey_ = key;
+        if (!sdlWindow_)
+            return;
+        if (settingsWindow_ && eventWindowId(event) == settingsWindow_->windowId()) {
+            settingsWindow_->handleSdlEvent(event);
+            return;
+        }
+        switch (event.type) {
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            if (event.window.windowID == windowId_)
+                requestClose();
+            return;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_RESIZED:
+            if (event.window.windowID == windowId_)
+                handleResize();
+            return;
+        case SDL_EVENT_WINDOW_EXPOSED:
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_MAXIMIZED:
+            if (event.window.windowID == windowId_)
                 invalidate();
-            }
-            return 0;
-        }
-        case WM_MOUSELEAVE:
-            mouseTracking_ = false;
-            if (hoverKey_ != HoverNone) {
-                hoverKey_ = HoverNone;
-                invalidate();
-            }
-            return 0;
-        case WM_LBUTTONDOWN:
-            if (!closing_)
-                handleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            return 0;
-        case WM_MBUTTONDOWN:
-            if (!closing_)
-                handleMiddleClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            return 0;
-        case WM_KEYDOWN:
-            if (handleParentKey(wParam))
-                return 0;
-            break;
-        case WM_SETFOCUS:
-            if (focus_ == Focus::Web && overlay_ == Overlay::NoOverlay && editMode_ == EditMode::None && !closing_) {
+            return;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (event.window.windowID == windowId_ && focus_ == Focus::Web && overlay_ == Overlay::NoOverlay
+                && editMode_ == EditMode::None && !closing_) {
                 Tab* tab = activeTab();
                 if (tab && tab->engine)
                     tab->engine->setFocus();
             }
-            return 0;
-        case WM_CLOSE:
-            requestClose();
-            return 0;
-        case WM_DESTROY:
-            if (!closing_)
-                prepareForExit();
-            if (edit_) {
-                RemoveWindowSubclass(edit_, &BrowserWindow::editSubclassProc, 1);
-                edit_ = nullptr;
+            return;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            if (event.window.windowID == windowId_ && hoverKey_ != HoverNone) {
+                hoverKey_ = HoverNone;
+                invalidate();
             }
-            if (editFont_) {
-                DeleteObject(editFont_);
-                editFont_ = nullptr;
+            return;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (event.motion.windowID != windowId_)
+                return;
+            {
+                int key = hoverKeyAt(static_cast<int>(std::lround(event.motion.x)), static_cast<int>(std::lround(event.motion.y)));
+                if (key != hoverKey_) {
+                    hoverKey_ = key;
+                    invalidate();
+                }
             }
-            releaseBackBuffer();
-            hwnd_ = nullptr;
-            PostQuitMessage(0);
-            return 0;
-        case kMsgOpenUrl: {
-            std::unique_ptr<PendingOpen> pending(reinterpret_cast<PendingOpen*>(wParam));
+            return;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (event.button.windowID != windowId_ || closing_)
+                return;
+            {
+                int x = static_cast<int>(std::lround(event.button.x));
+                int y = static_cast<int>(std::lround(event.button.y));
+                if (event.button.button == SDL_BUTTON_LEFT)
+                    handleClick(x, y);
+                else if (event.button.button == SDL_BUTTON_MIDDLE)
+                    handleMiddleClick(x, y);
+            }
+            return;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (event.wheel.windowID == windowId_)
+                handleWheel(event);
+            return;
+        case SDL_EVENT_KEY_DOWN:
+            if (event.key.windowID != windowId_)
+                return;
+            {
+                WPARAM vk = vkFromSdlKey(event.key.key);
+                if (vk)
+                    handleParentKey(vk, true, event.key.mod);
+            }
+            return;
+        default:
+            return;
+        }
+    }
+
+    void handleResize()
+    {
+        if (!sdlWindow_)
+            return;
+        int newWidth = 0;
+        int newHeight = 0;
+        SDL_GetWindowSizeInPixels(sdlWindow_, &newWidth, &newHeight);
+        if (newWidth > 0 && newHeight > 0 && (newWidth != width_ || newHeight != height_)) {
+            width_ = newWidth;
+            height_ = newHeight;
+            releaseCanvas();
+            layout();
+            int previousOffset = tabOffset_;
+            ensureActiveTabVisible();
+            if (tabOffset_ != previousOffset)
+                layout();
+            invalidate();
+        }
+    }
+
+    void handleWheel(const SDL_Event& event)
+    {
+        float wheelY = event.wheel.y;
+        if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+            wheelY = -wheelY;
+        int steps = static_cast<int>(std::lround(wheelY));
+        if (steps == 0) {
+            if (wheelY == 0.0f)
+                return;
+            steps = wheelY > 0.0f ? 1 : -1;
+        }
+        int x = static_cast<int>(std::lround(event.wheel.mouse_x));
+        int y = static_cast<int>(std::lround(event.wheel.mouse_y));
+        if (overlay_ == Overlay::History) {
+            computeHistoryLayout();
+            if (historyPanelR_.contains(x, y)) {
+                handleHistoryScroll(-steps * 3);
+                return;
+            }
+        } else if (overlay_ == Overlay::Bookmarks) {
+            computeBookmarksLayout();
+            if (bookmarksPanelR_.contains(x, y)) {
+                handleBookmarkScroll(-steps * 3);
+                return;
+            }
+        } else if (overlay_ == Overlay::Downloads) {
+            computeDownloadsLayout();
+            if (downloadsPanelR_.contains(x, y)) {
+                handleDownloadScroll(-steps * 3);
+                return;
+            }
+        } else if (overlay_ == Overlay::NoOverlay && tabBarR_.valid() && tabBarR_.contains(x, y)) {
+            scrollTabs(steps > 0 ? -1 : 1);
+            return;
+        }
+    }
+
+    void handleUserEvent(const SDL_Event& event)
+    {
+        if (event.type == kSdlEventOpenUrl) {
+            std::unique_ptr<PendingOpen> pending(static_cast<PendingOpen*>(event.user.data1));
             if (pending && !closing_) {
                 std::string target = pending->url.empty() ? resolveHomepage() : pending->url;
                 Tab* tab = createTab(target, pending->privateMode, true, pending->focusAddress);
                 if (tab && !pending->focusAddress)
                     focusWeb();
             }
-            return 0;
-        }
-        case kMsgCloseTab:
-            closeTabById(static_cast<int>(wParam));
-            return 0;
-        case kMsgAction: {
-            std::unique_ptr<std::string> action(reinterpret_cast<std::string*>(wParam));
+        } else if (event.type == kSdlEventCloseTab) {
+            if (!closing_)
+                closeTabById(static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1)));
+        } else if (event.type == kSdlEventAction) {
+            std::unique_ptr<std::string> action(static_cast<std::string*>(event.user.data1));
             if (action && !closing_)
                 performAction(*action);
-            return 0;
-        }
-        case kMsgFilterDone: {
-            std::unique_ptr<std::string> summary(reinterpret_cast<std::string*>(lParam));
+        } else if (event.type == kSdlEventFilterDone) {
+            std::unique_ptr<std::string> summary(static_cast<std::string*>(event.user.data1));
+            bool ok = event.user.data2 != nullptr;
             shield_.finishListUpdate();
-            bool ok = wParam != 0;
             showBanner(summary ? *summary : std::string(), !ok, 5000);
             if (ok) {
                 shield_.loadRules(true);
@@ -1067,21 +1290,18 @@ private:
             }
             if (settingsWindow_)
                 settingsWindow_->notifyChanged();
-            return 0;
-        }
-        case kMsgShutdown:
+        } else if (event.type == kSdlEventShutdown) {
             if (!closing_) {
                 prepareForExit();
-                if (hwnd_)
-                    DestroyWindow(hwnd_);
+                destroyWindow();
             }
-            return 0;
-        case kMsgCrashReload:
-            return 0;
-        default:
-            break;
+        } else if (event.type == kSdlEventTimerBanner) {
+            handleUiTimer(kTimerBanner, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(event.user.data1)));
+        } else if (event.type == kSdlEventTimerCrash) {
+            handleUiTimer(kTimerCrash, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(event.user.data1)));
+        } else if (event.type == kSdlEventTimerSleep) {
+            handleUiTimer(kTimerSleep, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(event.user.data1)));
         }
-        return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
     // ---- layout ---------------------------------------------------------------------------------
@@ -1824,10 +2044,10 @@ private:
                 invalidateRect(tabBarR_);
         };
         cb.onNewTabRequested = [this](const std::string& url, bool, bool) {
-            if (closing_ || url.empty() || url == "about:blank" || !hwnd_)
+            if (closing_ || url.empty() || url == "about:blank" || !sdlWindow_)
                 return;
             auto* pending = new PendingOpen { url, false, false };
-            if (!PostMessageW(hwnd_, kMsgOpenUrl, reinterpret_cast<WPARAM>(pending), 0))
+            if (!pushSdlUserEvent(kSdlEventOpenUrl, pending, nullptr))
                 delete pending;
         };
         cb.onPopupBlocked = [this](const std::string& url) {
@@ -1919,10 +2139,10 @@ private:
             tab->crashCount++;
             if (tab->crashCount <= 3) {
                 showBanner(reason + u8" \u2014 reloading\u2026", true, 3000);
-                if (hwnd_) {
-                    KillTimer(hwnd_, kTimerCrash);
+                if (sdlWindow_) {
+                    killUiTimer(kTimerCrash);
                     crashTabId_ = tabId;
-                    SetTimer(hwnd_, kTimerCrash, 800, nullptr);
+                    setUiTimer(kTimerCrash, 800);
                 }
             } else {
                 showBanner(reason + u8" \u2014 reload the page manually.", true, 0);
@@ -2193,25 +2413,25 @@ private:
 
     void scheduleCloseTab(int id)
     {
-        if (hwnd_)
-            PostMessageW(hwnd_, kMsgCloseTab, static_cast<WPARAM>(id), 0);
+        if (sdlWindow_)
+            pushSdlUserEvent(kSdlEventCloseTab, reinterpret_cast<void*>(static_cast<intptr_t>(id)), nullptr);
     }
 
     void scheduleOpenUrl(const std::string& url, bool privateMode, bool focusAddress)
     {
-        if (!hwnd_)
+        if (!sdlWindow_)
             return;
         auto* pending = new PendingOpen { url, privateMode, focusAddress };
-        if (!PostMessageW(hwnd_, kMsgOpenUrl, reinterpret_cast<WPARAM>(pending), 0))
+        if (!pushSdlUserEvent(kSdlEventOpenUrl, pending, nullptr))
             delete pending;
     }
 
     void scheduleAction(const std::string& action)
     {
-        if (!hwnd_)
+        if (!sdlWindow_)
             return;
         auto* copy = new std::string(action);
-        if (!PostMessageW(hwnd_, kMsgAction, reinterpret_cast<WPARAM>(copy), 0))
+        if (!pushSdlUserEvent(kSdlEventAction, copy, nullptr))
             delete copy;
     }
 
@@ -2675,24 +2895,24 @@ private:
             SetFocus(hwnd_);
         }
         invalidate();
+        paint();
+        if (settingsWindow_)
+            settingsWindow_->renderIfNeeded();
 
-        MSG msg;
-        bool quitSeen = false;
-        while (!dialog_.finished && IsWindow(hwnd_)) {
-            BOOL result = GetMessageW(&msg, nullptr, 0, 0);
-            if (result <= 0) {
-                if (result == 0) {
-                    PostQuitMessage(static_cast<int>(msg.wParam));
-                    quitSeen = true;
-                } else if (result < 0) {
-                    quitSeen = true;
-                }
-                dialog_.accepted = false;
-                dialog_.finished = true;
-                break;
+        while (!dialog_.finished && sdlWindow_) {
+            SDL_Event event;
+            if (!SDL_WaitEventTimeout(&event, 100)) {
+                paint();
+                if (settingsWindow_)
+                    settingsWindow_->renderIfNeeded();
+                continue;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            dispatchSdlEvent(event);
+            while (!dialog_.finished && sdlWindow_ && SDL_PollEvent(&event))
+                dispatchSdlEvent(event);
+            paint();
+            if (settingsWindow_)
+                settingsWindow_->renderIfNeeded();
         }
         accepted = dialog_.accepted;
         response = dialog_.field && dialog_.accepted ? dialog_.text : std::string();
@@ -2702,20 +2922,18 @@ private:
         dialog_.finished = false;
         overlay_ = Overlay::NoOverlay;
         focus_ = Focus::Web;
-        if (!shutdown && !closing_ && IsWindow(hwnd_)) {
+        if (!shutdown && !closing_ && sdlWindow_) {
             setEngineShown(true);
             Tab* tab = activeTab();
             if (tab && tab->engine)
                 tab->engine->setFocus();
             invalidate();
         }
-        if (shutdown && IsWindow(hwnd_))
-            PostMessageW(hwnd_, kMsgShutdown, 0, 0);
-        if (quitSeen) {
-            accepted = false;
-            response.clear();
-            return false;
-        }
+        if (shutdown && sdlWindow_)
+            pushSdlUserEvent(kSdlEventShutdown, nullptr, nullptr);
+        paint();
+        if (settingsWindow_)
+            settingsWindow_->renderIfNeeded();
         return true;
     }
 
@@ -2771,12 +2989,12 @@ private:
             return;
         }
         showBanner(u8"Updating filter lists\u2026", false, 0);
-        HWND target = hwnd_;
-        shield_.updateLists([target](bool ok, const std::string& summary) {
-            if (!target || !IsWindow(target))
+        std::shared_ptr<std::atomic<bool>> alive = alive_;
+        shield_.updateLists([alive](bool ok, const std::string& summary) {
+            if (!alive || !alive->load())
                 return;
             auto* copy = new std::string(summary);
-            if (!PostMessageW(target, kMsgFilterDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(copy)))
+            if (!pushSdlUserEvent(kSdlEventFilterDone, copy, ok ? reinterpret_cast<void*>(1) : nullptr))
                 delete copy;
         });
     }
@@ -3177,7 +3395,8 @@ private:
             return;
         Tab* tab = activeTab();
         if (!tab) {
-            SetWindowTextW(hwnd_, L"GWB");
+            if (sdlWindow_)
+                SDL_SetWindowTitle(sdlWindow_, "GWB");
             return;
         }
         if (focus_ != Focus::Address && focus_ != Focus::Search && editMode_ != EditMode::Address && editMode_ != EditMode::Search)
@@ -3188,23 +3407,41 @@ private:
         if (tab->privateMode)
             title = "Private " + std::string(u8"\u2014") + " " + title;
         std::string windowTitle = title == "GWB" ? title : title + " " + std::string(u8"\u2014") + " GWB";
-        SetWindowTextW(hwnd_, widen(windowTitle).c_str());
+        if (sdlWindow_)
+            SDL_SetWindowTitle(sdlWindow_, windowTitle.c_str());
         layout();
         invalidate();
     }
 
     void invalidate()
     {
-        if (hwnd_)
-            InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!sdlWindow_)
+            return;
+        dirty_ = true;
+        dirtyRect_ = Rect { 0, 0, width_, height_ };
     }
 
     void invalidateRect(const Rect& r)
     {
-        if (!hwnd_ || !r.valid())
+        if (!sdlWindow_ || !r.valid())
             return;
-        RECT rc = { r.x, r.y, r.x + r.w, r.y + r.h };
-        InvalidateRect(hwnd_, &rc, FALSE);
+        int left = std::max(0, r.x);
+        int top = std::max(0, r.y);
+        int right = std::min(width_, r.x + r.w);
+        int bottom = std::min(height_, r.y + r.h);
+        if (right <= left || bottom <= top)
+            return;
+        Rect clipped { left, top, right - left, bottom - top };
+        if (!dirty_) {
+            dirty_ = true;
+            dirtyRect_ = clipped;
+            return;
+        }
+        int unitedLeft = std::min(dirtyRect_.x, clipped.x);
+        int unitedTop = std::min(dirtyRect_.y, clipped.y);
+        int unitedRight = std::max(dirtyRect_.x + dirtyRect_.w, clipped.x + clipped.w);
+        int unitedBottom = std::max(dirtyRect_.y + dirtyRect_.h, clipped.y + clipped.h);
+        dirtyRect_ = Rect { unitedLeft, unitedTop, unitedRight - unitedLeft, unitedBottom - unitedTop };
     }
 
     void clearBannerNow()
@@ -3219,8 +3456,7 @@ private:
 
     void hideBanner()
     {
-        if (hwnd_)
-            KillTimer(hwnd_, kTimerBanner);
+        killUiTimer(kTimerBanner);
         clearBannerNow();
     }
 
@@ -3232,11 +3468,9 @@ private:
         bannerError_ = error;
         layout();
         invalidate();
-        if (hwnd_) {
-            KillTimer(hwnd_, kTimerBanner);
-            if (autoHideMs > 0)
-                SetTimer(hwnd_, kTimerBanner, static_cast<UINT>(autoHideMs), nullptr);
-        }
+        killUiTimer(kTimerBanner);
+        if (autoHideMs > 0)
+            setUiTimer(kTimerBanner, static_cast<Uint32>(autoHideMs));
     }
 
     // ---- session ---------------------------------------------------------------------------------
@@ -3322,8 +3556,7 @@ private:
             return;
         }
         prepareForExit();
-        if (hwnd_)
-            DestroyWindow(hwnd_);
+        destroyWindow();
     }
 
     void prepareForExit()
@@ -3333,16 +3566,14 @@ private:
         saveSession();
         closing_ = true;
         if (alive_)
-            *alive_ = false;
+            alive_->store(false);
         if (shield_.settings.clearOnExit)
             history_.clear();
         history_.save();
         shield_.saveSettings();
-        if (hwnd_) {
-            KillTimer(hwnd_, kTimerBanner);
-            KillTimer(hwnd_, kTimerCrash);
-            KillTimer(hwnd_, kTimerSleep);
-        }
+        killUiTimer(kTimerBanner);
+        killUiTimer(kTimerCrash);
+        killUiTimer(kTimerSleep);
         hideEdit();
         tabs_.clear();
         activeIndex_ = -1;
@@ -3588,14 +3819,18 @@ private:
             return true;
         }
         if (spec == "F11") {
-            if (hwnd_)
-                ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+            if (sdlWindow_) {
+                if (SDL_GetWindowFlags(sdlWindow_) & SDL_WINDOW_MAXIMIZED)
+                    SDL_RestoreWindow(sdlWindow_);
+                else
+                    SDL_MaximizeWindow(sdlWindow_);
+            }
             return true;
         }
         return false;
     }
 
-    bool handleParentKey(WPARAM vk)
+    bool handleParentKey(WPARAM vk, bool sdlModifiers = false, SDL_Keymod sdlMods = SDL_KMOD_NONE)
     {
         if (overlay_ == Overlay::Dialog) {
             if (editMode_ == EditMode::DialogPrompt) {
@@ -3688,10 +3923,12 @@ private:
         }
         if (focus_ == Focus::Address || focus_ == Focus::Search || focus_ == Focus::Find || focus_ == Focus::TabSearch || focus_ == Focus::HistorySearch)
             return false;
-        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        bool meta = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+        // SDL sends the modifier state sampled at key-down time; GetKeyState can be stale
+        // because the Windows message pump dispatches later messages before the SDL event runs.
+        bool ctrl = sdlModifiers ? (sdlMods & SDL_KMOD_CTRL) != 0 : (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool alt = sdlModifiers ? (sdlMods & SDL_KMOD_ALT) != 0 : (GetKeyState(VK_MENU) & 0x8000) != 0;
+        bool shift = sdlModifiers ? (sdlMods & SDL_KMOD_SHIFT) != 0 : (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        bool meta = sdlModifiers ? (sdlMods & SDL_KMOD_GUI) != 0 : ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
         std::string token = keyTokenFromVirtualKey(vk);
         if (token.empty())
             return false;
@@ -4277,68 +4514,75 @@ private:
         g.Restore(state);
     }
 
-    void ensureBackBuffer(HDC reference)
+    void releaseCanvas()
     {
-        if (backDc_ && backBitmap_ && backW_ == width_ && backH_ == height_)
-            return;
-        releaseBackBuffer();
-        backDc_ = CreateCompatibleDC(reference);
-        if (!backDc_)
-            return;
-        backBitmap_ = CreateCompatibleBitmap(reference, std::max(1, width_), std::max(1, height_));
-        if (!backBitmap_) {
-            DeleteDC(backDc_);
-            backDc_ = nullptr;
-            return;
+        if (canvas_) {
+            SDL_DestroyTexture(canvas_);
+            canvas_ = nullptr;
         }
-        backOld_ = SelectObject(backDc_, backBitmap_);
-        backW_ = width_;
-        backH_ = height_;
+        canvasW_ = 0;
+        canvasH_ = 0;
     }
 
-    void releaseBackBuffer()
+    void ensureCanvas()
     {
-        if (backDc_ && backOld_)
-            SelectObject(backDc_, backOld_);
-        if (backBitmap_)
-            DeleteObject(backBitmap_);
-        if (backDc_)
-            DeleteDC(backDc_);
-        backDc_ = nullptr;
-        backBitmap_ = nullptr;
-        backOld_ = nullptr;
-        backW_ = 0;
-        backH_ = 0;
+        if (!renderer_)
+            return;
+        if (canvas_ && canvasW_ == width_ && canvasH_ == height_)
+            return;
+        releaseCanvas();
+        int canvasW = std::max(1, width_);
+        int canvasH = std::max(1, height_);
+        canvas_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, canvasW, canvasH);
+        if (canvas_) {
+            SDL_SetTextureBlendMode(canvas_, SDL_BLENDMODE_NONE);
+            canvasW_ = canvasW;
+            canvasH_ = canvasH;
+            dirty_ = true;
+            dirtyRect_ = Rect { 0, 0, width_, height_ };
+        }
     }
 
     void paint()
     {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd_, &ps);
-        if (hdc && width_ > 0 && height_ > 0) {
-            int left = std::max(0, static_cast<int>(ps.rcPaint.left));
-            int top = std::max(0, static_cast<int>(ps.rcPaint.top));
-            int right = std::min(width_, static_cast<int>(ps.rcPaint.right));
-            int bottom = std::min(height_, static_cast<int>(ps.rcPaint.bottom));
-            ensureBackBuffer(hdc);
-            if (backDc_ && backBitmap_ && right > left && bottom > top) {
-                {
-                    Gdiplus::Graphics g(backDc_);
-                    // Low-end machines skip shape anti-aliasing; the back buffer is reused.
-                    g.SetSmoothingMode(lowEnd_ ? Gdiplus::SmoothingModeNone : Gdiplus::SmoothingModeAntiAlias);
-                    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-                    // Draw only the invalidated region: progress updates repaint a 3 px strip.
-                    Gdiplus::GraphicsState state = g.Save();
-                    g.SetClip(Gdiplus::Rect(left, top, right - left, bottom - top));
-                    drawChromeBase(g);
-                    if (overlay_ != Overlay::NoOverlay)
-                        drawOverlay(g);
-                    g.Restore(state);
-                }
-                BitBlt(hdc, left, top, right - left, bottom - top, backDc_, left, top, SRCCOPY);
-            }
+        if (!renderer_ || !sdlWindow_ || width_ <= 0 || height_ <= 0)
+            return;
+        if (!dirty_)
+            return;
+        ensureCanvas();
+        if (!canvas_) {
+            dirty_ = false;
+            return;
         }
-        EndPaint(hwnd_, &ps);
+        int left = std::max(0, dirtyRect_.x);
+        int top = std::max(0, dirtyRect_.y);
+        int right = std::min(width_, dirtyRect_.x + dirtyRect_.w);
+        int bottom = std::min(height_, dirtyRect_.y + dirtyRect_.h);
+        dirty_ = false;
+        dirtyRect_ = Rect {};
+        if (right <= left || bottom <= top)
+            return;
+        if (!SDL_SetRenderTarget(renderer_, canvas_))
+            return;
+        {
+            Gdiplus::Graphics g(renderer_);
+            // Low-end machines skip shape anti-aliasing; the canvas texture is reused.
+            g.SetSmoothingMode(lowEnd_ ? Gdiplus::SmoothingModeNone : Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            // Draw only the invalidated region: progress updates repaint a 3 px strip.
+            Gdiplus::GraphicsState state = g.Save();
+            g.SetClip(Gdiplus::Rect(left, top, right - left, bottom - top));
+            drawChromeBase(g);
+            if (overlay_ != Overlay::NoOverlay)
+                drawOverlay(g);
+            g.Restore(state);
+        }
+        SDL_SetRenderTarget(renderer_, nullptr);
+        SDL_SetRenderClipRect(renderer_, nullptr);
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+        SDL_RenderClear(renderer_);
+        SDL_RenderTexture(renderer_, canvas_, nullptr, nullptr);
+        SDL_RenderPresent(renderer_);
     }
 
     void drawChromeBase(Gdiplus::Graphics& g)
@@ -4937,7 +5181,7 @@ private:
     HistoryStore history_;
     BookmarkStore bookmarks_;
     DownloadStore downloads_;
-    std::shared_ptr<bool> alive_;
+    std::shared_ptr<std::atomic<bool>> alive_;
 
     HWND hwnd_ = nullptr;
     HWND edit_ = nullptr;
@@ -4952,11 +5196,21 @@ private:
     HANDLE lowMemory_ = nullptr;
     int lastBoundsTabId_ = 0;
     Rect lastBoundsRect_;
-    HDC backDc_ = nullptr;
-    HBITMAP backBitmap_ = nullptr;
-    HGDIOBJ backOld_ = nullptr;
-    int backW_ = 0;
-    int backH_ = 0;
+    SDL_Window* sdlWindow_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+    SDL_Texture* canvas_ = nullptr;
+    int canvasW_ = 0;
+    int canvasH_ = 0;
+    SDL_WindowID windowId_ = 0;
+    bool dirty_ = false;
+    Rect dirtyRect_;
+    bool quit_ = false;
+    struct UiTimerSlot {
+        SDL_TimerID id = 0;
+        unsigned long long generation = 0;
+        bool active = false;
+    };
+    UiTimerSlot timers_[kTimerCount];
 
     Rect tabBarR_;
     Rect toolbarR_;
@@ -5048,7 +5302,6 @@ private:
     bool findCase_ = false;
     std::string findStatus_;
     int hoverKey_ = HoverNone;
-    bool mouseTracking_ = false;
     Overlay overlay_ = Overlay::NoOverlay;
     DialogState dialog_;
     Focus focus_ = Focus::Web;
@@ -5063,7 +5316,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     // Apply the tuning defaults before the window (and its web process) is created; values
     // already present in the environment are kept.
     browser::util::applyJscTuningEnv();
-    SetProcessDPIAware();
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "system");
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::string message = std::string("Could not start SDL3: ") + SDL_GetError();
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GWB", message.c_str(), nullptr);
+        CoUninitialize();
+        return 1;
+    }
     {
         HDC screen = GetDC(nullptr);
         if (screen) {
@@ -5073,14 +5333,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             ReleaseDC(nullptr, screen);
         }
         g_scale = std::max(1.0, std::min(3.0, g_scale));
-    }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    Gdiplus::GdiplusStartupInput gdiplusInput;
-    ULONG_PTR gdiplusToken = 0;
-    if (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusInput, nullptr) != Gdiplus::Ok) {
-        MessageBoxW(nullptr, L"Could not start GDI+.", L"GWB", MB_ICONERROR);
-        CoUninitialize();
-        return 1;
     }
 
     std::string initialUrl;
@@ -5101,24 +5353,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         try {
             BrowserWindow window;
             if (!window.create(initialUrl)) {
-                MessageBoxW(nullptr, L"Could not create the browser window.", L"GWB", MB_ICONERROR);
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GWB", "Could not create the browser window.", nullptr);
                 exitCode = 1;
             } else {
                 window.show();
-                MSG msg;
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                exitCode = static_cast<int>(msg.wParam);
+                exitCode = window.run();
             }
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "gwb: %s\n", exception.what());
-            MessageBoxW(nullptr, widen(std::string("gwb: ") + exception.what()).c_str(), L"GWB", MB_ICONERROR);
+            std::string message = std::string("gwb: ") + exception.what();
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GWB", message.c_str(), nullptr);
             exitCode = 1;
         }
     }
-    Gdiplus::GdiplusShutdown(gdiplusToken);
+    SDL_Quit();
     CoUninitialize();
     return exitCode;
 }
