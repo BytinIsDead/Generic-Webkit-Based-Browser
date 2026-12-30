@@ -117,10 +117,14 @@ public:
     void clear();
     bool empty() const { return rules_.empty(); }
     std::size_t ruleCount() const { return rules_.size(); }
-    // Compact JSON with the rules that apply to host (exceptions, scriptlets, cosmetic
-    // rules, content switches). Generic rules have "g":1; the page script applies them
-    // unless $generichide is active. Returns "{}" when no in-page rule applies (for example
-    // only cosmetic exceptions or hide controls), so no document-start script is injected.
+    // Compact JSON with the work that applies to host after host matching, cosmetic
+    // exceptions and hide controls ($elemhide/$generichide/$specifichide) are resolved here.
+    // Hiding CSS is prebuilt as "cssS"/"cssG" selector-list strings so the page script never
+    // iterates every selector. Hosts that only need CSS get a "lite":1 payload, emitted as the
+    // first JSON member so blockerStartJs can dispatch on it without parsing the CSS text; it is
+    // handled by the small resources/js/blocker-lite.js bootstrap, not the full blocker engine.
+    // Returns "{}" when nothing is left for the page (for example only exceptions or hide
+    // controls), so no document-start script is injected.
     std::string rulesJsonForHost(const std::string& host) const;
     // True when host matches a domain pattern: plain domains match the domain and its
     // subdomains; a leading "*." is accepted; "*" labels (for example "example.*") match

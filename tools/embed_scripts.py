@@ -22,6 +22,7 @@ FILES = [
     ("autofillJs", "autofill.js", "// Form AutoFill helpers."),
     ("faviconJs", "favicon.js", "// Favicon discovery."),
     ("blockerJs", "blocker.js", "// Extended content-blocker engine (procedural filters, scriptlets)."),
+    ("blockerLiteJs", "blocker-lite.js", "// Lightweight content-blocker bootstrap for CSS-only hosts."),
 ]
 
 # Well below the MSVC 16,380-byte limit for a single string literal.

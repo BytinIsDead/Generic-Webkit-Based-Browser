@@ -1902,6 +1902,169 @@ bool ExtendedBlocker::loadJson(const std::string& json)
     return true;
 }
 
+
+namespace {
+
+bool isCssIdentStart(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool isCssIdentChar(unsigned char c)
+{
+    return isCssIdentStart(c) || (c >= '0' && c <= '9') || c == '-';
+}
+
+bool parseCssIdent(const std::string& text, std::size_t& pos)
+{
+    if (pos >= text.size() || !isCssIdentStart(static_cast<unsigned char>(text[pos])))
+        return false;
+    ++pos;
+    while (pos < text.size() && isCssIdentChar(static_cast<unsigned char>(text[pos])))
+        ++pos;
+    return true;
+}
+
+// True for a plain CSS selector made of type/universal selectors, classes, ids and attribute
+// selectors joined by combinators. Pseudo-classes, escapes, selector lists, namespaces and
+// malformed selectors return false so they are emitted as one rule each and cannot drop a
+// neighboring selector from a batch.
+bool isPlainBatchableSelector(const std::string& selector)
+{
+    const std::size_t n = selector.size();
+    std::size_t pos = 0;
+    if (n == 0)
+        return false;
+    auto skipSpaces = [&]() {
+        while (pos < n && selector[pos] == ' ')
+            ++pos;
+    };
+    auto parseCompound = [&]() -> bool {
+        bool consumed = false;
+        if (pos < n && selector[pos] == '*') {
+            ++pos;
+            consumed = true;
+        } else if (pos < n && isCssIdentStart(static_cast<unsigned char>(selector[pos]))) {
+            parseCssIdent(selector, pos);
+            consumed = true;
+        }
+        while (pos < n) {
+            char c = selector[pos];
+            if (c == '.' || c == '#') {
+                ++pos;
+                if (!parseCssIdent(selector, pos))
+                    return false;
+                consumed = true;
+            } else if (c == '[') {
+                ++pos;
+                skipSpaces();
+                if (!parseCssIdent(selector, pos))
+                    return false;
+                skipSpaces();
+                if (pos < n && selector[pos] == ']') {
+                    ++pos;
+                    consumed = true;
+                    continue;
+                }
+                if (pos >= n)
+                    return false;
+                char op = selector[pos];
+                if (op == '=') {
+                    ++pos;
+                } else if (op == '~' || op == '|' || op == '^' || op == '$' || op == '*') {
+                    if (pos + 1 >= n || selector[pos + 1] != '=')
+                        return false;
+                    pos += 2;
+                } else {
+                    return false;
+                }
+                skipSpaces();
+                if (pos >= n)
+                    return false;
+                if (selector[pos] == '"' || selector[pos] == '\'') {
+                    char quote = selector[pos++];
+                    std::size_t valueStart = pos;
+                    while (pos < n && selector[pos] != quote) {
+                        unsigned char vc = static_cast<unsigned char>(selector[pos]);
+                        if (vc < 0x20 || vc >= 0x7f || vc == '\\')
+                            return false;
+                        ++pos;
+                    }
+                    if (pos >= n || pos == valueStart)
+                        return false;
+                    ++pos;
+                } else if (!parseCssIdent(selector, pos)) {
+                    return false;
+                }
+                skipSpaces();
+                if (pos >= n || selector[pos] != ']')
+                    return false;
+                ++pos;
+                consumed = true;
+            } else {
+                break;
+            }
+        }
+        return consumed;
+    };
+
+    if (!parseCompound())
+        return false;
+    for (;;) {
+        std::size_t beforeSpace = pos;
+        skipSpaces();
+        if (pos >= n)
+            return true;
+        char c = selector[pos];
+        if (c == '>' || c == '+' || c == '~') {
+            ++pos;
+            skipSpaces();
+        } else if (pos == beforeSpace) {
+            return false;
+        }
+        if (!parseCompound())
+            return false;
+    }
+}
+
+std::string buildHidingCssText(const std::vector<std::string>& selectors)
+{
+    static constexpr const char* kDeclaration = "{display:none!important}";
+    constexpr std::size_t kBatchLimit = 32;
+    std::string out;
+    std::string batch;
+    std::size_t batchCount = 0;
+    auto flush = [&]() {
+        if (!batchCount)
+            return;
+        out += batch;
+        out += kDeclaration;
+        out.push_back('\n');
+        batch.clear();
+        batchCount = 0;
+    };
+    for (const std::string& selector : selectors) {
+        if (isPlainBatchableSelector(selector)) {
+            if (batchCount)
+                batch.push_back(',');
+            batch += selector;
+            if (++batchCount >= kBatchLimit)
+                flush();
+        } else {
+            flush();
+            out += selector;
+            out += kDeclaration;
+            out.push_back('\n');
+        }
+    }
+    flush();
+    if (!out.empty() && out.back() == '\n')
+        out.pop_back();
+    return out;
+}
+
+} // namespace
+
 std::string ExtendedBlocker::rulesJsonForHost(const std::string& host) const
 {
     std::string normalizedHost = util::toLower(util::trim(host));
@@ -1944,89 +2107,145 @@ std::string ExtendedBlocker::rulesJsonForHost(const std::string& host) const
             break;
         }
     }
-    if (disabled) {
-        Json out = Json::object();
-        out["disabled"] = true;
-        return out.dump(-1);
+    if (disabled)
+        return "{\"disabled\":true}";
+
+    // Resolve hide controls and exceptions for this host here, so the document-start script
+    // only receives rules it must run. In particular the page script no longer loops over
+    // every generic selector, hides excepted selectors or parses exception arrays.
+    struct ActiveRule {
+        const Rule* rule = nullptr;
+        bool generic = false;
+    };
+    std::vector<ActiveRule> active;
+    bool elemhide = false;
+    bool generichide = false;
+    bool specifichide = false;
+    for (const Rule& rule : rules_) {
+        if (rule.type == "document")
+            continue;
+        bool generic = false;
+        if (!applies(rule, generic))
+            continue;
+        if (rule.type == "elemhide") {
+            elemhide = true;
+            continue;
+        }
+        if (rule.type == "generichide") {
+            generichide = true;
+            continue;
+        }
+        if (rule.type == "specifichide") {
+            specifichide = true;
+            continue;
+        }
+        active.push_back({ &rule, generic });
     }
 
-    Json css = Json::array();
+    auto stripCaret = [](const std::string& text) {
+        return !text.empty() && text.front() == '^' ? text.substr(1) : text;
+    };
+    std::unordered_set<std::string> exceptionSet;
+    std::unordered_set<std::string> scriptletExceptionSet;
+    for (const ActiveRule& entry : active) {
+        const Rule& rule = *entry.rule;
+        if (rule.type == "cosmeticException") {
+            if (!rule.selector.empty()) {
+                exceptionSet.insert(rule.selector);
+                exceptionSet.insert(stripCaret(rule.selector));
+            }
+        } else if (rule.type == "scriptletException") {
+            if (!rule.scriptlet.empty())
+                scriptletExceptionSet.insert(scriptletKey(rule.scriptlet, rule.args));
+        }
+    }
+    auto selectorExcepted = [&exceptionSet, &stripCaret](const Rule& rule) {
+        if (exceptionSet.empty())
+            return false;
+        return exceptionSet.count(rule.selector) > 0 || exceptionSet.count(rule.raw) > 0
+            || exceptionSet.count(stripCaret(rule.selector)) > 0 || exceptionSet.count(stripCaret(rule.raw)) > 0;
+    };
+    auto canHide = [&](bool generic) {
+        if (elemhide)
+            return false;
+        return generic ? !generichide : !specifichide;
+    };
+    auto shouldHide = [&](const ActiveRule& entry, const Rule& rule) {
+        return !rule.selector.empty() && canHide(entry.generic) && !selectorExcepted(rule);
+    };
+
+    std::vector<std::string> specificCss;
+    std::vector<std::string> genericCss;
+    std::unordered_set<std::string> seenSpecific;
+    std::unordered_set<std::string> seenGeneric;
     Json procedural = Json::array();
     Json style = Json::array();
     Json html = Json::array();
     Json scriptlets = Json::array();
-    Json cosmeticExceptions = Json::array();
-    Json scriptletExceptions = Json::array();
-    bool elemhide = false;
-    bool generichide = false;
-    bool specifichide = false;
+    std::unordered_set<std::string> emittedScriptlets;
 
-    auto addSelector = [](Json& array, const Rule& rule, bool generic, bool withRaw) {
-        Json node = Json::object();
-        node["s"] = rule.selector;
-        if (withRaw && rule.raw != rule.selector)
-            node["r"] = rule.raw;
-        if (generic)
-            node["g"] = 1;
-        array.push(std::move(node));
-    };
-    auto addScriptlet = [](Json& array, const Rule& rule) {
-        Json node = Json::object();
-        node["n"] = rule.scriptlet;
-        if (!rule.args.empty()) {
-            Json args = Json::array();
-            for (const auto& arg : rule.args)
-                args.push(arg);
-            node["a"] = std::move(args);
-        }
-        array.push(std::move(node));
-    };
-
-    for (const Rule& rule : rules_) {
-        bool generic = false;
-        if (!applies(rule, generic))
-            continue;
+    for (const ActiveRule& entry : active) {
+        const Rule& rule = *entry.rule;
         if (rule.type == "css") {
-            addSelector(css, rule, generic, true);
+            if (!shouldHide(entry, rule))
+                continue;
+            std::unordered_set<std::string>& seen = entry.generic ? seenGeneric : seenSpecific;
+            if (seen.insert(rule.selector).second)
+                (entry.generic ? genericCss : specificCss).push_back(rule.selector);
         } else if (rule.type == "procedural") {
-            addSelector(procedural, rule, generic, true);
+            if (!shouldHide(entry, rule))
+                continue;
+            Json node = Json::object();
+            node["s"] = rule.selector;
+            procedural.push(std::move(node));
         } else if (rule.type == "style") {
+            if (!shouldHide(entry, rule))
+                continue;
             Json node = Json::object();
             node["s"] = rule.selector;
             node["c"] = rule.css;
-            if (!rule.raw.empty() && rule.raw != rule.selector)
-                node["r"] = rule.raw;
-            if (generic)
-                node["g"] = 1;
             style.push(std::move(node));
         } else if (rule.type == "html") {
-            addSelector(html, rule, generic, true);
-        } else if (rule.type == "scriptlet") {
-            addScriptlet(scriptlets, rule);
-        } else if (rule.type == "cosmeticException") {
+            if (!shouldHide(entry, rule))
+                continue;
             Json node = Json::object();
             node["s"] = rule.selector;
-            cosmeticExceptions.push(std::move(node));
-        } else if (rule.type == "scriptletException") {
-            addScriptlet(scriptletExceptions, rule);
-        } else if (rule.type == "elemhide") {
-            elemhide = true;
-        } else if (rule.type == "generichide") {
-            generichide = true;
-        } else if (rule.type == "specifichide") {
-            specifichide = true;
+            html.push(std::move(node));
+        } else if (rule.type == "scriptlet") {
+            if (rule.scriptlet.empty())
+                continue;
+            std::string key = scriptletKey(rule.scriptlet, rule.args);
+            if (scriptletExceptionSet.count(key) > 0 || !emittedScriptlets.insert(key).second)
+                continue;
+            Json node = Json::object();
+            node["n"] = rule.scriptlet;
+            if (!rule.args.empty()) {
+                Json args = Json::array();
+                for (const auto& arg : rule.args)
+                    args.push(arg);
+                node["a"] = std::move(args);
+            }
+            scriptlets.push(std::move(node));
         }
     }
 
-    // The in-page script only acts on these rules. A host that has only cosmetic exceptions,
-    // scriptlet exceptions or hide controls gets "{}" and no document-start script.
-    if (css.size() == 0 && procedural.size() == 0 && style.size() == 0 && html.size() == 0
-        && scriptlets.size() == 0 && !elemhide)
+    std::string specificCssText = buildHidingCssText(specificCss);
+    std::string genericCssText = buildHidingCssText(genericCss);
+    bool hasCss = !specificCssText.empty() || !genericCssText.empty();
+    bool hasOther = procedural.size() > 0 || style.size() > 0 || html.size() > 0 || scriptlets.size() > 0;
+    // Nothing left for the page: only exceptions, hide controls or document rules applied.
+    if (!hasCss && !hasOther)
         return "{}";
 
     Json out = Json::object();
-    if (css.size() > 0)
-        out["css"] = std::move(css);
+    // "lite" tells blockerStartJs to inject the small CSS-only bootstrap: no other rule type
+    // needs the full blocker engine on this host.
+    if (!hasOther)
+        out["lite"] = 1;
+    if (!specificCssText.empty())
+        out["cssS"] = std::move(specificCssText);
+    if (!genericCssText.empty())
+        out["cssG"] = std::move(genericCssText);
     if (procedural.size() > 0)
         out["procedural"] = std::move(procedural);
     if (style.size() > 0)
@@ -2035,16 +2254,6 @@ std::string ExtendedBlocker::rulesJsonForHost(const std::string& host) const
         out["html"] = std::move(html);
     if (scriptlets.size() > 0)
         out["scriptlets"] = std::move(scriptlets);
-    if (cosmeticExceptions.size() > 0)
-        out["cosmeticExceptions"] = std::move(cosmeticExceptions);
-    if (scriptletExceptions.size() > 0)
-        out["scriptletExceptions"] = std::move(scriptletExceptions);
-    if (elemhide)
-        out["elemhide"] = true;
-    if (generichide)
-        out["generichide"] = true;
-    if (specifichide)
-        out["specifichide"] = true;
     return out.dump(-1);
 }
 

@@ -1561,11 +1561,15 @@ static void testAdblock()
     ExtendedBlocker blocker;
     CHECK(blocker.loadJson(full.extendedJson));
     CHECK_EQ(blocker.ruleCount(), std::size_t(3));
-    CHECK_EQ(blocker.rulesJsonForHost("example.com").find(".ad-banner") != std::string::npos, true);
-    CHECK_EQ(blocker.rulesJsonForHost("example.com").find("cosmeticException") != std::string::npos, true);
-    std::string procedural = blocker.rulesJsonForHost("example.com");
-    CHECK(procedural.find("procedural") != std::string::npos);
-    CHECK(procedural.find("div:has-text(Ad)") != std::string::npos);
+    // Cosmetic exceptions and hide controls are resolved before the page script is built:
+    // the excepted selector is not sent to the page, and no exception array is needed.
+    std::string exampleRules = blocker.rulesJsonForHost("example.com");
+    CHECK(exampleRules.find(".ad-banner") == std::string::npos);
+    CHECK(exampleRules.find("cosmeticException") == std::string::npos);
+    CHECK(exampleRules.find("\"lite\":1") == std::string::npos);
+    CHECK(exampleRules.find("procedural") != std::string::npos);
+    CHECK(exampleRules.find("div:has-text(Ad)") != std::string::npos);
+    CHECK(page_scripts::blockerStartJs(exampleRules).find("json-prune") != std::string::npos);
     CHECK(blocker.rulesJsonForHost("other.test") == "{}");
     CHECK_EQ(ExtendedBlocker::canonicalScriptlet("nostif"), std::string("prevent-setTimeout"));
     CHECK_EQ(ExtendedBlocker::canonicalScriptlet("ubo-set.js"), std::string("set-constant"));
@@ -1619,10 +1623,112 @@ static void testAdblock()
     CHECK(siteRules.find("div:has-text(Ad)") != std::string::npos);
     CHECK(siteRules.find("script:has-text(ad)") != std::string::npos);
     CHECK(siteRules.find("display:none") != std::string::npos);
-    CHECK(advBlocker.rulesJsonForHost("clean.test").find("\"elemhide\":true") != std::string::npos);
+    // $elemhide removes all cosmetic rules for the host, so no script is needed there.
+    CHECK_EQ(advBlocker.rulesJsonForHost("clean.test"), std::string("{}"));
     CHECK(advBlocker.rulesJsonForHost("allow.test").find("\"disabled\":true") != std::string::npos);
     CHECK(advBlocker.rulesJsonForHost("quiet.test").find(".promo") == std::string::npos);
     CHECK(advBlocker.rulesJsonForHost("site.test").find(".promo") == std::string::npos);
+    CHECK(siteRules.find("\"s\":\".ad\"") == std::string::npos); // excepted #@#.ad is dropped
+    CHECK(siteRules.find("cosmeticException") == std::string::npos);
+    CHECK(siteRules.find("\"lite\":1") == std::string::npos); // scriptlets/style/procedural keep the full engine
+
+    // Hosts whose in-page work is only CSS get a compact lite payload: plain selectors are
+    // grouped, exceptions/hide controls are resolved in C++, and blockerStartJs injects the
+    // small blocker-lite bootstrap instead of the full engine.
+    AdblockCompiler liteCompiler;
+    liteCompiler.addFilterList(
+        "~quiet.*##.promo-banner\n"
+        "~quiet.*##.sponsor-box\n"
+        "~quiet.*##.ad:not(.allowed)\n"
+        "~quiet.*##.gone\n"
+        "~quiet.*#@#.gone\n"
+        "@@||hidden.test^$generichide\n"
+        "@@||hidden2.test^$elemhide\n");
+    AdblockCompileResult liteResult;
+    liteCompiler.compile(liteResult);
+    CHECK(liteResult.ok);
+    ExtendedBlocker liteBlocker;
+    CHECK(liteBlocker.loadJson(liteResult.extendedJson));
+    std::string liteJson = liteBlocker.rulesJsonForHost("example.test");
+    CHECK(liteJson.rfind("{\"lite\":1,", 0) == 0);
+    CHECK(liteJson.find(".promo-banner,.sponsor-box{display:none!important}") != std::string::npos);
+    CHECK(liteJson.find(".ad:not(.allowed){display:none!important}") != std::string::npos);
+    CHECK(liteJson.find(".gone") == std::string::npos);
+    CHECK(liteJson.find("cosmeticException") == std::string::npos);
+    std::string liteScript = page_scripts::blockerStartJs(liteJson);
+    CHECK(liteScript.find("var __gwbRules=") == 0);
+    CHECK(liteScript.find("data-gwb-blocker") != std::string::npos);
+    CHECK(liteScript.find("prevent-setTimeout") == std::string::npos); // full blocker engine not loaded
+    CHECK(liteScript.find("json-prune") == std::string::npos);
+    CHECK_EQ(liteBlocker.rulesJsonForHost("hidden.test"), std::string("{}")); // $generichide removes all generic CSS
+    CHECK_EQ(liteBlocker.rulesJsonForHost("hidden2.test"), std::string("{}")); // $elemhide removes all cosmetic CSS
+    CHECK_EQ(liteBlocker.rulesJsonForHost("quiet.test"), std::string("{}"));
+
+    // Selector batching groups only plain attribute/class/id/tag selectors. Malformed or
+    // escaped selectors stay on their own rule so they cannot invalidate neighbors.
+    AdblockCompiler batchCompiler;
+    batchCompiler.addFilterList(
+        "~quiet.*##[href^=\"https://ex.com/\"]\n"
+        "~quiet.*##.ok5\n"
+        "~quiet.*##.ok1\n"
+        "~quiet.*##>div\n"
+        "~quiet.*##a[title=\"a\\\"]\n"
+        "~quiet.*##.ok2\n"
+        "~quiet.*##[]\n"
+        "~quiet.*##.ok3:not(.allowed)\n"
+        "~quiet.*##.ok4\n");
+    AdblockCompileResult batchResult;
+    batchCompiler.compile(batchResult);
+    CHECK(batchResult.ok);
+    ExtendedBlocker batchBlocker;
+    CHECK(batchBlocker.loadJson(batchResult.extendedJson));
+    std::string batchJson = batchBlocker.rulesJsonForHost("example.test");
+    CHECK(batchJson.rfind("{\"lite\":1,", 0) == 0);
+    CHECK(batchJson.find("[href^=\\\"https://ex.com/\\\"],.ok5,.ok1{display:none!important}") != std::string::npos);
+    CHECK(batchJson.find(".ok1{display:none!important}") != std::string::npos);
+    CHECK(batchJson.find(">div{display:none!important}") != std::string::npos);
+    CHECK(batchJson.find(".ok2{display:none!important}") != std::string::npos);
+    CHECK(batchJson.find(".ok4{display:none!important}") != std::string::npos);
+    CHECK(batchJson.find(".ok1,.ok2") == std::string::npos);
+    CHECK(batchJson.find(".ok2,.ok4") == std::string::npos);
+    CHECK(batchJson.find("a[title=") != std::string::npos);
+
+    // $specifichide drops specific CSS but keeps generic CSS; cosmetic exceptions apply to
+    // procedural rules; scriptlet exceptions and duplicate scriptlets are resolved in C++.
+    AdblockCompiler hostCompiler;
+    hostCompiler.addFilterList(
+        "~quiet.*##.generic-box\n"
+        "spec.example,~sub.spec.example##.specific-box\n"
+        "spec2.example,~sub.spec2.example##.specific-only\n"
+        "@@||spec.example^$specifichide\n"
+        "proc.example#?#div:has-text(Ad)\n"
+        "proc.example#@#div:has-text(Ad)\n"
+        "proc.example#?#span:has-text(Ad)\n"
+        "js.example##+js(set-constant, a, true)\n"
+        "js.example##+js(set-constant, a, true)\n"
+        "js.example##+js(set-constant, b, true)\n"
+        "js.example#@#+js(set-constant, b, true)\n");
+    AdblockCompileResult hostResult;
+    hostCompiler.compile(hostResult);
+    CHECK(hostResult.ok);
+    ExtendedBlocker hostBlocker;
+    CHECK(hostBlocker.loadJson(hostResult.extendedJson));
+    std::string specRules = hostBlocker.rulesJsonForHost("spec.example");
+    CHECK(specRules.find(".generic-box") != std::string::npos);
+    CHECK(specRules.find(".specific-box") == std::string::npos);
+    CHECK(specRules.rfind("{\"lite\":1,", 0) == 0);
+    std::string spec2Rules = hostBlocker.rulesJsonForHost("spec2.example");
+    CHECK(spec2Rules.find(".generic-box") != std::string::npos);
+    CHECK(spec2Rules.find(".specific-only") != std::string::npos);
+    std::string procRules = hostBlocker.rulesJsonForHost("proc.example");
+    CHECK(procRules.find("div:has-text(Ad)") == std::string::npos);
+    CHECK(procRules.find("span:has-text(Ad)") != std::string::npos);
+    CHECK(procRules.find("\"lite\":1") == std::string::npos);
+    std::string jsRules = hostBlocker.rulesJsonForHost("js.example");
+    CHECK(jsRules.find("\"lite\":1") == std::string::npos);
+    CHECK_EQ(jsRules.find("\"n\":\"set-constant\""), jsRules.rfind("\"n\":\"set-constant\""));
+    CHECK(jsRules.find("\"a\":[\"a\",\"true\"]") != std::string::npos);
+    CHECK(jsRules.find("\"a\":[\"b\",\"true\"]") == std::string::npos);
 
     // $important blocks are placed after exceptions so WebKit lets them win; tabs separate hosts fields.
     AdblockCompiler importantCompiler;
@@ -1726,7 +1832,14 @@ static void testAdblock()
         CHECK(realBlocker.loadJson(result.extendedJson));
         std::string youtubeRules = realBlocker.rulesJsonForHost("www.youtube.com");
         CHECK(youtubeRules.find("scriptlets") != std::string::npos);
-        CHECK(realBlocker.rulesJsonForHost("example.invalid").size() < youtubeRules.size());
+        CHECK(youtubeRules.find("\"lite\":1") == std::string::npos);
+        CHECK(youtubeRules.find("procedural") != std::string::npos);
+        CHECK(youtubeRules.find("cosmeticExceptions") == std::string::npos);
+        std::string plainRules = realBlocker.rulesJsonForHost("example.invalid");
+        CHECK(plainRules.rfind("{\"lite\":1,", 0) == 0);
+        CHECK(plainRules.find("\"cssG\":") != std::string::npos);
+        CHECK(plainRules.find("scriptlets") == std::string::npos);
+        CHECK(plainRules.size() > youtubeRules.size());
         CHECK_EQ(files[0].find("/assets/ublock/") != std::string::npos, true);
         Json real = Json::parse(result.rulesJson, &error);
         CHECK(error.empty());

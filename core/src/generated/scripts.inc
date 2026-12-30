@@ -1385,7 +1385,8 @@ inline const std::string& blockerJs()
             R"WBJS5_0(// Extended content-blocker engine (uBlock Origin-style cosmetic filters, procedural
 // selectors, style filters, HTML filters and scriptlets). Injected at document start with a
 // lexical `__gwbRules` object that contains only the rules for the current host, prepared by
-// ExtendedBlocker::rulesJsonForHost in the browser core.
+// ExtendedBlocker::rulesJsonForHost in the browser core. Hosts that only need hiding CSS get
+// the smaller resources/js/blocker-lite.js bootstrap instead of this file.
 (function () {
     'use strict';
     var R = (typeof __gwbRules !== 'undefined') ? __gwbRules : null;
@@ -1395,27 +1396,12 @@ inline const std::string& blockerJs()
 
     var doc = document;
     var W = window;
-    var elemhide = !!R.elemhide;
-    var generichide = !!R.generichide;
-    var specifichide = !!R.specifichide;
-    var cssRules = R.css || [];
+    // rulesJsonForHost already resolved host matching, hide controls, cosmetic exceptions and
+    // scriptlet exceptions/dedup, so this engine only runs the remaining rules.
     var proceduralRules = R.procedural || [];
     var styleRules = R.style || [];
     var htmlRules = R.html || [];
     var scriptlets = R.scriptlets || [];
-    var cosmeticExceptions = R.cosmeticExceptions || [];
-    var scriptletExceptions = R.scriptletExceptions || [];
-
-    var exceptionSet = {};
-    (function () {
-        for (var i = 0; i < cosmeticExceptions.length; i++) {
-            var s = cosmeticExceptions[i] && cosmeticExceptions[i].s;
-            if (typeof s === 'string') {
-                exceptionSet[s] = true;
-                exceptionSet[s.replace(/^\^/, '')] = true;
-            }
-        }
-    })();
 
     function noop() {}
     function revalue(v) { return v; }
@@ -1585,15 +1571,15 @@ inline const std::string& blockerJs()
         var fake = {
             closed: false, name: '', opener: null,
             focus: noop, blur: noop, close: noop, postMessage: noop, print: noop, stop: noop,
-            location: {)WBJS5_0",
-            R"WBJS5_1( href: 'about:blank', replace: noop, assign: noop, reload: noop },
+            location: { href: 'about:blank', replace: noop, assign: noop, reload: noop },
             document: { write: noop, writeln: noop, open: noop, close: noop, body: null, documentElement: null }
         };
         return fake;
     }
 
     function onReady(fn) {
-        if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', fn, true);
+        if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded)WBJS5_0",
+            R"WBJS5_1(', fn, true);
         else fn();
     }
 
@@ -1748,8 +1734,7 @@ inline const std::string& blockerJs()
                 var patchedJson = function () {
                     return origJson.apply(this, arguments).then(function (data) {
                         try {
-                            if (data && typeof data === 'object') pruneObject.apply(null, )WBJS5_1",
-            R"WBJS5_2([data].concat(args));
+                            if (data && typeof data === 'object') pruneObject.apply(null, [data].concat(args));
                         } catch (e) {}
                         return data;
                     });
@@ -1758,7 +1743,8 @@ inline const std::string& blockerJs()
                 try { W.Response.prototype.json = patchedJson; } catch (e) {}
             }
         },
-        'json-prune-fetch-response': function () {
+        'json-prune-fetch-response)WBJS5_1",
+            R"WBJS5_2(': function () {
             var args = Array.prototype.slice.call(arguments);
             var origFetch = W.fetch;
             if (typeof origFetch !== 'function' || origFetch.__gwbPruned) return;
@@ -1891,8 +1877,7 @@ inline const std::string& blockerJs()
                 var text = typeof handler === 'function' ? Function.prototype.toString.call(handler) : String(handler);
                 var ms = timeout === undefined ? 0 : Number(timeout);
                 if (argMatches(pattern, text) && delayMatches(delay, ms)) {
-                    arguments[1] )WBJS5_2",
-            R"WBJS5_3(= Math.round(ms * factor);
+                    arguments[1] = Math.round(ms * factor);
                 }
                 return orig.apply(W, arguments);
             };
@@ -1901,7 +1886,8 @@ inline const std::string& blockerJs()
         },
         'adjust-setInterval': function (pattern, delay, boost) {
             var orig = W.setInterval;
-            if (typeof orig !== 'function' || orig.__gwbBoosted) return;
+     )WBJS5_2",
+            R"WBJS5_3(       if (typeof orig !== 'function' || orig.__gwbBoosted) return;
             var factor = Math.min(1, Math.max(0.001, parseFloat(boost)));
             if (isNaN(factor)) factor = 0.05;
             var patched = function (handler, timeout) {
@@ -2055,8 +2041,7 @@ inline const std::string& blockerJs()
                 for (var i = 0; i < nodes.length; i++) {
                     try {
                         if (value === undefined || value === null) nodes[i].setAttribute(String(attr), '');
-                        else nodes[i].setAttribute(String(attr), String(value)WBJS5_3",
-            R"WBJS5_4());
+                        else nodes[i].setAttribute(String(attr), String(value));
                     } catch (e) {}
                 }
             };
@@ -2065,7 +2050,8 @@ inline const std::string& blockerJs()
         },
         'remove-node-text': function (nodeSelector, text) {
             var sel = nodeSelector && String(nodeSelector) !== '*' ? String(nodeSelector) : '*';
-            var process = function () {
+            var process = func)WBJS5_3",
+            R"WBJS5_4(tion () {
                 var walker;
                 try {
                     walker = doc.createTreeWalker(doc.documentElement, 4 /* SHOW_TEXT */, null, false);
@@ -2130,35 +2116,17 @@ inline const std::string& blockerJs()
         }
     };
 
-    function scriptletKey(name, args) {
-        return name + '\u001f' + (args || []).join('\u001f');
-    }
-
     (function runScriptlets() {
-        var excepted = {};
-        for (var e = 0; e < scriptletExceptions.length; e++) {
-            var ex = scriptletExceptions[e];
-            if (ex && typeof ex.n === 'string') excepted[scriptletKey(ex.n, ex.a || [])] = true;
-        }
-        var ran = {};
         for (var i = 0; i < scriptlets.length; i++) {
             var rule = scriptlets[i];
             if (!rule || typeof rule.n !== 'string') continue;
-            var args = rule.a || [];
-            var key = scriptletKey(rule.n, args);
-            if (excepted[key] || ran[key]) continue;
-            ran[key] = true;
             var impl = scriptletImpl[rule.n];
             if (typeof impl !== 'function') continue;
-            try { impl.apply(null, args); } catch (err) {}
+            try { impl.apply(null, rule.a || []); } catch (err) {}
         }
     })();
 
     // ---- cosmetic CSS injection -----------------------------------------------------------
-    function escapeCssIdent(s) {
-        return String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-    }
-
     var injectedCss = [];
     function injectStyle(css, key) {
         if (!css) return;
@@ -2175,46 +2143,18 @@ inline const std::string& blockerJs()
         } catch (e) {}
     }
 
-    function selectorExcepted(rule) {
-        if (!rule) return true;
-        var raw = rule.r || rule.s;
-        var plain = typeof rule.s === 'string' ? rule.s.replace(/^\^/, '') : rule.s;
-        var plainRaw = typeof raw === 'string' ? raw.replace(/^\^/, '') : raw;
-        return !!(exceptionSet[rule.s] || exceptionSet[raw] || exceptionSet[plain] || exceptionSet[plainRaw]);
-    }
-
     (function applyCosmeticCss() {
-        if (elemhide) return;
-        var specific = [];
-        var generic = [];
-        for (var i = 0; i < cssRules.length; i++) {
-            var rule = cssRules[i];
-            if (!rule || typeof rule.s !== 'string' || selectorExcepted(rule)) continue;
-            if (rule.g) {
-                if (!generichide) generic.push(rule.s);
-            } else {
-                if (!specifichide) specific.push(rule.s);
-            }
-        }
-        // One rule per selector: a selector the CSS parser rejects then only drops its own rule
-        // instead of invalidating a whole selector list.
-        function ruleText(selectors) {
-            var out = [];
-            for (var k = 0; k < selectors.length; k++) out.push(selectors[k] + '{display:none!important}');
-            return out.join('\n');
-        }
-        if (specific.length) injectStyle(ruleText(specific), 'css-specific');
-        if (generic.length) injectStyle(ruleText(generic), 'css-generic');
+        // rulesJsonForHost precomputes the hiding CSS for the host (exceptions and hide
+        // controls already applied, plain selectors grouped into selector lists).
+        if (typeof R.cssS === 'string') injectStyle(R.cssS, 'css-specific');
+        if (typeof R.cssG === 'string') injectStyle(R.cssG, 'css-generic');
     })();
 
     (function applyStyleFilters() {
-        if (elemhide) return;
         var css = [];
         for (var i = 0; i < styleRules.length; i++) {
             var rule = styleRules[i];
             if (!rule || typeof rule.s !== 'string' || typeof rule.c !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             css.push(rule.s + '{' + rule.c + '}');
         }
         if (css.length) injectStyle(css.join('\n'), 'style');
@@ -2241,8 +2181,7 @@ inline const std::string& blockerJs()
         var quote = null;
         var inClass = false;
         for (var i = start; i < text.length; i++) {
-            var c = text.c)WBJS5_4",
-            R"WBJS5_5(harAt(i);
+            var c = text.charAt(i);
             if (quote) {
                 if (c === '\\') { i++; continue; }
                 if (c === quote) quote = null;
@@ -2293,7 +2232,8 @@ inline const std::string& blockerJs()
     }
 
     function textOf(el) {
-        try { return el.textContent || ''; } catch (e) { return ''; }
+        try { return el.textContent || ''; } catch)WBJS5_4",
+            R"WBJS5_5( (e) { return ''; }
     }
 
     function matchesSimple(el, selector) {
@@ -2430,8 +2370,7 @@ inline const std::string& blockerJs()
                     } catch (e) {}
                 }
             }
-   )WBJS5_5",
-            R"WBJS5_6(         return out;
+            return out;
         }
         if (name === 'nth-ancestor') {
             var steps = toNumber(arg, 1);
@@ -2485,7 +2424,8 @@ inline const std::string& blockerJs()
                         var v = null;
                         var pathParts = parts[0].replace(/^\s+|\s+$/g, '').split('.');
                         var obj = el;
-                        for (var p = 0; p < pathParts.length && obj != null; p++) obj = obj[pathParts[p]];
+                        for (var p = 0)WBJS5_5",
+            R"WBJS5_6(; p < pathParts.length && obj != null; p++) obj = obj[pathParts[p]];
                         if (obj !== undefined) v = String(obj);
                         if (v !== null && argMatches(parts.slice(1).join(','), v)) out.push(el);
                     } catch (e) {}
@@ -2576,12 +2516,9 @@ inline const std::string& blockerJs()
 
     var activeProcedural = [];
     (function collectProcedural() {
-        if (elemhide) return;
         for (var i = 0; i < proceduralRules.length; i++) {
             var rule = proceduralRules[i];
             if (!rule || typeof rule.s !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             activeProcedural.push(rule.s);
         }
         var run = function () {
@@ -2595,13 +2532,11 @@ inline const std::string& blockerJs()
 
     // ---- HTML filters ---------------------------------------------------------------------
     (function runHtmlFilters() {
-        if (elemhide || !htmlRules.length) return;
+        if (!htmlRules.length) return;
         var selectors = [];
         for (var i = 0; i < htmlRules.length; i++) {
             var rule = htmlRules[i];
             if (!rule || typeof rule.s !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             var sel = rule.s;
             if (sel.charAt(0) === '^') sel = sel.slice(1);
             // Response-header filters (#^responseheader(...)) are not supported.
@@ -2618,8 +2553,7 @@ inline const std::string& blockerJs()
                         continue;
                     }
                     var nodes = doc.querySelectorAll(selector);
-                    for (var n = 0; n < node)WBJS5_6",
-            R"WBJS5_7(s.length; n++) {
+                    for (var n = 0; n < nodes.length; n++) {
                         if (nodes[n] && nodes[n].remove) nodes[n].remove();
                     }
                 } catch (e) {}
@@ -2629,12 +2563,59 @@ inline const std::string& blockerJs()
         observe(remove, false);
     })();
 })();
-)WBJS5_7",
+)WBJS5_6",
     };
-    static const std::size_t lengths[] = { 8000, 8000, 8000, 8000, 8000, 8000, 8000, 237 };
+    static const std::size_t lengths[] = { 8000, 8000, 8000, 8000, 8000, 8000, 5831 };
     static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
                   "script chunk and length counts must match");
-    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 56237);
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 53831);
+    return source;
+}
+
+// Lightweight content-blocker bootstrap for CSS-only hosts.
+inline const std::string& blockerLiteJs()
+{
+    static const char* const chunks[] = {
+            R"WBJS6_0(// Lightweight content-blocker bootstrap for hosts that only need precomputed hiding CSS.
+// ExtendedBlocker::rulesJsonForHost emits {"lite":1,"cssS":"...","cssG":"..."} for those
+// hosts, so the full blocker engine (procedural filters, scriptlets) is not parsed or run.
+(function () {
+    'use strict';
+    var R = (typeof __gwbRules !== 'undefined') ? __gwbRules : null;
+    if (!R || typeof R !== 'object' || R.disabled) return;
+    if (window.__gwbBlocker) return;
+    window.__gwbBlocker = true;
+
+    function inject(css, key) {
+        if (!css) return;
+        function put() {
+            var root = document.head || document.documentElement;
+            if (!root) return false;
+            try {
+                var style = document.createElement('style');
+                style.setAttribute('data-gwb-blocker', key);
+                style.textContent = css;
+                root.appendChild(style);
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+        try {
+            if (!put())
+                document.addEventListener('DOMContentLoaded', function () { put(); }, true);
+        } catch (e) {}
+    }
+
+    inject(R.cssS, 'css-specific');
+    inject(R.cssG, 'css-generic');
+})();
+)WBJS6_0",
+    };
+    static const std::size_t lengths[] = { 1258 };
+    static_assert(sizeof(chunks) / sizeof(chunks[0]) == sizeof(lengths) / sizeof(lengths[0]),
+                  "script chunk and length counts must match");
+    static const std::string source = detail::joinChunks(chunks, lengths, sizeof(chunks) / sizeof(chunks[0]), 1258);
     return source;
 }
 

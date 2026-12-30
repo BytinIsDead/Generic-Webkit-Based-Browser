@@ -1,7 +1,8 @@
 // Extended content-blocker engine (uBlock Origin-style cosmetic filters, procedural
 // selectors, style filters, HTML filters and scriptlets). Injected at document start with a
 // lexical `__gwbRules` object that contains only the rules for the current host, prepared by
-// ExtendedBlocker::rulesJsonForHost in the browser core.
+// ExtendedBlocker::rulesJsonForHost in the browser core. Hosts that only need hiding CSS get
+// the smaller resources/js/blocker-lite.js bootstrap instead of this file.
 (function () {
     'use strict';
     var R = (typeof __gwbRules !== 'undefined') ? __gwbRules : null;
@@ -11,27 +12,12 @@
 
     var doc = document;
     var W = window;
-    var elemhide = !!R.elemhide;
-    var generichide = !!R.generichide;
-    var specifichide = !!R.specifichide;
-    var cssRules = R.css || [];
+    // rulesJsonForHost already resolved host matching, hide controls, cosmetic exceptions and
+    // scriptlet exceptions/dedup, so this engine only runs the remaining rules.
     var proceduralRules = R.procedural || [];
     var styleRules = R.style || [];
     var htmlRules = R.html || [];
     var scriptlets = R.scriptlets || [];
-    var cosmeticExceptions = R.cosmeticExceptions || [];
-    var scriptletExceptions = R.scriptletExceptions || [];
-
-    var exceptionSet = {};
-    (function () {
-        for (var i = 0; i < cosmeticExceptions.length; i++) {
-            var s = cosmeticExceptions[i] && cosmeticExceptions[i].s;
-            if (typeof s === 'string') {
-                exceptionSet[s] = true;
-                exceptionSet[s.replace(/^\^/, '')] = true;
-            }
-        }
-    })();
 
     function noop() {}
     function revalue(v) { return v; }
@@ -742,35 +728,17 @@
         }
     };
 
-    function scriptletKey(name, args) {
-        return name + '\u001f' + (args || []).join('\u001f');
-    }
-
     (function runScriptlets() {
-        var excepted = {};
-        for (var e = 0; e < scriptletExceptions.length; e++) {
-            var ex = scriptletExceptions[e];
-            if (ex && typeof ex.n === 'string') excepted[scriptletKey(ex.n, ex.a || [])] = true;
-        }
-        var ran = {};
         for (var i = 0; i < scriptlets.length; i++) {
             var rule = scriptlets[i];
             if (!rule || typeof rule.n !== 'string') continue;
-            var args = rule.a || [];
-            var key = scriptletKey(rule.n, args);
-            if (excepted[key] || ran[key]) continue;
-            ran[key] = true;
             var impl = scriptletImpl[rule.n];
             if (typeof impl !== 'function') continue;
-            try { impl.apply(null, args); } catch (err) {}
+            try { impl.apply(null, rule.a || []); } catch (err) {}
         }
     })();
 
     // ---- cosmetic CSS injection -----------------------------------------------------------
-    function escapeCssIdent(s) {
-        return String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-    }
-
     var injectedCss = [];
     function injectStyle(css, key) {
         if (!css) return;
@@ -787,46 +755,18 @@
         } catch (e) {}
     }
 
-    function selectorExcepted(rule) {
-        if (!rule) return true;
-        var raw = rule.r || rule.s;
-        var plain = typeof rule.s === 'string' ? rule.s.replace(/^\^/, '') : rule.s;
-        var plainRaw = typeof raw === 'string' ? raw.replace(/^\^/, '') : raw;
-        return !!(exceptionSet[rule.s] || exceptionSet[raw] || exceptionSet[plain] || exceptionSet[plainRaw]);
-    }
-
     (function applyCosmeticCss() {
-        if (elemhide) return;
-        var specific = [];
-        var generic = [];
-        for (var i = 0; i < cssRules.length; i++) {
-            var rule = cssRules[i];
-            if (!rule || typeof rule.s !== 'string' || selectorExcepted(rule)) continue;
-            if (rule.g) {
-                if (!generichide) generic.push(rule.s);
-            } else {
-                if (!specifichide) specific.push(rule.s);
-            }
-        }
-        // One rule per selector: a selector the CSS parser rejects then only drops its own rule
-        // instead of invalidating a whole selector list.
-        function ruleText(selectors) {
-            var out = [];
-            for (var k = 0; k < selectors.length; k++) out.push(selectors[k] + '{display:none!important}');
-            return out.join('\n');
-        }
-        if (specific.length) injectStyle(ruleText(specific), 'css-specific');
-        if (generic.length) injectStyle(ruleText(generic), 'css-generic');
+        // rulesJsonForHost precomputes the hiding CSS for the host (exceptions and hide
+        // controls already applied, plain selectors grouped into selector lists).
+        if (typeof R.cssS === 'string') injectStyle(R.cssS, 'css-specific');
+        if (typeof R.cssG === 'string') injectStyle(R.cssG, 'css-generic');
     })();
 
     (function applyStyleFilters() {
-        if (elemhide) return;
         var css = [];
         for (var i = 0; i < styleRules.length; i++) {
             var rule = styleRules[i];
             if (!rule || typeof rule.s !== 'string' || typeof rule.c !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             css.push(rule.s + '{' + rule.c + '}');
         }
         if (css.length) injectStyle(css.join('\n'), 'style');
@@ -1186,12 +1126,9 @@
 
     var activeProcedural = [];
     (function collectProcedural() {
-        if (elemhide) return;
         for (var i = 0; i < proceduralRules.length; i++) {
             var rule = proceduralRules[i];
             if (!rule || typeof rule.s !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             activeProcedural.push(rule.s);
         }
         var run = function () {
@@ -1205,13 +1142,11 @@
 
     // ---- HTML filters ---------------------------------------------------------------------
     (function runHtmlFilters() {
-        if (elemhide || !htmlRules.length) return;
+        if (!htmlRules.length) return;
         var selectors = [];
         for (var i = 0; i < htmlRules.length; i++) {
             var rule = htmlRules[i];
             if (!rule || typeof rule.s !== 'string') continue;
-            if (selectorExcepted(rule)) continue;
-            if (rule.g ? generichide : specifichide) continue;
             var sel = rule.s;
             if (sel.charAt(0) === '^') sel = sel.slice(1);
             // Response-header filters (#^responseheader(...)) are not supported.

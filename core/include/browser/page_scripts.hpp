@@ -48,8 +48,9 @@ std::string injectCssJs(const std::string& css, const std::string& attribute = "
 std::string removeCssJs(const std::string& css = std::string(), const std::string& attribute = "safari-injected-style");
 
 // Extended content-blocker page script: injects a document-start script with the per-host
-// extended rules JSON (from ExtendedBlocker::rulesJsonForHost). Returns an empty string when
-// rulesJson is empty, "{}" or "[]".
+// extended rules JSON (from ExtendedBlocker::rulesJsonForHost). CSS-only hosts get the small
+// resources/js/blocker-lite.js bootstrap; other hosts get the full resources/js/blocker.js
+// engine. Returns an empty string when rulesJson is empty, "{}" or "[]".
 std::string blockerStartJs(const std::string& rulesJson);
 
 // Built-in start page (Top Sites grid, favorites, private banner).

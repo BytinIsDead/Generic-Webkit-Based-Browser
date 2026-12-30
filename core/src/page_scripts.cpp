@@ -124,6 +124,10 @@ std::string blockerStartJs(const std::string& rulesJson)
     std::string trimmed = util::trim(rulesJson);
     if (trimmed.empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null")
         return std::string();
+    // Lite payload: precomputed hiding CSS only. Parse it with the small bootstrap instead of
+    // the full blocker engine (procedural filters, style filters, HTML filters, scriptlets).
+    if (trimmed.rfind("{\"lite\":1,", 0) == 0)
+        return "var __gwbRules=" + trimmed + ";\n" + scripts::blockerLiteJs();
     return "var __gwbRules=" + trimmed + ";\n" + scripts::blockerJs();
 }
 
