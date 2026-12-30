@@ -373,43 +373,58 @@ bindings) and **About**. The Shield popup's **Shield settings...** button opens 
 Shield section. Editable fields are native EDIT controls; values save when you press `Enter`,
 leave the field or close the window.
 
-GWB Shield compiles Adblock Plus / uBlock Origin filter lists with the shared compiler and runs
-an extended in-page engine (`resources/js/blocker.js`, injected at document start through
-`setDocumentStartScript`). The native WebKit content blocker gets network blocks and exceptions
+GWB Shield compiles Adblock Plus / uBlock Origin filter lists with the shared C++ compiler
+(`core/src/adblock.cpp`). The native WebKit content blocker gets network blocks and exceptions
 (including `top-document`, `child-document`, `fetch`, `websocket`, `ping`, `other`, `popup`
 resource types, `domain=`/`from=`, first/third-party, `match-case`, `@@` exceptions and
-`@@||site^$document` site allowlist rules) plus simple `css-display-none` rules, capped below
-WebKit's 150,000-rule limit. The extended engine receives only the rules for the current host
-(`ExtendedBlocker::rulesJsonForHost`, cached in the frontend) and handles the rest: procedural
-cosmetic operators (`:has-text`, `:matches-css` and `-before`/`-after`, `:matches-attr`,
-`:matches-path`, `:upward`, `:xpath`, `:nth-ancestor`, `:min-text-length`, `:if`/`:if-not`,
-`:has`, `:remove`, `:style`, `:matches-prop`), style filters (`#$#`, `##selector:style(...)`),
-HTML filters (`##^`), scriptlets (`##+js(...)` and `#%#//scriptlet(...)`) with uBO aliases
-(`nostif`, `aopr`, `acs`, `nowoif`, `rmnt`, `aeld`, `ra`, `rc`, ...), cosmetic exceptions
-(`#@#`), `$elemhide`/`$generichide`/`$specifichide` exceptions, hosts-file lines (`0.0.0.0
-domain`), `$badfilter`, and overflow CSS rules that do not fit the native caps. Network options
-WebKit content blockers cannot express (`redirect=`, `removeparam`, `csp=`, `to=`, `denyallow=`,
-`method=`, regex lines, ...) are counted in Shield stats but never turned into a broader rule.
-`rulesJsonForHost` resolves host matching, cosmetic exceptions and hide controls in C++ and
-returns `{}` when nothing is left for the page (only exceptions, hide controls or no rules),
-so the frontend treats that as an empty `document-start` script and injects no blocker
-JavaScript for that host. For other hosts it prebuilds the hiding CSS (`cssS`/`cssG`): plain
-selectors (tags, classes, ids and well-formed attribute selectors) are grouped into 32-selector
-comma-separated lists, while selectors that are not plain (pseudo-classes, escapes, selector
-lists, malformed or unusual forms) keep one rule each so an unsupported selector cannot drop
-its neighbors. Scriptlets are filtered against scriptlet exceptions and de-duplicated in C++
-as well, and `blocker.js` no longer repeats host, hide-control or exception filtering. Hosts
-that only need hiding CSS get a `{"lite":1,...}` payload and the small
-`resources/js/blocker-lite.js` bootstrap (1,258 bytes) instead of the full
-`resources/js/blocker.js` engine (53,831 bytes); hosts that also have procedural, style or
-HTML rules or scriptlets get the full engine together with the prebuilt CSS. A local probe
-with the real uBlock Origin lists gives `example.com` a 176,695-byte JSON and a 177,970-byte
-document-start script (175,799 bytes of CSS holding 10,922 selectors in 419 rules; before this
-change the same host received 321,389 bytes of CSS JSON plus the 56,237-byte full engine,
-about 377,643 bytes), and `www.youtube.com` 5,771 bytes / 59,619 bytes (the lists apply
-`$generichide` there, so no generic CSS is sent); hosts where the lists apply hide controls
-and no site rules (for example `github.com`, `www.wikipedia.org`) get `{}` and no script.
-The cache stores both JSON files (`adblock-cache.json`, `adblock-cache.ext.json`) keyed by a
+`@@||site^$document` site allowlist rules) plus almost all cosmetic CSS as native
+`css-display-none` rules: generic and specific selectors are grouped by condition and batched
+into comma-separated selector lists (up to 256 selectors or 24,000 characters per rule;
+pseudo-classes, escapes and malformed selectors stay on separate rules), wildcard domain
+patterns become `if-top-url`/`unless-top-url` regex conditions in WebKit's URLFilterParser
+subset (the `getDomainList` format for plain domains, label-wise `*` wildcards for patterns
+such as `example.*`), and `$elemhide`/`$generichide` controls become ordered
+`ignore-previous-rules` actions: generic CSS first, `$generichide` cancels, specific CSS,
+`$elemhide` cancels, then network rules, so hide controls never cancel network blocking.
+`composeContentBlockerJson` composes the base `content-blocker.json` rules, the compiled
+sections and the allowlist in this order (base specific CSS between the cancels, base network
+rules after all hide-control cancels and before compiled blocks/exceptions, allowlist last) and
+removes the compiler's section markers; the Windows, Unix and macOS frontends use it.
+`$specifichide` (and specific rules that can overlap it), cosmetic exceptions on specific
+rules, specific include+exclude rules, wildcard-specific rules while a `$specifichide` control
+exists, and cap overflow stay in the extended engine. A global `#@#` exception drops the
+selector; an exception with include and exclude domains becomes an `unless-domain`
+approximation that under-hides on the excluded subdomains.
+
+The extended in-page engine (`resources/js/blocker.js`, injected at document start through
+`setDocumentStartScript`) receives only the remaining rules for the current host
+(`ExtendedBlocker::rulesJsonForHost`, cached in the frontend): procedural cosmetic operators
+(`:has-text`, `:matches-css` and `-before`/`-after`, `:matches-attr`, `:matches-path`,
+`:upward`, `:xpath`, `:nth-ancestor`, `:min-text-length`, `:if`/`:if-not`, `:has`, `:remove`,
+`:style`, `:matches-prop`), style filters (`#$#`, `##selector:style(...)`), HTML filters
+(`##^`), scriptlets (`##+js(...)` and `#%#//scriptlet(...)`) with uBO aliases (`nostif`,
+`aopr`, `acs`, `nowoif`, `rmnt`, `aeld`, `ra`, `rc`, ...), cosmetic exceptions, hosts-file
+lines (`0.0.0.0 domain`), `$badfilter`, and the CSS rules that cannot be native. Network
+options WebKit content blockers cannot express (`redirect=`, `removeparam`, `csp=`, `to=`,
+`denyallow=`, `method=`, regex lines, ...) are counted in Shield stats but never turned into a
+broader rule. `rulesJsonForHost` resolves host matching, cosmetic exceptions and hide controls
+in C++ and returns `{}` when nothing is left for the page, so hosts whose rules are all native
+(the common case) get no document-start script. For hosts with leftover CSS it prebuilds the
+hiding CSS (`cssS`/`cssG`; plain selectors grouped, non-plain selectors one rule each) and
+uses the small `resources/js/blocker-lite.js` bootstrap (1,258 bytes) instead of the full
+`resources/js/blocker.js` engine (53,831 bytes); hosts that also have procedural, style or HTML
+rules or scriptlets get the full engine together with the prebuilt leftover CSS. Scriptlets
+are filtered against scriptlet exceptions and de-duplicated in C++ as well.
+
+A local probe with the real uBlock Origin lists compiles 129,972 native rules: 117,059 block
+rules, 9,482 native cosmetic rules (selector batches and per-condition rules) and 3,431
+exception rules (including 3 hide-control cancellations), with 1,430 leftover CSS rules left
+for the extended engine (down from 12,000). `rulesJsonForHost` returns `{}` for `example.com`,
+`example.invalid`, `news.ycombinator.com`, `github.com`, `www.wikipedia.org` and
+`magyarhang.org`, so those hosts get no document-start script; `www.youtube.com` gets a
+5,771-byte JSON (scriptlets and procedural rules) and `www.reddit.com` a 530-byte JSON
+(procedural/style rules). The native JSON is 17.7 MB and the extended JSON 2.0 MB. The cache
+stores both JSON files (`adblock-cache.json`, `adblock-cache.ext.json`) keyed by a
 compiler-versioned signature, so the lists recompile once after an update.
 
 Idle background tabs unload: after 2 minutes without being active when the machine has fewer
@@ -587,24 +602,32 @@ the runner user after `docker run`. The GitHub
 Actions cache hits, the Windows Ninja/MSVC/sccache build, the Debian container ccache mount and
 the Gradle build cache were not executed here.
 
-For the JavaScript/WebAssembly tuning and blocker-script pass, `core_tests` passes
-`core_tests: all 1433625 checks passed` locally (`GWB_LOW_END=1`: `1433623`, two
-hardware-consistency checks skipped), including checks for the exact tuning name/value set,
-user-value preservation, the empty `rulesJsonForHost` result for hosts with only
-exceptions/hide controls, lite CSS-only payloads with grouped selectors and malformed/escaped
-selector isolation, host-resolved cosmetic/scriptlet exceptions, duplicate scriptlets,
-procedural exceptions and `$elemhide`/`$generichide`/`$specifichide`; `core/src/util.cpp`,
-`core/src/adblock.cpp` and `core/src/page_scripts.cpp` compile with `g++ 13.3 -Wall -Wextra`
-without warnings, and `resources/js/blocker.js`, `resources/js/blocker-lite.js` pass
-`node --check`. The lite bootstrap ran in a Node fake DOM (one `css-generic` style, 419 rules,
-10,922 selectors) and the full engine started for the `www.youtube.com` payload without
-uncaught errors (no style sheet expected there because of `$generichide`). A probe of the real
-uBlock Origin lists still produces 117,059 network rules, 3,428 exceptions, 14,000 native
-cosmetic rules and 12,000 extended CSS rules; the per-host script sizes are listed in the GWB
-Shield section above (`example.com`: 176,695-byte JSON / 177,970-byte script instead of
-377,643 bytes; `github.com`: no script). `windows/src/main.cpp` was not recompiled here (no
-Windows compiler in this sandbox) and the JavaScript/WebAssembly speed change was not measured
-on Windows.
+For the JavaScript/WebAssembly tuning and blocker-script pass, `core_tests` passed
+`core_tests: all 1433625 checks passed` locally (`GWB_LOW_END=1`: `1433623`), including checks
+for the exact tuning name/value set, user-value preservation, the empty `rulesJsonForHost`
+result for hosts with only exceptions/hide controls, lite CSS-only payloads, host-resolved
+cosmetic/scriptlet exceptions, duplicate scriptlets and procedural exceptions; `core/src/util.cpp`,
+`core/src/adblock.cpp` and `core/src/page_scripts.cpp` compiled with `g++ 13.3 -Wall -Wextra`
+without warnings, and `resources/js/blocker.js`, `resources/js/blocker-lite.js` passed
+`node --check`. The lite bootstrap ran in a Node fake DOM and the full engine started for the
+`www.youtube.com` payload without uncaught errors.
+
+For the native cosmetic blocker pass, `core_tests` passes `core_tests: all 1393596 checks passed`
+locally (`GWB_LOW_END=1`: `1393594`), including checks for native CSS selector batching and
+malformed-selector isolation, wildcard top-URL regex conditions on generic and specific rules,
+ordered hide-control cancellation rules, wildcard hide-control domains parsed from the filter
+pattern, include+exclude cosmetic exceptions, dropped global exceptions, the rule budget,
+base/compiled/allowlist composition order and host-resolved lite CSS; `core/src/adblock.cpp` compiles with `g++ 13.3 -O2 -Wall -Wextra`
+without warnings, both blocker scripts pass `node --check` (unchanged), and `git diff --check`
+passes. A probe of the real uBlock Origin lists produces 129,972 native rules (117,059 blocks,
+9,482 native cosmetic rules, 3,431 exception/hide-control rules) and 1,430 extended CSS
+fallback rules, under the 150,000-rule cap; `rulesJsonForHost` returns `{}` for `example.com`,
+`example.invalid`, `news.ycombinator.com`, `github.com`, `www.wikipedia.org` and
+`magyarhang.org`, while `www.youtube.com` gets 5,771-byte and `www.reddit.com` 530-byte JSON.
+WebKit itself does not compile or run in this sandbox (no WinCairo/WebKit runtime or Windows
+machine here), so the new `if-top-url`/`unless-top-url` conditions, the `ignore-previous-rules`
+ordering and the hidden-element behavior on real pages remain to be verified in a Windows CI
+build.
 
 For the SDL3 frontend pass, `windows/src/main.cpp`, `windows/src/settings_window.cpp` and
 `windows/src/sdl_gdiplus.cpp` are syntax-checked with llvm-mingw Clang targeting x86_64 Windows

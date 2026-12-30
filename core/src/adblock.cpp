@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace browser {
@@ -16,7 +17,7 @@ namespace browser {
 namespace {
 
 // Bump when the compiled output changes so cached filter lists are rebuilt.
-constexpr const char* kAdblockCompilerVersion = "gwb-adblock-3";
+constexpr const char* kAdblockCompilerVersion = "gwb-adblock-5";
 constexpr std::size_t kMaxUrlFilterLength = 900;
 constexpr std::size_t kMaxSelectorLength = 1024;
 
@@ -200,18 +201,145 @@ bool addUniqueString(std::vector<std::string>& list, const std::string& value)
     return true;
 }
 
-// Returns the host of a pure host-anchored pattern ("||example.com^", "||example.com").
-std::string pureHostFromPattern(const std::string& pattern)
+// Returns the host (or, with allowWildcard, the domain pattern such as "example.*") of a
+// pure host-anchored pattern ("||example.com^", "||example.com").
+std::string pureHostFromPattern(const std::string& pattern, bool allowWildcard = false)
 {
     if (pattern.rfind("||", 0) != 0)
         return std::string();
     std::string host = pattern.substr(2);
     if (!host.empty() && (host.back() == '^' || host.back() == '|'))
         host.pop_back();
-    if (host.empty() || host.find_first_of("/?*:${}[]\\") != std::string::npos)
+    if (host.empty() || host.find_first_of("/?:${}[]\\") != std::string::npos)
         return std::string();
     host = util::toLower(host);
+    if (allowWildcard && host.find('*') != std::string::npos)
+        return isValidDomainPattern(host) ? host : std::string();
+    if (host.find('*') != std::string::npos)
+        return std::string();
     return isValidDomain(host) ? host : std::string();
+}
+
+bool isCssIdentStart(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool isCssIdentChar(unsigned char c)
+{
+    return isCssIdentStart(c) || (c >= '0' && c <= '9') || c == '-';
+}
+
+bool parseCssIdent(const std::string& text, std::size_t& pos)
+{
+    if (pos >= text.size() || !isCssIdentStart(static_cast<unsigned char>(text[pos])))
+        return false;
+    ++pos;
+    while (pos < text.size() && isCssIdentChar(static_cast<unsigned char>(text[pos])))
+        ++pos;
+    return true;
+}
+
+// True for a plain CSS selector made of type/universal selectors, classes, ids and attribute
+// selectors joined by combinators. Pseudo-classes, escapes, selector lists, namespaces and
+// malformed selectors return false so they are emitted as one rule each and cannot drop a
+// neighboring selector from a native batch.
+bool isPlainBatchableSelector(const std::string& selector)
+{
+    const std::size_t n = selector.size();
+    std::size_t pos = 0;
+    if (n == 0)
+        return false;
+    auto skipSpaces = [&]() {
+        while (pos < n && selector[pos] == ' ')
+            ++pos;
+    };
+    auto parseCompound = [&]() -> bool {
+        bool consumed = false;
+        if (pos < n && selector[pos] == '*') {
+            ++pos;
+            consumed = true;
+        } else if (pos < n && isCssIdentStart(static_cast<unsigned char>(selector[pos]))) {
+            parseCssIdent(selector, pos);
+            consumed = true;
+        }
+        while (pos < n) {
+            char c = selector[pos];
+            if (c == '.' || c == '#') {
+                ++pos;
+                if (!parseCssIdent(selector, pos))
+                    return false;
+                consumed = true;
+            } else if (c == '[') {
+                ++pos;
+                skipSpaces();
+                if (!parseCssIdent(selector, pos))
+                    return false;
+                skipSpaces();
+                if (pos < n && selector[pos] == ']') {
+                    ++pos;
+                    consumed = true;
+                    continue;
+                }
+                if (pos >= n)
+                    return false;
+                char op = selector[pos];
+                if (op == '=') {
+                    ++pos;
+                } else if (op == '~' || op == '|' || op == '^' || op == '$' || op == '*') {
+                    if (pos + 1 >= n || selector[pos + 1] != '=')
+                        return false;
+                    pos += 2;
+                } else {
+                    return false;
+                }
+                skipSpaces();
+                if (pos >= n)
+                    return false;
+                if (selector[pos] == '"' || selector[pos] == '\'') {
+                    char quote = selector[pos++];
+                    std::size_t valueStart = pos;
+                    while (pos < n && selector[pos] != quote) {
+                        unsigned char vc = static_cast<unsigned char>(selector[pos]);
+                        if (vc < 0x20 || vc >= 0x7f || vc == '\\')
+                            return false;
+                        ++pos;
+                    }
+                    if (pos >= n || pos == valueStart)
+                        return false;
+                    ++pos;
+                } else if (!parseCssIdent(selector, pos)) {
+                    return false;
+                }
+                skipSpaces();
+                if (pos >= n || selector[pos] != ']')
+                    return false;
+                ++pos;
+                consumed = true;
+            } else {
+                break;
+            }
+        }
+        return consumed;
+    };
+
+    if (!parseCompound())
+        return false;
+    for (;;) {
+        std::size_t beforeSpace = pos;
+        skipSpaces();
+        if (pos >= n)
+            return true;
+        char c = selector[pos];
+        if (c == '>' || c == '+' || c == '~') {
+            ++pos;
+            skipSpaces();
+        } else if (pos == beforeSpace) {
+            return false;
+        }
+        if (!parseCompound())
+            return false;
+    }
 }
 
 // ---- scriptlet parsing -----------------------------------------------------------------------
@@ -883,6 +1011,8 @@ struct CompiledRule {
     bool urlFilterCaseSensitive = false;
     std::vector<std::string> ifDomains;
     std::vector<std::string> unlessDomains;
+    std::vector<std::string> ifTopURL;
+    std::vector<std::string> unlessTopURL;
     std::vector<std::string> resourceTypes;
     std::vector<std::string> loadTypes;
 
@@ -904,6 +1034,16 @@ struct CompiledRule {
             out += ',';
         }
         out += '\x1f';
+        for (const auto& d : ifTopURL) {
+            out += d;
+            out += ',';
+        }
+        out += '\x1f';
+        for (const auto& d : unlessTopURL) {
+            out += d;
+            out += ',';
+        }
+        out += '\x1f';
         for (const auto& t : resourceTypes) {
             out += t;
             out += ',';
@@ -917,11 +1057,67 @@ struct CompiledRule {
     }
 };
 
+// Converts a domain pattern (for example "example.com", "example.*" or "foo.*.bar") to a
+// top-URL regex for the WebKit URLFilterParser regex subset. The format mirrors WebKit's own
+// getDomainList output for plain domains (scheme prefix, subdomain prefix, host boundary) and
+// uses the label-wise "*" wildcard semantics of ExtendedBlocker::domainMatches for wildcard
+// patterns. A leading "^" anchors the match at the start of the top-level URL.
+std::string domainPatternTopURLRegex(const std::string& pattern)
+{
+    std::string out = "^[a-z][a-z+.-]*:\\/\\/([^/]*\\.)*";
+    std::vector<std::string> labels = util::split(pattern, '.');
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        const std::string& label = labels[i];
+        bool last = i + 1 == labels.size();
+        if (label == "*") {
+            out += last ? "[^/]+" : "([^/]+\\.)+";
+            continue;
+        }
+        for (char c : label) {
+            if (c == '*' || c == '\\' || c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '['
+                || c == ']' || c == '{' || c == '}' || c == '^' || c == '$' || c == '|')
+                out.push_back('\\');
+            out.push_back(c);
+        }
+        if (!last)
+            out += "\\.";
+    }
+    out += "[:/]";
+    return out;
+}
+
+// Adds the single top-URL condition WebKit allows per trigger. Plain domains use the compact
+// *domain if-domain/unless-domain form; any wildcard pattern in the list switches the whole
+// list to if-top-url/unless-top-url regexes.
+void applyDomainCondition(CompiledRule& rule, const std::vector<std::string>& include,
+    const std::vector<std::string>& exclude)
+{
+    if (!include.empty()) {
+        if (domainsArePlain(include)) {
+            for (const auto& d : include)
+                rule.ifDomains.push_back(webkitDomain(d));
+        } else {
+            for (const auto& d : include)
+                rule.ifTopURL.push_back(domainPatternTopURLRegex(d));
+        }
+    } else if (!exclude.empty()) {
+        if (domainsArePlain(exclude)) {
+            for (const auto& d : exclude)
+                rule.unlessDomains.push_back(webkitDomain(d));
+        } else {
+            for (const auto& d : exclude)
+                rule.unlessTopURL.push_back(domainPatternTopURLRegex(d));
+        }
+    }
+}
+
 struct Accumulator {
-    std::vector<CompiledRule> blocks;      // host-anchored (||host...) rules, kept first
+    std::vector<CompiledRule> blocks;      // host-anchored (||host...) rules
     std::vector<CompiledRule> blocksOther; // path / keyword rules, fill the remaining cap
-    std::vector<CompiledRule> cosmetics;
-    std::vector<CompiledRule> genericCosmetics;
+    std::vector<CompiledRule> cosmetics;   // specific CSS rules (one condition group per rule)
+    std::vector<CompiledRule> genericCosmetics; // generic CSS rules and selector batches
+    std::vector<CompiledRule> genericHideCancels; // $generichide ignore-previous actions
+    std::vector<CompiledRule> elemHideCancels;    // $elemhide ignore-previous actions
     std::vector<CompiledRule> exceptions;
     // $important block rules must come after ignore-previous-rules exceptions to win in WebKit.
     std::vector<CompiledRule> importantBlocks;
@@ -986,6 +1182,16 @@ Json ruleToJson(const CompiledRule& rule)
         for (const auto& d : rule.unlessDomains)
             domains.push(d);
         trigger["unless-domain"] = std::move(domains);
+    } else if (!rule.ifTopURL.empty()) {
+        Json regexes = Json::array();
+        for (const auto& regex : rule.ifTopURL)
+            regexes.push(regex);
+        trigger["if-top-url"] = std::move(regexes);
+    } else if (!rule.unlessTopURL.empty()) {
+        Json regexes = Json::array();
+        for (const auto& regex : rule.unlessTopURL)
+            regexes.push(regex);
+        trigger["unless-top-url"] = std::move(regexes);
     }
     if (!rule.resourceTypes.empty()) {
         Json types = Json::array();
@@ -1263,7 +1469,7 @@ void AdblockCompiler::compile(AdblockCompileResult& result) const
             std::vector<std::string> include = options.includeDomains;
             std::vector<std::string> exclude = options.excludeDomains;
             if (include.empty() && exclude.empty()) {
-                std::string host = pureHostFromPattern(parsed.pattern);
+                std::string host = pureHostFromPattern(parsed.pattern, true);
                 if (!host.empty())
                     include.push_back(host);
             }
@@ -1271,9 +1477,13 @@ void AdblockCompiler::compile(AdblockCompileResult& result) const
                 ++acc.stats.skipped;
                 continue;
             }
-            bool plain = domainsArePlain(include) && domainsArePlain(exclude);
             auto recordControl = [&](const char* type, bool& disableFlag, std::vector<std::string>& domains) {
-                if (!plain || include.empty() || !exclude.empty())
+                // Wildcard include patterns are supported natively as top-URL regex conditions.
+                // Exclude domains are ignored by the native hide-control rule: it then cancels
+                // hiding too broadly on those domains (under-hiding) instead of hiding where an
+                // exception applies. An include-less control (all sites except some) cannot be
+                // expressed as one WebKit condition; the extended engine handles that list.
+                if (include.empty())
                     disableFlag = true;
                 for (const auto& d : include)
                     addUniqueString(domains, d);
@@ -1405,16 +1615,33 @@ void AdblockCompiler::compile(AdblockCompileResult& result) const
             ++acc.stats.networkRules;
     }
 
-    // Pass 3: collect cosmetic exceptions and hide controls.
-    std::unordered_set<std::string> exceptedSelectors;
+    // Pass 3: collect cosmetic exceptions and hide controls. CSS exceptions are classified so
+    // native generic CSS can carry "unless" conditions itself; the extended engine still gets
+    // every exception rule for its own resolution.
+    struct CssExceptionInfo {
+        bool global = false; // #@#selector with no domain: disabled everywhere
+        bool hard = false;   // #@#selector,~domain: only resolvable in the page engine
+        std::vector<std::string> domains; // domains where the selector is excepted
+    };
+    std::unordered_map<std::string, CssExceptionInfo> cssExceptions;
     std::unordered_set<std::string> scriptletExceptions;
     for (const CosmeticEntry& entry : cosmetics) {
         if (!entry.exception)
             continue;
         if (entry.kind == CosmeticKind::Scriptlet) {
             scriptletExceptions.insert(scriptletKey(entry.scriptlet, entry.args));
-        } else {
-            exceptedSelectors.insert(entry.raw);
+        } else if (entry.kind == CosmeticKind::Css) {
+            CssExceptionInfo& info = cssExceptions[entry.raw];
+            if (entry.include.empty() && entry.exclude.empty()) {
+                info.global = true;
+            } else if (entry.include.empty()) {
+                info.hard = true;
+            } else {
+                // #@#selector,domain=site|~sub.site: ignoring the exclude domains makes the
+                // native rule under-hide on them instead of hiding where an exception applies.
+                for (const auto& d : entry.include)
+                    addUniqueString(info.domains, d);
+            }
         }
     }
 
@@ -1501,114 +1728,245 @@ void AdblockCompiler::compile(AdblockCompileResult& result) const
         }
     }
 
-    // CSS rules: native content blocker first, extended CSS for the rest.
+    // CSS rules: native content blocker first (generic rules batched by condition, specific
+    // rules batched by include condition), extended CSS only for what WebKit cannot express
+    // safely or that overflows the caps.
+    struct CssGroup {
+        std::vector<std::string> include;
+        std::vector<std::string> exclude;
+        std::vector<const CosmeticEntry*> entries;
+    };
+    std::vector<CssGroup> genericGroups;
+    std::vector<CssGroup> specificGroups;
+    std::unordered_map<std::string, std::size_t> genericGroupIndex;
+    std::unordered_map<std::string, std::size_t> specificGroupIndex;
+    std::vector<const CosmeticEntry*> fallbackCss;
+
+    auto normalizedKey = [](const std::vector<std::string>& include, const std::vector<std::string>& exclude) {
+        std::string key;
+        for (const auto& d : include) {
+            key += d;
+            key += ',';
+        }
+        key += '\x1f';
+        for (const auto& d : exclude) {
+            key += d;
+            key += ',';
+        }
+        return key;
+    };
+    auto normalizedCopy = [](const std::vector<std::string>& domains) {
+        std::vector<std::string> out = domains;
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    };
+    auto addToGroup = [&](std::vector<CssGroup>& groups, std::unordered_map<std::string, std::size_t>& index,
+                          const std::vector<std::string>& include, const std::vector<std::string>& exclude,
+                          const CosmeticEntry& entry) {
+        std::vector<std::string> inc = normalizedCopy(include);
+        std::vector<std::string> exc = normalizedCopy(exclude);
+        std::string key = normalizedKey(inc, exc);
+        auto found = index.find(key);
+        if (found == index.end()) {
+            index[key] = groups.size();
+            CssGroup group;
+            group.include = std::move(inc);
+            group.exclude = std::move(exc);
+            group.entries.push_back(&entry);
+            groups.push_back(std::move(group));
+        } else {
+            groups[found->second].entries.push_back(&entry);
+        }
+    };
+
     for (const CosmeticEntry& entry : cosmetics) {
         if (entry.exception || entry.kind != CosmeticKind::Css)
             continue;
         bool generic = entry.generic();
-        bool excepted = exceptedSelectors.count(entry.raw) > 0;
         bool wildcard = !domainsArePlain(entry.include) || !domainsArePlain(entry.exclude);
         bool both = !entry.include.empty() && !entry.exclude.empty();
-        std::vector<std::string> include = entry.include;
-        std::vector<std::string> exclude = entry.exclude;
-        bool nativeOk = !excepted && !wildcard && !both;
-        if (nativeOk && generic) {
-            if (hide.disableAllCosmetic || hide.disableGenericCosmetic) {
-                nativeOk = false;
-            } else {
-                for (const auto& d : hide.allDomains)
+        auto exIt = cssExceptions.find(entry.raw);
+        const CssExceptionInfo* exception = exIt == cssExceptions.end() ? nullptr : &exIt->second;
+
+        if (generic) {
+            if (exception && exception->global)
+                continue; // disabled everywhere: neither native nor extended CSS is needed
+            bool nativeOk = !hide.disableAllCosmetic && !hide.disableGenericCosmetic;
+            if (!nativeOk || (exception && exception->hard)) {
+                fallbackCss.push_back(&entry);
+                continue;
+            }
+            std::vector<std::string> exclude = entry.exclude;
+            if (exception) {
+                for (const auto& d : exception->domains)
                     addUniqueString(exclude, d);
-                for (const auto& d : hide.genericDomains)
-                    addUniqueString(exclude, d);
             }
-        } else if (nativeOk) {
-            if (hide.disableAllCosmetic || hide.disableSpecificCosmetic) {
-                nativeOk = false;
-            } else {
-                std::vector<std::string> hideDoms = hide.allDomains;
-                for (const auto& d : hide.specificDomains)
-                    addUniqueString(hideDoms, d);
-                std::vector<std::string> kept;
-                for (const auto& inc : include) {
-                    bool covered = false;
-                    for (const auto& h : hideDoms) {
-                        if (domainCovers(h, inc)) {
-                            covered = true;
-                            break;
-                        }
-                        if (domainCovers(inc, h)) {
-                            nativeOk = false; // exception on a subdomain: let the page engine decide
-                            break;
-                        }
-                    }
-                    if (!nativeOk)
-                        break;
-                    if (!covered)
-                        kept.push_back(inc);
-                }
-                if (nativeOk) {
-                    if (kept.empty())
-                        nativeOk = false; // all domains hidden natively: extended engine handles it
-                    include = kept;
-                }
-            }
-        }
-        bool emittedNative = false;
-        if (nativeOk && include.empty() && !generic) {
-            // Can happen only if every include domain was removed above; keep it in the extended engine.
-            nativeOk = false;
-        }
-        if (nativeOk) {
-            CompiledRule rule;
-            rule.action = "css-display-none";
-            rule.selector = entry.selector;
-            rule.urlFilter = ".*";
-            for (const auto& d : include)
-                rule.ifDomains.push_back(webkitDomain(d));
-            for (const auto& d : exclude)
-                rule.unlessDomains.push_back(webkitDomain(d));
-            bool added = false;
-            if (generic) {
-                added = acc.addUnique(std::move(rule), acc.genericCosmetics, AdblockCompiler::kMaxGenericCosmeticRules);
-            } else {
-                added = acc.addUnique(std::move(rule), acc.cosmetics, AdblockCompiler::kMaxCosmeticRules);
-            }
-            if (added) {
-                ++acc.stats.cosmeticRules;
-                emittedNative = true;
-            } else if (!acc.lastAddTruncated) {
-                emittedNative = true; // duplicate: already present
-            }
-        }
-        if (emittedNative)
+            addToGroup(genericGroups, genericGroupIndex, {}, exclude, entry);
             continue;
-        // Extended CSS rule (cap overflow, exceptions, mixed domains, wildcard domains, hide controls).
-        bool added = ext.add("css", ext.cssCount, AdblockCompiler::kMaxExtendedCssRules, entry.include, entry.exclude,
-            [&entry](Json& node) {
-                node["s"] = entry.selector;
-                if (entry.raw != entry.selector)
-                    node["r"] = entry.raw;
+        }
+
+        bool nativeOk = !hide.disableAllCosmetic && !hide.disableSpecificCosmetic;
+        if (nativeOk && (both || exception))
+            nativeOk = false;
+        if (nativeOk && wildcard && !hide.specificDomains.empty())
+            nativeOk = false;
+        if (nativeOk && !hide.specificDomains.empty()) {
+            // $specifichide,domain=S: a specific rule whose include overlaps S is left to the
+            // page engine, which resolves the hide control per host. Wildcard includes were
+            // already sent to the engine above.
+            for (const auto& inc : entry.include) {
+                for (const auto& sh : hide.specificDomains) {
+                    if (inc.find('*') != std::string::npos || sh.find('*') != std::string::npos
+                        || domainCovers(sh, inc) || domainCovers(inc, sh)) {
+                        nativeOk = false;
+                        break;
+                    }
+                }
+                if (!nativeOk)
+                    break;
+            }
+        }
+        if (!nativeOk) {
+            fallbackCss.push_back(&entry);
+            continue;
+        }
+        addToGroup(specificGroups, specificGroupIndex, entry.include, {}, entry);
+    }
+
+    constexpr std::size_t kNativeSelectorBatch = 256;
+    constexpr std::size_t kNativeBatchMaxChars = 24000;
+    auto emitCssGroups = [&](const std::vector<CssGroup>& groups, bool generic) {
+        std::vector<CompiledRule>& target = generic ? acc.genericCosmetics : acc.cosmetics;
+        const std::size_t cap = generic ? AdblockCompiler::kMaxGenericCosmeticRules : AdblockCompiler::kMaxCosmeticRules;
+        for (const CssGroup& group : groups) {
+            std::unordered_set<std::string> seenSelectors;
+            std::string batch;
+            std::vector<const CosmeticEntry*> batchEntries;
+            auto emitRule = [&](const std::string& selector, const std::vector<const CosmeticEntry*>& entries) {
+                CompiledRule rule;
+                rule.action = "css-display-none";
+                rule.selector = selector;
+                rule.urlFilter = ".*";
+                applyDomainCondition(rule, group.include, group.exclude);
+                bool added = acc.addUnique(std::move(rule), target, cap);
+                if (added) {
+                    ++acc.stats.cosmeticRules;
+                } else if (acc.lastAddTruncated) {
+                    for (const CosmeticEntry* entry : entries)
+                        fallbackCss.push_back(entry);
+                }
+            };
+            auto flush = [&]() {
+                if (batchEntries.empty())
+                    return;
+                emitRule(batch, batchEntries);
+                batch.clear();
+                batchEntries.clear();
+            };
+            for (const CosmeticEntry* entry : group.entries) {
+                if (!seenSelectors.insert(entry->selector).second)
+                    continue;
+                if (!isPlainBatchableSelector(entry->selector)) {
+                    flush();
+                    emitRule(entry->selector, { entry });
+                    continue;
+                }
+                if (!batchEntries.empty()
+                    && (batchEntries.size() >= kNativeSelectorBatch
+                        || batch.size() + 1 + entry->selector.size() > kNativeBatchMaxChars)) {
+                    flush();
+                }
+                if (!batchEntries.empty())
+                    batch.push_back(',');
+                batch += entry->selector;
+                batchEntries.push_back(entry);
+            }
+            flush();
+        }
+    };
+    emitCssGroups(genericGroups, true);
+    emitCssGroups(specificGroups, false);
+
+    for (const CosmeticEntry* entry : fallbackCss) {
+        bool added = ext.add("css", ext.cssCount, AdblockCompiler::kMaxExtendedCssRules, entry->include, entry->exclude,
+            [entry](Json& node) {
+                node["s"] = entry->selector;
+                if (entry->raw != entry->selector)
+                    node["r"] = entry->raw;
             });
         if (added)
             ++acc.stats.extendedCssRules;
     }
 
-    // Build native rules JSON.
+    // Hide controls become WebKit ignore-previous-rules actions. Their position matters:
+    //   1. generic CSS rules are cancelled by $generichide rules (specific CSS below survives),
+    //   2. specific CSS rules are cancelled by $elemhide rules,
+    //   3. network rules come after them and are not affected.
+    // Plain domains use if-domain; wildcard domain patterns use if-top-url regexes as a separate
+    // rule because WebKit allows only one condition kind per trigger.
+    auto addHideCancelRules = [&](std::vector<CompiledRule>& target, const std::vector<std::string>& domains) {
+        std::vector<std::string> plain;
+        std::vector<std::string> wildcard;
+        for (const auto& d : domains) {
+            if (d.find('*') == std::string::npos)
+                plain.push_back(d);
+            else
+                wildcard.push_back(d);
+        }
+        auto addFor = [&](const std::vector<std::string>& list) {
+            if (list.empty())
+                return;
+            CompiledRule rule;
+            rule.action = "ignore-previous-rules";
+            rule.urlFilter = ".*";
+            applyDomainCondition(rule, list, {});
+            if (acc.addUnique(std::move(rule), target, 2))
+                ++acc.stats.exceptionRules;
+        };
+        addFor(plain);
+        addFor(wildcard);
+    };
+    if (!hide.disableAllCosmetic && !hide.disableGenericCosmetic)
+        addHideCancelRules(acc.genericHideCancels, hide.genericDomains);
+    if (!hide.disableAllCosmetic)
+        addHideCancelRules(acc.elemHideCancels, hide.allDomains);
+
+    // Build native rules JSON. Cosmetic sections come before the network rules so the
+    // hide-control ignore actions only cancel CSS actions, never blocking rules. The first rule
+    // of the specific-CSS, $elemhide and network sections carries a "gwb-section" marker that
+    // composeContentBlockerJson() uses to insert base rules and then removes.
     Json array = Json::array();
-    for (const auto& rule : acc.blocks)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.blocksOther)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.cosmetics)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.genericCosmetics)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.exceptions)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.importantBlocks)
-        array.push(ruleToJson(rule));
-    for (const auto& rule : acc.importantExceptions)
-        array.push(ruleToJson(rule));
+    auto pushRules = [&array](const std::vector<CompiledRule>& rules, const char* marker) {
+        bool first = true;
+        for (const auto& rule : rules) {
+            Json node = ruleToJson(rule);
+            if (first && marker)
+                node["gwb-section"] = marker;
+            array.push(std::move(node));
+            first = false;
+        }
+    };
+    pushRules(acc.genericCosmetics, nullptr);
+    pushRules(acc.genericHideCancels, nullptr);
+    pushRules(acc.cosmetics, "specific-css");
+    pushRules(acc.elemHideCancels, "elemhide");
+    bool networkMarked = false;
+    auto pushNetwork = [&](const std::vector<CompiledRule>& rules) {
+        for (const auto& rule : rules) {
+            Json node = ruleToJson(rule);
+            if (!networkMarked) {
+                node["gwb-section"] = "network";
+                networkMarked = true;
+            }
+            array.push(std::move(node));
+        }
+    };
+    pushNetwork(acc.blocks);
+    pushNetwork(acc.blocksOther);
+    pushNetwork(acc.exceptions);
+    pushNetwork(acc.importantBlocks);
+    pushNetwork(acc.importantExceptions);
 
     result.rulesJson = array.dump(-1);
     Json extended = Json::object();
@@ -1743,6 +2101,80 @@ std::string mergeContentBlockerJson(const std::string& first, const std::string&
     if (hasB)
         return "[" + b + "]";
     return "[]";
+}
+
+std::string composeContentBlockerJson(const std::string& baseJson, const std::string& compiledJson,
+    const std::string& allowlistJson)
+{
+    auto parseArray = [](const std::string& text) {
+        std::string trimmed = util::trim(text);
+        if (trimmed.empty())
+            return Json::array();
+        std::string error;
+        Json parsed = Json::parse(trimmed, &error);
+        if (!error.empty() || !parsed.isArray())
+            return Json::array();
+        return parsed;
+    };
+    Json base = parseArray(baseJson);
+    Json compiled = parseArray(compiledJson);
+    Json allowlist = parseArray(allowlistJson);
+
+    // Base generic CSS goes before the compiled generic CSS, base specific CSS after the
+    // compiled $generichide cancels (so generichide keeps it and elemhide removes it), and base
+    // network rules after every hide-control cancel (so hide controls never cancel blocking)
+    // but before compiled blocks/exceptions (so filter exceptions still cancel base blocks).
+    Json baseGeneric = Json::array();
+    Json baseSpecific = Json::array();
+    Json baseNetwork = Json::array();
+    for (const Json& rule : base.items()) {
+        bool css = rule.isObject() && rule.at("action").getString("type") == "css-display-none";
+        bool specific = false;
+        if (css) {
+            const Json& trigger = rule.at("trigger");
+            specific = trigger.contains("if-domain") || trigger.contains("if-top-url") || trigger.contains("if-frame-url");
+        }
+        if (!css)
+            baseNetwork.push(rule);
+        else if (specific)
+            baseSpecific.push(rule);
+        else
+            baseGeneric.push(rule);
+    }
+
+    const std::size_t compiledCount = compiled.items().size();
+    std::size_t specificInsert = compiledCount;
+    std::size_t networkInsert = compiledCount;
+    for (std::size_t i = 0; i < compiledCount; ++i) {
+        Json& rule = compiled.items()[i];
+        if (!rule.isObject())
+            continue;
+        std::string marker = rule.getString("gwb-section");
+        if (marker.empty())
+            continue;
+        rule.erase("gwb-section");
+        if (specificInsert == compiledCount && (marker == "specific-css" || marker == "elemhide" || marker == "network"))
+            specificInsert = i;
+        if (marker == "network")
+            networkInsert = i;
+    }
+
+    Json result = Json::array();
+    for (const Json& rule : baseGeneric.items())
+        result.push(rule);
+    for (std::size_t i = 0; i <= compiledCount; ++i) {
+        if (i == specificInsert)
+            for (const Json& rule : baseSpecific.items())
+                result.push(rule);
+        if (i == networkInsert)
+            for (const Json& rule : baseNetwork.items())
+                result.push(rule);
+        if (i < compiledCount)
+            result.push(compiled.items()[i]);
+    }
+    for (const Json& rule : allowlist.items())
+        result.push(rule);
+    return result.dump(-1);
 }
 
 std::string buildAllowlistExceptionsJson(const std::vector<std::string>& domains)
@@ -1904,128 +2336,6 @@ bool ExtendedBlocker::loadJson(const std::string& json)
 
 
 namespace {
-
-bool isCssIdentStart(unsigned char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-bool isCssIdentChar(unsigned char c)
-{
-    return isCssIdentStart(c) || (c >= '0' && c <= '9') || c == '-';
-}
-
-bool parseCssIdent(const std::string& text, std::size_t& pos)
-{
-    if (pos >= text.size() || !isCssIdentStart(static_cast<unsigned char>(text[pos])))
-        return false;
-    ++pos;
-    while (pos < text.size() && isCssIdentChar(static_cast<unsigned char>(text[pos])))
-        ++pos;
-    return true;
-}
-
-// True for a plain CSS selector made of type/universal selectors, classes, ids and attribute
-// selectors joined by combinators. Pseudo-classes, escapes, selector lists, namespaces and
-// malformed selectors return false so they are emitted as one rule each and cannot drop a
-// neighboring selector from a batch.
-bool isPlainBatchableSelector(const std::string& selector)
-{
-    const std::size_t n = selector.size();
-    std::size_t pos = 0;
-    if (n == 0)
-        return false;
-    auto skipSpaces = [&]() {
-        while (pos < n && selector[pos] == ' ')
-            ++pos;
-    };
-    auto parseCompound = [&]() -> bool {
-        bool consumed = false;
-        if (pos < n && selector[pos] == '*') {
-            ++pos;
-            consumed = true;
-        } else if (pos < n && isCssIdentStart(static_cast<unsigned char>(selector[pos]))) {
-            parseCssIdent(selector, pos);
-            consumed = true;
-        }
-        while (pos < n) {
-            char c = selector[pos];
-            if (c == '.' || c == '#') {
-                ++pos;
-                if (!parseCssIdent(selector, pos))
-                    return false;
-                consumed = true;
-            } else if (c == '[') {
-                ++pos;
-                skipSpaces();
-                if (!parseCssIdent(selector, pos))
-                    return false;
-                skipSpaces();
-                if (pos < n && selector[pos] == ']') {
-                    ++pos;
-                    consumed = true;
-                    continue;
-                }
-                if (pos >= n)
-                    return false;
-                char op = selector[pos];
-                if (op == '=') {
-                    ++pos;
-                } else if (op == '~' || op == '|' || op == '^' || op == '$' || op == '*') {
-                    if (pos + 1 >= n || selector[pos + 1] != '=')
-                        return false;
-                    pos += 2;
-                } else {
-                    return false;
-                }
-                skipSpaces();
-                if (pos >= n)
-                    return false;
-                if (selector[pos] == '"' || selector[pos] == '\'') {
-                    char quote = selector[pos++];
-                    std::size_t valueStart = pos;
-                    while (pos < n && selector[pos] != quote) {
-                        unsigned char vc = static_cast<unsigned char>(selector[pos]);
-                        if (vc < 0x20 || vc >= 0x7f || vc == '\\')
-                            return false;
-                        ++pos;
-                    }
-                    if (pos >= n || pos == valueStart)
-                        return false;
-                    ++pos;
-                } else if (!parseCssIdent(selector, pos)) {
-                    return false;
-                }
-                skipSpaces();
-                if (pos >= n || selector[pos] != ']')
-                    return false;
-                ++pos;
-                consumed = true;
-            } else {
-                break;
-            }
-        }
-        return consumed;
-    };
-
-    if (!parseCompound())
-        return false;
-    for (;;) {
-        std::size_t beforeSpace = pos;
-        skipSpaces();
-        if (pos >= n)
-            return true;
-        char c = selector[pos];
-        if (c == '>' || c == '+' || c == '~') {
-            ++pos;
-            skipSpaces();
-        } else if (pos == beforeSpace) {
-            return false;
-        }
-        if (!parseCompound())
-            return false;
-    }
-}
 
 std::string buildHidingCssText(const std::vector<std::string>& selectors)
 {

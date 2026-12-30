@@ -262,14 +262,10 @@ std::string AppContext::combinedContentBlockerJson() const
     if (!combinedBlockerCache_.empty() && key == combinedBlockerCacheKey_)
         return combinedBlockerCache_;
 
-    std::string combined = blocker.rulesJson();
-    if (!adblockRulesJson.empty() && adblockRulesJson != "[]")
-        combined = mergeContentBlockerJson(combined, adblockRulesJson);
-    if (!settings.blockerAllowlist.empty()) {
-        std::string allowlist = buildAllowlistExceptionsJson(settings.blockerAllowlist);
-        if (allowlist != "[]")
-            combined = mergeContentBlockerJson(combined, allowlist);
-    }
+    std::string allowlist;
+    if (!settings.blockerAllowlist.empty())
+        allowlist = buildAllowlistExceptionsJson(settings.blockerAllowlist);
+    std::string combined = composeContentBlockerJson(blocker.rulesJson(), adblockRulesJson, allowlist);
     combinedBlockerCacheKey_ = key;
     combinedBlockerCache_ = combined;
     return combined;

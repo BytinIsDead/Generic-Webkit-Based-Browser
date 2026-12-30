@@ -18,6 +18,12 @@
 //     scriptlets (##+js(name, args...)) and AdGuard scriptlet syntax (#%#//scriptlet(...))
 //   * hosts-file lines (0.0.0.0 domain, 127.0.0.1 domain, :: domain)
 //   * $badfilter removes the matching rule from the lists
+// Most cosmetic CSS rules (generic and specific selectors, including domain wildcards) are
+// emitted as native WebKit css-display-none rules: selectors are batched into comma lists,
+// duplicate conditions are grouped, wildcard domains become if-top-url/unless-top-url regexes,
+// and $elemhide/$generichide/$specifichide controls become ordered ignore-previous rules.
+// Only what WebKit cannot express safely (specific exceptions, specific include+exclude,
+// wildcard specific rules overlapping $specifichide, cap overflow) goes to the page engine.
 // Rules are de-duplicated, sanitized for the WebKit parser (ASCII, no alternation, valid domains)
 // and capped so a list always stays below WebKit's 150,000-rule limit. Options that WebKit
 // content blockers cannot express (redirect=, removeparam, csp=, to=, denyallow=, method=,
@@ -77,13 +83,15 @@ struct AdblockCompileResult {
 
 class AdblockCompiler {
 public:
-    // Upper bounds used while compiling. The sum (149,000) stays below WebKit's
-    // 150,000-rule cap (Settings allowlist exceptions add at most 400 more).
+    // Upper bounds used while compiling. The nominal sum (148,000) plus the important-rule
+    // caps (300 + 100), hide-control cancel rules (2 per kind), Settings allowlist exceptions
+    // (at most 400) and the built-in list (6) stays below WebKit's 150,000-rule cap.
+    // Cosmetic rules are batched selector lists, so these counts are rules, not selectors.
     static constexpr std::size_t kMaxNetworkRules = 120000;
     static constexpr std::size_t kMaxHostAnchoredRules = 116000;
     static constexpr std::size_t kMaxExceptionRules = 10000;
-    static constexpr std::size_t kMaxCosmeticRules = 14000;
-    static constexpr std::size_t kMaxGenericCosmeticRules = 5000;
+    static constexpr std::size_t kMaxCosmeticRules = 16000;
+    static constexpr std::size_t kMaxGenericCosmeticRules = 2000;
     // Extended engine caps.
     static constexpr std::size_t kMaxExtendedCssRules = 12000;
     static constexpr std::size_t kMaxProceduralRules = 12000;
@@ -119,12 +127,15 @@ public:
     std::size_t ruleCount() const { return rules_.size(); }
     // Compact JSON with the work that applies to host after host matching, cosmetic
     // exceptions and hide controls ($elemhide/$generichide/$specifichide) are resolved here.
-    // Hiding CSS is prebuilt as "cssS"/"cssG" selector-list strings so the page script never
-    // iterates every selector. Hosts that only need CSS get a "lite":1 payload, emitted as the
-    // first JSON member so blockerStartJs can dispatch on it without parsing the CSS text; it is
-    // handled by the small resources/js/blocker-lite.js bootstrap, not the full blocker engine.
-    // Returns "{}" when nothing is left for the page (for example only exceptions or hide
-    // controls), so no document-start script is injected.
+    // Native content-blocker rules cover generic and most specific CSS, so this payload mostly
+    // holds scriptlets and procedural/style/HTML rules plus the CSS rules that could not be
+    // expressed natively. Leftover hiding CSS is prebuilt as "cssS"/"cssG" selector-list
+    // strings so the page script never iterates every selector. Hosts that only need leftover
+    // CSS get a "lite":1 payload, emitted as the first JSON member so blockerStartJs can
+    // dispatch on it without parsing the CSS text; it is handled by the small
+    // resources/js/blocker-lite.js bootstrap, not the full blocker engine. Returns "{}" when
+    // nothing is left for the page (native-only CSS or only exceptions/hide controls), so no
+    // document-start script is injected.
     std::string rulesJsonForHost(const std::string& host) const;
     // True when host matches a domain pattern: plain domains match the domain and its
     // subdomains; a leading "*." is accepted; "*" labels (for example "example.*") match
@@ -166,6 +177,14 @@ AdblockCompileResult compileAdblockFilterFiles(const std::vector<std::string>& f
 
 // Joins two JSON content-blocker rule arrays ("[]" or "" act as empty). Invalid input is ignored.
 std::string mergeContentBlockerJson(const std::string& first, const std::string& second);
+
+// Composes base content-blocker rules, compiled filter-list rules and allowlist exceptions in
+// WebKit-compatible order: base generic CSS, compiled generic CSS, compiled $generichide
+// cancels, base specific CSS, compiled specific CSS, compiled $elemhide cancels, base network
+// rules, compiled network rules, allowlist exceptions last. Compiler section markers are
+// removed. Invalid or empty inputs are treated as empty arrays.
+std::string composeContentBlockerJson(const std::string& baseJson, const std::string& compiledJson,
+    const std::string& allowlistJson = std::string());
 
 // Builds WebKit content-blocker exception rules (ignore-previous-rules with if-domain) for a
 // per-site allowlist. Appended after the blocking rules, they suppress blocking for the listed

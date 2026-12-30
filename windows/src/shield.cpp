@@ -400,14 +400,10 @@ std::string WindowsShield::effectiveRulesJson()
     }
     if (!combinedCache_.empty() && key == combinedKey_)
         return combinedCache_;
-    std::string combined = baseRulesJson_;
-    if (!adblockRulesJson_.empty() && adblockRulesJson_ != "[]")
-        combined = mergeContentBlockerJson(combined, adblockRulesJson_);
-    if (!settings.blockerAllowlist.empty()) {
-        std::string allowlist = buildAllowlistExceptionsJson(settings.blockerAllowlist);
-        if (allowlist != "[]")
-            combined = mergeContentBlockerJson(combined, allowlist);
-    }
+    std::string allowlist;
+    if (!settings.blockerAllowlist.empty())
+        allowlist = buildAllowlistExceptionsJson(settings.blockerAllowlist);
+    std::string combined = composeContentBlockerJson(baseRulesJson_, adblockRulesJson_, allowlist);
     combinedKey_ = key;
     combinedCache_ = combined;
     return combinedCache_;

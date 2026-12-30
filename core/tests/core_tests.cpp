@@ -1372,13 +1372,32 @@ static void checkWebkitRules(const Json& rules, bool requireStarDomains)
         for (unsigned char c : urlFilter)
             asciiOnly = asciiOnly && c >= 0x20 && c <= 0x7e;
         CHECK(asciiOnly);
-        bool hasIf = trigger.contains("if-domain");
-        bool hasUnless = trigger.contains("unless-domain");
-        CHECK(!(hasIf && hasUnless));
-        if (hasIf)
+        static const char* conditionKeys[] = { "if-domain", "unless-domain", "if-top-url", "unless-top-url" };
+        int conditionCount = 0;
+        for (const char* key : conditionKeys)
+            conditionCount += trigger.contains(key) ? 1 : 0;
+        CHECK(conditionCount <= 1);
+        if (trigger.contains("if-domain"))
             CHECK(validWebkitDomains(trigger.at("if-domain"), requireStarDomains));
-        if (hasUnless)
+        if (trigger.contains("unless-domain"))
             CHECK(validWebkitDomains(trigger.at("unless-domain"), requireStarDomains));
+        static const char* topURLKeys[] = { "if-top-url", "unless-top-url" };
+        for (const char* key : topURLKeys) {
+            if (!trigger.contains(key))
+                continue;
+            const Json& regexes = trigger.at(key);
+            CHECK(regexes.isArray() && regexes.size() > 0);
+            for (const auto& item : regexes.items()) {
+                CHECK(item.isString());
+                std::string regex = item.asString();
+                CHECK(!regex.empty() && regex.size() <= 4096);
+                CHECK(regex.find('|') == std::string::npos);
+                bool ascii = true;
+                for (unsigned char c : regex)
+                    ascii = ascii && c >= 0x20 && c <= 0x7e;
+                CHECK(ascii);
+            }
+        }
         if (trigger.contains("resource-type")) {
             const Json& types = trigger.at("resource-type");
             CHECK(types.isArray() && types.size() > 0);
@@ -1402,8 +1421,10 @@ static void checkWebkitRules(const Json& rules, bool requireStarDomains)
         CHECK(knownAction);
         if (actionType == "css-display-none") {
             std::string selector = action.getString("selector");
-            CHECK(!selector.empty() && selector.size() <= 1024);
+            CHECK(!selector.empty() && selector.size() <= 32768);
             CHECK(selector.find("{") == std::string::npos);
+            CHECK(selector.find('}') == std::string::npos);
+            CHECK(selector.find('\n') == std::string::npos);
         }
     }
 }
@@ -1632,9 +1653,11 @@ static void testAdblock()
     CHECK(siteRules.find("cosmeticException") == std::string::npos);
     CHECK(siteRules.find("\"lite\":1") == std::string::npos); // scriptlets/style/procedural keep the full engine
 
-    // Hosts whose in-page work is only CSS get a compact lite payload: plain selectors are
-    // grouped, exceptions/hide controls are resolved in C++, and blockerStartJs injects the
-    // small blocker-lite bootstrap instead of the full engine.
+    // Generic CSS is native: plain selectors with the same condition become one batched rule
+    // (wildcard excludes use unless-top-url), non-plain selectors stay separate, and a hard
+    // cosmetic exception keeps the selector out of the native blocker. $generichide/$elemhide
+    // become ordered ignore-previous-rules actions. Only leftover CSS needs the lite page
+    // bootstrap, and hosts with only native CSS need no document-start script at all.
     AdblockCompiler liteCompiler;
     liteCompiler.addFilterList(
         "~quiet.*##.promo-banner\n"
@@ -1643,17 +1666,57 @@ static void testAdblock()
         "~quiet.*##.gone\n"
         "~quiet.*#@#.gone\n"
         "@@||hidden.test^$generichide\n"
-        "@@||hidden2.test^$elemhide\n");
+        "@@||hidden2.test^$elemhide\n"
+        "example.test,~sub.example.test##.specific:not(.ok)\n");
     AdblockCompileResult liteResult;
     liteCompiler.compile(liteResult);
     CHECK(liteResult.ok);
+    checkWebkitRules(Json::parse(liteResult.rulesJson, &error), true);
+    CHECK(error.empty());
+    CHECK_EQ(liteResult.stats.cosmeticRules, std::size_t(2)); // batched generic + non-plain .ad:not
+    CHECK_EQ(liteResult.stats.extendedCssRules, std::size_t(2)); // .gone (hard exception) + .specific:not
+    Json liteNative = Json::parse(liteResult.rulesJson, &error);
+    CHECK(error.empty());
+    bool sawLiteBatch = false;
+    bool sawLiteNonPlain = false;
+    bool sawLiteGenCancel = false;
+    bool sawLiteElemCancel = false;
+    bool sawLiteGoneNative = false;
+    for (const auto& rule : liteNative.items()) {
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        std::string type = action.getString("type");
+        if (type == "css-display-none") {
+            std::string sel = action.getString("selector");
+            if (sel == ".promo-banner,.sponsor-box") {
+                sawLiteBatch = true;
+                CHECK(trigger.contains("unless-top-url"));
+                CHECK(trigger.at("unless-top-url").at(std::size_t(0)).asString().find("quiet") != std::string::npos);
+            }
+            if (sel == ".ad:not(.allowed)")
+                sawLiteNonPlain = true;
+            if (sel == ".gone")
+                sawLiteGoneNative = true;
+        } else if (type == "ignore-previous-rules" && trigger.contains("if-domain")) {
+            std::string first = trigger.at("if-domain").at(std::size_t(0)).asString();
+            if (first == "*hidden.test")
+                sawLiteGenCancel = true;
+            if (first == "*hidden2.test")
+                sawLiteElemCancel = true;
+        }
+    }
+    CHECK(sawLiteBatch);
+    CHECK(sawLiteNonPlain);
+    CHECK(sawLiteGenCancel);
+    CHECK(sawLiteElemCancel);
+    CHECK(!sawLiteGoneNative);
     ExtendedBlocker liteBlocker;
     CHECK(liteBlocker.loadJson(liteResult.extendedJson));
     std::string liteJson = liteBlocker.rulesJsonForHost("example.test");
     CHECK(liteJson.rfind("{\"lite\":1,", 0) == 0);
-    CHECK(liteJson.find(".promo-banner,.sponsor-box{display:none!important}") != std::string::npos);
-    CHECK(liteJson.find(".ad:not(.allowed){display:none!important}") != std::string::npos);
+    CHECK(liteJson.find(".specific:not(.ok){display:none!important}") != std::string::npos);
     CHECK(liteJson.find(".gone") == std::string::npos);
+    CHECK(liteJson.find(".promo-banner") == std::string::npos); // native generic CSS is not repeated in the script
     CHECK(liteJson.find("cosmeticException") == std::string::npos);
     std::string liteScript = page_scripts::blockerStartJs(liteJson);
     CHECK(liteScript.find("var __gwbRules=") == 0);
@@ -1663,8 +1726,124 @@ static void testAdblock()
     CHECK_EQ(liteBlocker.rulesJsonForHost("hidden.test"), std::string("{}")); // $generichide removes all generic CSS
     CHECK_EQ(liteBlocker.rulesJsonForHost("hidden2.test"), std::string("{}")); // $elemhide removes all cosmetic CSS
     CHECK_EQ(liteBlocker.rulesJsonForHost("quiet.test"), std::string("{}"));
+    CHECK_EQ(liteBlocker.rulesJsonForHost("sub.example.test"), std::string("{}"));
+    CHECK_EQ(liteBlocker.rulesJsonForHost("other.test"), std::string("{}")); // native-only hosts need no script
 
-    // Selector batching groups only plain attribute/class/id/tag selectors. Malformed or
+    // Native CSS condition/order pass: wildcard domains become top-URL regexes, a cosmetic
+    // exception with include+exclude becomes an unless-domain approximation (under-hides on
+    // the excluded subdomain), a global exception drops the selector, wildcard hide-control
+    // domains from the filter pattern are parsed, and hide-control cancels sit between generic
+    // CSS, specific CSS and network rules.
+    AdblockCompiler nativeCompiler;
+    nativeCompiler.addFilterList(
+        "##.gen-ads\n"
+        "site.test##.site-ads\n"
+        "##.both\n"
+        "site.test,~sub.site.test#@#.both\n"
+        "##.glob\n"
+        "#@#.glob\n"
+        "~quiet.*##.quiet-ok\n"
+        "foo.*##.entity-ads\n"
+        "@@||hidden.test^$generichide\n"
+        "@@||hidden2.test^$elemhide\n"
+        "@@||userupload.*^$ghide\n"
+        "||ads.test^\n");
+    AdblockCompileResult nativeResult;
+    nativeCompiler.compile(nativeResult);
+    CHECK(nativeResult.ok);
+    checkWebkitRules(Json::parse(nativeResult.rulesJson, &error), true);
+    CHECK(error.empty());
+    CHECK_EQ(nativeResult.stats.cosmeticRules, std::size_t(5));
+    CHECK_EQ(nativeResult.stats.exceptionRules, std::size_t(3)); // generichide plain + wildcard, elemhide
+    CHECK_EQ(nativeResult.stats.extendedCssRules, std::size_t(0));
+    const std::string quietRegex = "^[a-z][a-z+.-]*:\\/\\/([^/]*\\.)*quiet\\.[^/]+[:/]";
+    std::string fooRegex = quietRegex;
+    fooRegex.replace(fooRegex.find("quiet"), 5, "foo");
+    std::string useruploadRegex = quietRegex;
+    useruploadRegex.replace(useruploadRegex.find("quiet"), 5, "userupload");
+    Json nativeJson = Json::parse(nativeResult.rulesJson, &error);
+    CHECK(error.empty());
+    std::size_t genAdsPos = std::string::npos;
+    std::size_t specificPos = std::string::npos;
+    std::size_t genericHidePos = std::string::npos;
+    std::size_t genericHideWildPos = std::string::npos;
+    std::size_t elemHidePos = std::string::npos;
+    std::size_t blockPos = std::string::npos;
+    bool sawBothUnless = false;
+    bool sawQuietUnlessTop = false;
+    bool sawEntityIfTop = false;
+    bool sawGlob = false;
+    std::size_t ruleIndex = 0;
+    for (const auto& rule : nativeJson.items()) {
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        std::string type = action.getString("type");
+        if (type == "css-display-none") {
+            std::string sel = action.getString("selector");
+            if (sel == ".gen-ads")
+                genAdsPos = ruleIndex;
+            if (sel == ".site-ads") {
+                if (specificPos == std::string::npos)
+                    specificPos = ruleIndex;
+                CHECK(trigger.contains("if-domain"));
+                CHECK_EQ(trigger.at("if-domain").at(std::size_t(0)).asString(), std::string("*site.test"));
+            }
+            if (sel == ".entity-ads") {
+                if (specificPos == std::string::npos)
+                    specificPos = ruleIndex;
+                sawEntityIfTop = trigger.contains("if-top-url")
+                    && trigger.at("if-top-url").at(std::size_t(0)).asString() == fooRegex;
+            }
+            if (sel == ".both") {
+                CHECK(trigger.contains("unless-domain"));
+                CHECK_EQ(trigger.at("unless-domain").at(std::size_t(0)).asString(), std::string("*site.test"));
+                sawBothUnless = true;
+            }
+            if (sel == ".quiet-ok") {
+                CHECK(trigger.contains("unless-top-url"));
+                sawQuietUnlessTop = trigger.at("unless-top-url").at(std::size_t(0)).asString() == quietRegex;
+            }
+            if (sel == ".glob")
+                sawGlob = true;
+        } else if (type == "ignore-previous-rules") {
+            if (trigger.contains("if-domain")) {
+                std::string d = trigger.at("if-domain").at(std::size_t(0)).asString();
+                if (d == "*hidden.test")
+                    genericHidePos = ruleIndex;
+                if (d == "*hidden2.test")
+                    elemHidePos = ruleIndex;
+            }
+            if (trigger.contains("if-top-url") && trigger.at("if-top-url").size() == 1
+                && trigger.at("if-top-url").at(std::size_t(0)).asString() == useruploadRegex) {
+                genericHideWildPos = ruleIndex;
+            }
+        } else if (type == "block" && trigger.getString("url-filter").find("ads\\.test") != std::string::npos) {
+            blockPos = ruleIndex;
+        }
+        ++ruleIndex;
+    }
+    CHECK(genAdsPos != std::string::npos);
+    CHECK(specificPos != std::string::npos);
+    CHECK(genericHidePos != std::string::npos);
+    CHECK(genericHideWildPos != std::string::npos);
+    CHECK(elemHidePos != std::string::npos);
+    CHECK(blockPos != std::string::npos);
+    CHECK(genAdsPos < genericHidePos);
+    CHECK(genAdsPos < genericHideWildPos);
+    CHECK(genericHidePos < specificPos);
+    CHECK(genericHideWildPos < specificPos);
+    CHECK(specificPos < elemHidePos);
+    CHECK(elemHidePos < blockPos);
+    CHECK(sawBothUnless);
+    CHECK(sawQuietUnlessTop);
+    CHECK(sawEntityIfTop);
+    CHECK(!sawGlob);
+    ExtendedBlocker nativeBlocker;
+    CHECK(nativeBlocker.loadJson(nativeResult.extendedJson));
+    CHECK_EQ(nativeBlocker.rulesJsonForHost("plain.test"), std::string("{}"));
+    CHECK_EQ(nativeBlocker.rulesJsonForHost("site.test"), std::string("{}"));
+
+    // Native selector batching groups only plain attribute/class/id/tag selectors. Malformed or
     // escaped selectors stay on their own rule so they cannot invalidate neighbors.
     AdblockCompiler batchCompiler;
     batchCompiler.addFilterList(
@@ -1680,18 +1859,27 @@ static void testAdblock()
     AdblockCompileResult batchResult;
     batchCompiler.compile(batchResult);
     CHECK(batchResult.ok);
-    ExtendedBlocker batchBlocker;
-    CHECK(batchBlocker.loadJson(batchResult.extendedJson));
-    std::string batchJson = batchBlocker.rulesJsonForHost("example.test");
-    CHECK(batchJson.rfind("{\"lite\":1,", 0) == 0);
-    CHECK(batchJson.find("[href^=\\\"https://ex.com/\\\"],.ok5,.ok1{display:none!important}") != std::string::npos);
-    CHECK(batchJson.find(".ok1{display:none!important}") != std::string::npos);
-    CHECK(batchJson.find(">div{display:none!important}") != std::string::npos);
-    CHECK(batchJson.find(".ok2{display:none!important}") != std::string::npos);
-    CHECK(batchJson.find(".ok4{display:none!important}") != std::string::npos);
-    CHECK(batchJson.find(".ok1,.ok2") == std::string::npos);
-    CHECK(batchJson.find(".ok2,.ok4") == std::string::npos);
-    CHECK(batchJson.find("a[title=") != std::string::npos);
+    checkWebkitRules(Json::parse(batchResult.rulesJson, &error), true);
+    CHECK(error.empty());
+    CHECK_EQ(batchResult.stats.cosmeticRules, std::size_t(7));
+    CHECK_EQ(batchResult.stats.extendedCssRules, std::size_t(0));
+    Json batchNative = Json::parse(batchResult.rulesJson, &error);
+    CHECK(error.empty());
+    std::vector<std::string> batchSelectors;
+    for (const auto& rule : batchNative.items()) {
+        if (rule.at("action").getString("type") == "css-display-none")
+            batchSelectors.push_back(rule.at("action").getString("selector"));
+    }
+    auto hasBatchSelector = [&batchSelectors](const std::string& selector) {
+        return std::find(batchSelectors.begin(), batchSelectors.end(), selector) != batchSelectors.end();
+    };
+    CHECK(hasBatchSelector("[href^=\"https://ex.com/\"],.ok5,.ok1"));
+    CHECK(hasBatchSelector(">div"));
+    CHECK(hasBatchSelector("a[title=\"a\\\"]"));
+    CHECK(hasBatchSelector(".ok2"));
+    CHECK(hasBatchSelector("[]"));
+    CHECK(hasBatchSelector(".ok3:not(.allowed)"));
+    CHECK(hasBatchSelector(".ok4"));
 
     // $specifichide drops specific CSS but keeps generic CSS; cosmetic exceptions apply to
     // procedural rules; scriptlet exceptions and duplicate scriptlets are resolved in C++.
@@ -1711,15 +1899,34 @@ static void testAdblock()
     AdblockCompileResult hostResult;
     hostCompiler.compile(hostResult);
     CHECK(hostResult.ok);
+    checkWebkitRules(Json::parse(hostResult.rulesJson, &error), true);
+    CHECK(error.empty());
+    // Generic CSS is native; specific include+exclude rules stay in the page engine, which
+    // resolves $specifichide per host.
+    Json hostNative = Json::parse(hostResult.rulesJson, &error);
+    CHECK(error.empty());
+    bool sawGenericBoxNative = false;
+    bool sawSpecificNative = false;
+    for (const auto& rule : hostNative.items()) {
+        if (rule.at("action").getString("type") != "css-display-none")
+            continue;
+        std::string sel = rule.at("action").getString("selector");
+        if (sel == ".generic-box")
+            sawGenericBoxNative = true;
+        if (sel == ".specific-box" || sel == ".specific-only")
+            sawSpecificNative = true;
+    }
+    CHECK(sawGenericBoxNative);
+    CHECK(!sawSpecificNative);
     ExtendedBlocker hostBlocker;
     CHECK(hostBlocker.loadJson(hostResult.extendedJson));
     std::string specRules = hostBlocker.rulesJsonForHost("spec.example");
-    CHECK(specRules.find(".generic-box") != std::string::npos);
     CHECK(specRules.find(".specific-box") == std::string::npos);
-    CHECK(specRules.rfind("{\"lite\":1,", 0) == 0);
+    CHECK_EQ(specRules, std::string("{}")); // $specifichide drops the in-page specifics; generic CSS is native
     std::string spec2Rules = hostBlocker.rulesJsonForHost("spec2.example");
-    CHECK(spec2Rules.find(".generic-box") != std::string::npos);
+    CHECK(spec2Rules.rfind("{\"lite\":1,", 0) == 0);
     CHECK(spec2Rules.find(".specific-only") != std::string::npos);
+    CHECK(spec2Rules.find(".generic-box") == std::string::npos); // native generic CSS is not sent to the page
     std::string procRules = hostBlocker.rulesJsonForHost("proc.example");
     CHECK(procRules.find("div:has-text(Ad)") == std::string::npos);
     CHECK(procRules.find("span:has-text(Ad)") != std::string::npos);
@@ -1753,6 +1960,128 @@ static void testAdblock()
     CHECK_EQ(mergeContentBlockerJson("", ""), std::string("[]"));
     CHECK_EQ(mergeContentBlockerJson("[{\"a\":1}]", ""), std::string("[{\"a\":1}]"));
     CHECK_EQ(mergeContentBlockerJson("[{\"a\":1}]", "[{\"b\":2}]"), std::string("[{\"a\":1},{\"b\":2}]"));
+
+    // Composition keeps base network rules after hide-control cancels and places base specific
+    // CSS between $generichide and $elemhide cancels; compiler section markers are stripped.
+    {
+    const std::string baseRules =
+        "["
+        "{\"trigger\":{\"url-filter\":\".*\",\"if-domain\":[\"*baseads.test\"]},\"action\":{\"type\":\"block\"}},"
+        "{\"trigger\":{\"url-filter\":\".*\",\"if-domain\":[\"*base-site.test\"]},\"action\":{\"type\":\"css-display-none\",\"selector\":\".base-ad\"}},"
+        "{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":\".base-generic\"}}"
+        "]";
+    AdblockCompiler composeCompiler;
+    composeCompiler.addFilterList(
+        "##.generic-a\n"
+        "##.generic-b\n"
+        "site.test##.specific-a\n"
+        "@@||hidden.test^$generichide\n"
+        "@@||hidden2.test^$elemhide\n"
+        "||compiledads.test^\n"
+        "@@||allowed-test.test^\n");
+    AdblockCompileResult composeResult;
+    composeCompiler.compile(composeResult);
+    CHECK(composeResult.ok);
+    std::string allowlistJson = buildAllowlistExceptionsJson({ "trusted.test" });
+    std::string composed = composeContentBlockerJson(baseRules, composeResult.rulesJson, allowlistJson);
+    CHECK(composed.find("gwb-section") == std::string::npos);
+    Json composedJson = Json::parse(composed, &error);
+    CHECK(error.empty());
+    checkWebkitRules(composedJson, true);
+    std::size_t baseGenericPos = std::string::npos;
+    std::size_t baseSpecificPos = std::string::npos;
+    std::size_t baseNetworkPos = std::string::npos;
+    std::size_t genericPos = std::string::npos;
+    std::size_t specificPos = std::string::npos;
+    std::size_t genCancelPos = std::string::npos;
+    std::size_t elemCancelPos = std::string::npos;
+    std::size_t compiledBlockPos = std::string::npos;
+    std::size_t compiledExceptionPos = std::string::npos;
+    std::size_t allowlistPos = std::string::npos;
+    std::size_t composedIndex = 0;
+    for (const auto& rule : composedJson.items()) {
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        std::string type = action.getString("type");
+        std::string selector = action.getString("selector");
+        std::string domain = trigger.contains("if-domain") ? trigger.at("if-domain").at(std::size_t(0)).asString() : std::string();
+        std::string urlFilter = trigger.getString("url-filter");
+        if (selector == ".base-generic")
+            baseGenericPos = composedIndex;
+        if (selector == ".base-ad")
+            baseSpecificPos = composedIndex;
+        if (selector == ".generic-a,.generic-b")
+            genericPos = composedIndex;
+        if (selector == ".specific-a")
+            specificPos = composedIndex;
+        if (type == "block" && domain == "*baseads.test")
+            baseNetworkPos = composedIndex;
+        if (type == "block" && urlFilter.find("compiledads\\.test") != std::string::npos)
+            compiledBlockPos = composedIndex;
+        if (type == "ignore-previous-rules" && domain == "*hidden.test")
+            genCancelPos = composedIndex;
+        if (type == "ignore-previous-rules" && domain == "*hidden2.test")
+            elemCancelPos = composedIndex;
+        if (type == "ignore-previous-rules" && urlFilter.find("allowed-test\\.test") != std::string::npos)
+            compiledExceptionPos = composedIndex;
+        if (type == "ignore-previous-rules" && domain == "*trusted.test")
+            allowlistPos = composedIndex;
+        ++composedIndex;
+    }
+    CHECK(baseGenericPos != std::string::npos);
+    CHECK(baseSpecificPos != std::string::npos);
+    CHECK(baseNetworkPos != std::string::npos);
+    CHECK(genericPos != std::string::npos);
+    CHECK(specificPos != std::string::npos);
+    CHECK(genCancelPos != std::string::npos);
+    CHECK(elemCancelPos != std::string::npos);
+    CHECK(compiledBlockPos != std::string::npos);
+    CHECK(compiledExceptionPos != std::string::npos);
+    CHECK(allowlistPos != std::string::npos);
+    CHECK(baseGenericPos < genericPos);
+    CHECK(genericPos < genCancelPos);
+    CHECK(genCancelPos < baseSpecificPos);
+    CHECK(baseSpecificPos < specificPos);
+    CHECK(specificPos < elemCancelPos);
+    CHECK(elemCancelPos < baseNetworkPos);
+    CHECK(baseNetworkPos < compiledBlockPos);
+    CHECK(compiledBlockPos < compiledExceptionPos);
+    CHECK(compiledExceptionPos < allowlistPos);
+
+    // A compiled $elemhide-only list still cancels base CSS and leaves base network rules after
+    // the cancellation action.
+    AdblockCompiler elemOnlyCompiler;
+    elemOnlyCompiler.addFilterList("@@||news.example.com^$elemhide\n");
+    AdblockCompileResult elemOnlyResult;
+    elemOnlyCompiler.compile(elemOnlyResult);
+    std::string elemComposed = composeContentBlockerJson(baseRules, elemOnlyResult.rulesJson, "");
+    CHECK(elemComposed.find("gwb-section") == std::string::npos);
+    Json elemComposedJson = Json::parse(elemComposed, &error);
+    CHECK(error.empty());
+    std::size_t baseAdPos = std::string::npos;
+    std::size_t elemOnlyCancelPos = std::string::npos;
+    std::size_t baseAdsBlockPos = std::string::npos;
+    composedIndex = 0;
+    for (const auto& rule : elemComposedJson.items()) {
+        const Json& trigger = rule.at("trigger");
+        const Json& action = rule.at("action");
+        std::string type = action.getString("type");
+        std::string selector = action.getString("selector");
+        std::string domain = trigger.contains("if-domain") ? trigger.at("if-domain").at(std::size_t(0)).asString() : std::string();
+        if (selector == ".base-ad")
+            baseAdPos = composedIndex;
+        if (type == "ignore-previous-rules" && domain == "*news.example.com")
+            elemOnlyCancelPos = composedIndex;
+        if (type == "block" && domain == "*baseads.test")
+            baseAdsBlockPos = composedIndex;
+        ++composedIndex;
+    }
+    CHECK(baseAdPos != std::string::npos);
+    CHECK(elemOnlyCancelPos != std::string::npos);
+    CHECK(baseAdsBlockPos != std::string::npos);
+    CHECK(baseAdPos < elemOnlyCancelPos);
+    CHECK(elemOnlyCancelPos < baseAdsBlockPos);
+    }
 
     CHECK(discoverFilterLists("", {}).empty());
     CHECK_EQ(filterListsSignature({}).size(), std::size_t(16)); // versioned digest
@@ -1792,7 +2121,8 @@ static void testAdblock()
     AdblockCompileResult builtin = compileAdblockFilterFiles({ "resources/filters/gwb-default.txt" });
     CHECK(builtin.ok);
     CHECK(builtin.stats.networkRules > 200);
-    CHECK(builtin.stats.cosmeticRules > 50);
+    CHECK(builtin.stats.cosmeticRules > 0);
+    CHECK(builtin.rulesJson.find("css-display-none") != std::string::npos);
     CHECK(builtin.stats.totalRules() <= 149500);
     Json builtinParsed = Json::parse(builtin.rulesJson, &error);
     CHECK(error.empty());
@@ -1822,11 +2152,12 @@ static void testAdblock()
         CHECK(result.ok);
         CHECK(result.stats.lists >= 6);
         CHECK(result.stats.networkRules >= 50000);
-        CHECK(result.stats.cosmeticRules >= 14000);
+        CHECK(result.stats.cosmeticRules >= 5000);
         CHECK(result.stats.exceptionRules >= 1000);
         CHECK(result.stats.scriptletRules >= 5000);
         CHECK(result.stats.proceduralRules >= 100);
         CHECK(result.stats.extendedTotalRules() >= 10000);
+        CHECK(result.stats.extendedCssRules <= 5000); // most CSS is native now
         CHECK(result.stats.totalRules() <= 149500);
         ExtendedBlocker realBlocker;
         CHECK(realBlocker.loadJson(result.extendedJson));
@@ -1835,11 +2166,15 @@ static void testAdblock()
         CHECK(youtubeRules.find("\"lite\":1") == std::string::npos);
         CHECK(youtubeRules.find("procedural") != std::string::npos);
         CHECK(youtubeRules.find("cosmeticExceptions") == std::string::npos);
+        std::string redditRules = realBlocker.rulesJsonForHost("www.reddit.com");
+        CHECK(redditRules.find("procedural") != std::string::npos);
+        CHECK(redditRules.find("\"lite\":1") == std::string::npos);
+        // Generic CSS is native, so an ordinary host has no in-page work and gets no script.
         std::string plainRules = realBlocker.rulesJsonForHost("example.invalid");
-        CHECK(plainRules.rfind("{\"lite\":1,", 0) == 0);
-        CHECK(plainRules.find("\"cssG\":") != std::string::npos);
-        CHECK(plainRules.find("scriptlets") == std::string::npos);
-        CHECK(plainRules.size() > youtubeRules.size());
+        CHECK_EQ(plainRules, std::string("{}"));
+        CHECK_EQ(realBlocker.rulesJsonForHost("example.com"), std::string("{}"));
+        CHECK_EQ(realBlocker.rulesJsonForHost("news.ycombinator.com"), std::string("{}"));
+        CHECK(plainRules.size() < youtubeRules.size());
         CHECK_EQ(files[0].find("/assets/ublock/") != std::string::npos, true);
         Json real = Json::parse(result.rulesJson, &error);
         CHECK(error.empty());
@@ -1852,17 +2187,35 @@ static void testAdblock()
             bool sawDoubleclick = false;
             bool sawTaboola = false;
             bool sawGoogleSyndication = false;
+            bool sawNativeCss = false;
+            bool sawUnlessTopURL = false;
+            bool sawIfTopURLCancel = false;
+            std::size_t nativeCssCount = 0;
             for (const auto& rule : real.items()) {
-                const std::string& urlFilter = rule.at("trigger").getString("url-filter");
+                const Json& trigger = rule.at("trigger");
+                const std::string& urlFilter = trigger.getString("url-filter");
                 sawYoutubeAds = sawYoutubeAds || urlFilter.find("youtube\\.com/api/stats/ads") != std::string::npos;
                 sawDoubleclick = sawDoubleclick || urlFilter.find("doubleclick\\.net") != std::string::npos;
                 sawTaboola = sawTaboola || urlFilter.find("taboola\\.com") != std::string::npos;
                 sawGoogleSyndication = sawGoogleSyndication || urlFilter.find("googlesyndication\\.com") != std::string::npos;
+                std::string type = rule.at("action").getString("type");
+                if (type == "css-display-none") {
+                    sawNativeCss = true;
+                    ++nativeCssCount;
+                }
+                if (trigger.contains("unless-top-url"))
+                    sawUnlessTopURL = true;
+                if (type == "ignore-previous-rules" && trigger.contains("if-top-url"))
+                    sawIfTopURLCancel = true;
             }
             CHECK(sawYoutubeAds);
             CHECK(sawDoubleclick);
             CHECK(sawTaboola);
             CHECK(sawGoogleSyndication);
+            CHECK(sawNativeCss);
+            CHECK(nativeCssCount >= 5000);
+            CHECK(sawUnlessTopURL);
+            CHECK(sawIfTopURLCancel);
         }
         std::string signatureA = filterListsSignature(files);
         CHECK_EQ(signatureA.size(), std::size_t(16));
